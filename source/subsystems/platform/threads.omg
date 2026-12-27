@@ -1,0 +1,772 @@
+// OS-native worker thread pools for ogrep's `platform/` subsystem,
+// satisfying `parallel_directory::ParallelThreadPlatform` and
+// `parallel_file::ChunkThreadPlatform` on Windows, Linux, and macOS.
+//
+// How threads are spawned and joined:
+// Each worker thread reserves a 4 MiB stack (`WORKER_STACK_BYTES`), borrows the
+// launcher's shared state (`@ParallelShared` or `@ChunkShared`) for the entire
+// thread lifetime, and is joined synchronously before the launcher returns so
+// the shared page stays valid until every worker exits.
+//   - Windows: spawns via `CreateThread` with `STACK_SIZE_PARAM_IS_A_RESERVATION`
+//     (reserving 4 MiB of virtual address space without eagerly committing
+//     physical pages). `windows_first_l3_affinity_mask()` queries
+//     `GetLogicalProcessorInformationEx(RelationCache)` and scans
+//     `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records for `Level == 3`
+//     domains. When 2+ distinct L3 domains exist and the first domain has `>= 4`
+//     logical CPUs, `windows_cpu_count()` pins the launching thread and returns
+//     that single domain's logical count, and `windows_pin_worker_thread()` pins
+//     each spawned worker with `SetThreadAffinityMask`. Single-L3 CPUs, VMs, and
+//     failed queries return mask 0 and fall back to unpinned `GetSystemInfo`.
+//   - Linux: spawns via glibc 2.34 versioned `pthread_create` / `pthread_join`
+//     in `libc.so.6`, configures a 4 MiB stack through `pthread_attr_t` (with a
+//     null-attribute fallback if attribute setup fails), and queries online
+//     CPUs via `sysconf(_SC_NPROCESSORS_ONLN = 84)`.
+//   - macOS (Darwin): spawns via `libSystem.B.dylib` `_pthread_create` /
+//     `_pthread_join`, queries `sysconf(_SC_NPROCESSORS_ONLN = 58)`, and calls
+//     `pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE = 33, 0)` on
+//     worker entry so the Darwin scheduler biases threads onto Apple Silicon
+//     P-cores instead of throttling them onto E-cores.
+// Scope boundary:
+// One-shot fork/join worker spawning for `parallel_directory` and
+// `parallel_file` only. No persistent thread pool, no detached threads, and no
+// cross-thread synchronization primitives (work queues and atomics live in
+// `source/subsystems/execution/`).
+// Why Windows dynamically pins threads to a single L3 CCD:
+// Measured on a dual-CCD AMD Ryzen 9 7950X (two 8C/16T L3 domains), running
+// unpinned workers across both CCDs bounces Windows Cache Manager and
+// `NTFS.sys` shared locks across the Infinity Fabric, capping raw 16-thread
+// `ReadFile` throughput at `15.09 GB/s` and 7,834-file NTFS directory walks at
+// `136.9 ms`. Pinning both the launcher and workers to the first L3 CCD via
+// `SetThreadAffinityMask` jumped 16-thread `ReadFile` to `21.66 GB/s` (+44%)
+// and cut the 7,834-file NTFS walk to `105.1 ms` (+30% faster).
+// `SetProcessAffinityMask` was tested first and did not produce the same gain,
+// so we apply per-thread `SetThreadAffinityMask` explicitly.
+// Provenance:
+// Native DLL/ELF/Mach-O imports are bound in `build.omg` (`bind_windows_*`,
+// `bind_linux_*`, `bind_macos_*`) and selected as target providers for
+// `parallel_directory::ParallelThreadPlatform` and
+// `parallel_file::ChunkThreadPlatform`.
+
+use source/subsystems/execution/parallel_file.omg;
+use source/subsystems/execution/parallel_directory.omg;
+use {hardware}/simd/bit_manipulation.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const WORKER_STACK_BYTES: u64 = 4194304u64; // 4 MiB; covers `WalkState`, 64 KiB `FastDirBuffer`, and per-worker scan scratch.
+// @Volatile: Win32, Linux, and Darwin ABI constants; must match OS headers (`winbase.h`, `winnt.h`, `unistd.h`).
+const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 65536u32;
+const INFINITE_WAIT_MILLISECONDS: u32 = 4294967295u32;
+const LINUX_ONLINE_PROCESSORS: i32 = 84i32; // `_SC_NPROCESSORS_ONLN` on Linux glibc.
+const DARWIN_ONLINE_PROCESSORS: i32 = 58i32; // `_SC_NPROCESSORS_ONLN` on Darwin/macOS.
+const WINDOWS_RELATION_CACHE: u32 = 2u32; // `LOGICAL_PROCESSOR_RELATIONSHIP::RelationCache`.
+const WINDOWS_CACHE_LEVEL_L3: u64 = 3u64;
+const WINDOWS_PROCESSOR_INFO_WORDS: u64 = 1024u64;
+const WINDOWS_PROCESSOR_INFO_BYTES: u32 = 8192u32;
+const WINDOWS_CACHE_RECORD_MIN_BYTES: u64 = 48u64; // Minimum `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` Cache record with `GroupMask.Mask` at word +5.
+const WINDOWS_CACHE_RECORD_GROUP_BYTES: u64 = 56u64; // Includes `GroupMask.Group` (u16) at word +6.
+const WINDOWS_MIN_L3_DOMAINS: u64 = 2u64;
+const WINDOWS_MIN_L3_THREADS: u64 = 4u64;
+// Measured on Windows NTFS (`Omega/source`, 7,823 files): concurrent directory
+// walks peak at 6 threads (90.7–95.3 ms) before hitting the `NTFS.sys` lock
+// cliff at 7–16 threads (106–151 ms). Single-file MT (`ChunkThreadPlatform`)
+// stays uncapped at the full L3 CCD count (16 threads -> 23.30 GB/s).
+const WINDOWS_DIR_MAX_WORKERS: u64 = 6u64;
+
+// Native worker entry points return a DWORD on Windows and a pointer on POSIX.
+// Workers borrow their shared page until the launching thread joins them.
+
+public boundary trait WindowsParallelThreadEntry {
+    machine run(
+        shared: @|parallel_directory|::ParallelShared
+    ) -> u32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery;
+}
+
+public boundary trait WindowsChunkThreadEntry {
+    machine run(
+        shared: @|parallel_file|::ChunkShared
+    ) -> u32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+}
+
+public boundary trait PosixParallelThreadEntry {
+    machine run(
+        shared: @|parallel_directory|::ParallelShared
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery;
+}
+
+public boundary trait PosixChunkThreadEntry {
+    machine run(
+        shared: @|parallel_file|::ChunkShared
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+}
+
+// @Volatile: every method signature and generic entry specialization below must
+// stay in sync with `bind_windows_x86_64` and `bind_windows_arm64` in `build.omg`.
+public boundary trait WindowsThreadIo {
+    machine create_parallel_thread<const Entry: WindowsParallelThreadEntry::run>(
+        security_attributes: u64,
+        stack_size: u64,
+        native callback start_address from Entry,
+        parameter: @|parallel_directory|::ParallelShared,
+        creation_flags: u32,
+        thread_id: @mutable u32
+    ) -> u64
+        reaches |core_wait|::WaitWake;
+
+    machine create_chunk_thread<const Entry: WindowsChunkThreadEntry::run>(
+        security_attributes: u64,
+        stack_size: u64,
+        native callback start_address from Entry,
+        parameter: @|parallel_file|::ChunkShared,
+        creation_flags: u32,
+        thread_id: @mutable u32
+    ) -> u64
+        reaches |core_wait|::WaitWake;
+
+    machine wait_for_single_object(
+        handle: u64,
+        timeout_milliseconds: u32
+    ) -> u32
+        reaches |core_wait|::WaitWake
+        blocks?;
+
+    machine close_handle(
+        handle: u64
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine get_system_info(
+        system_info: @mutable [u64; 6]
+    )
+        reaches |core_wait|::WaitWake;
+
+    machine get_logical_processor_information_ex(
+        relationship_type: u32,
+        buffer: @mutable [u64; 1024],
+        returned_length: @mutable u32
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine get_current_thread(
+    ) -> u64
+        reaches |core_wait|::WaitWake;
+
+    machine set_thread_affinity_mask(
+        thread_handle: u64,
+        affinity_mask: u64
+    ) -> u64
+        reaches |core_wait|::WaitWake;
+}
+
+// @Volatile: every method signature and generic entry specialization below must
+// stay in sync with `bind_linux_x86_64`, `bind_linux_arm64`, `bind_macos_arm64`,
+// and `bind_macos_x86_64` in `build.omg`.
+// Eight aligned words cover `pthread_attr_t` on glibc x86-64 (56 bytes),
+// glibc AArch64 (64 bytes), and Darwin LP64 (64 bytes). Separate `*_default`
+// declarations let us pass a null attribute pointer without an unsafe cast.
+public boundary trait PosixThreadIo {
+    machine pthread_attr_init(
+        attributes: @mutable [u64; 8]
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_attr_setstacksize(
+        attributes: @mutable [u64; 8],
+        stack_size: u64
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_attr_destroy(
+        attributes: @mutable [u64; 8]
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_create_parallel<const Entry: PosixParallelThreadEntry::run>(
+        thread_out: @mutable u64,
+        attributes: @[u64; 8],
+        native callback start_routine from Entry,
+        argument: @|parallel_directory|::ParallelShared
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_create_parallel_default<const Entry: PosixParallelThreadEntry::run>(
+        thread_out: @mutable u64,
+        attributes: u64,
+        native callback start_routine from Entry,
+        argument: @|parallel_directory|::ParallelShared
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_create_chunk<const Entry: PosixChunkThreadEntry::run>(
+        thread_out: @mutable u64,
+        attributes: @[u64; 8],
+        native callback start_routine from Entry,
+        argument: @|parallel_file|::ChunkShared
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_create_chunk_default<const Entry: PosixChunkThreadEntry::run>(
+        thread_out: @mutable u64,
+        attributes: u64,
+        native callback start_routine from Entry,
+        argument: @|parallel_file|::ChunkShared
+    ) -> i32
+        reaches |core_wait|::WaitWake;
+
+    machine pthread_join(
+        handle: u64,
+        return_value: u64
+    ) -> i32
+        reaches |core_wait|::WaitWake
+        blocks?;
+
+    machine sysconf(
+        name: i32
+    ) -> i64
+        reaches |core_wait|::WaitWake;
+}
+
+// @Volatile: bound to `/usr/lib/libSystem.B.dylib::_pthread_set_qos_class_self_np`
+// in `build.omg` (`bind_macos_arm64` and `bind_macos_x86_64`).
+public boundary trait DarwinThreadIo {
+    machine pthread_set_qos_class_self_np(
+        quality_of_service: u32,
+        relative_priority: i32
+    ) -> i32
+        reaches none;
+}
+
+// On multi-CCD/multi-L3 Windows hosts (2+ L3 domains with at least 4 logical
+// processors in the first domain), return the first L3 affinity mask so all
+// threads stay within one shared L3 cache domain. Returns 0 on single-L3 hosts,
+// VMs, or query failure.
+machine windows_first_l3_affinity_mask(
+) -> u64
+    reaches |core_wait|::WaitWake
+{
+    mutable info_buffer: [u64; 1024];
+    mutable returned_bytes: u32 = WINDOWS_PROCESSOR_INFO_BYTES;
+    let query_succeeded: i32 = WindowsThreadIo::get_logical_processor_information_ex(WINDOWS_RELATION_CACHE, @mutable info_buffer, @mutable returned_bytes);
+    let total_bytes: u64 = returned_bytes as u64;
+    let word_limit: u64 = match total_bytes <= 8192u64 {
+        true -> total_bytes / 8u64,
+        false -> WINDOWS_PROCESSOR_INFO_WORDS
+    };
+    transition query_succeeded == 0i32 || word_limit == 0u64 {
+        true -> 0u64,
+        false -> scan_cache_records(@info_buffer, 0u64, word_limit, 0u64, 0u64, 0u64)
+    }
+
+    machine scan_cache_records(
+        records: @[u64; 1024],
+        word_offset: u64,
+        word_limit: u64,
+        first_l3_mask: u64,
+        first_l3_group: u64,
+        l3_domain_count: u64
+    ) -> u64
+        requires word_offset <= word_limit && word_limit <= WINDOWS_PROCESSOR_INFO_WORDS
+        terminates by word_limit - word_offset
+        reaches none
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_word_offset: u64 = word_offset;
+        mutable next_first_mask: u64 = first_l3_mask;
+        mutable next_first_group: u64 = first_l3_group;
+        mutable next_domain_count: u64 = l3_domain_count;
+        match word_offset < word_limit {
+            false -> {},
+            true -> {
+                let header_word: u64 = records[word_offset];
+                let relationship: u64 = header_word & 4294967295u64;
+                let record_bytes: u64 = header_word >> 32u64;
+                let record_words: u64 = record_bytes / 8u64;
+                let candidate_next_offset: u64 = word_offset +| record_words;
+                match record_words == 0u64 || (record_bytes & 7u64) != 0u64 || candidate_next_offset <= word_offset || candidate_next_offset > word_limit {
+                    true -> {},
+                    false -> {
+                        let is_l3_cache: bool8 = relationship == (WINDOWS_RELATION_CACHE as u64) && record_bytes >= WINDOWS_CACHE_RECORD_MIN_BYTES
+                            && word_offset + 5u64 < word_limit && (records[word_offset + 1u64] & 255u64) == WINDOWS_CACHE_LEVEL_L3;
+                        let candidate_mask: u64 = match is_l3_cache {
+                            true -> records[word_offset + 5u64],
+                            false -> 0u64
+                        };
+                        let candidate_group: u64 = match is_l3_cache && record_bytes >= WINDOWS_CACHE_RECORD_GROUP_BYTES && word_offset + 6u64 < word_limit {
+                            true -> records[word_offset + 6u64] & 65535u64,
+                            false -> 0u64
+                        };
+                        let is_first_l3: bool8 = first_l3_mask == 0u64 && candidate_mask != 0u64;
+                        let is_distinct_l3: bool8 = candidate_mask != 0u64 && (is_first_l3 || candidate_mask != first_l3_mask || candidate_group != first_l3_group);
+                        next_first_mask = match is_first_l3 {
+                            true -> candidate_mask,
+                            false -> first_l3_mask
+                        };
+                        next_first_group = match is_first_l3 {
+                            true -> candidate_group,
+                            false -> first_l3_group
+                        };
+                        next_domain_count = match is_distinct_l3 {
+                            true -> l3_domain_count +| 1u64,
+                            false -> l3_domain_count
+                        };
+                        next_word_offset = candidate_next_offset;
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        let final_result: u64 = match should_continue {
+            true -> 0u64,
+            false ->
+                match l3_domain_count >= WINDOWS_MIN_L3_DOMAINS && first_l3_mask != 0u64 && |bit_manipulation|::popcnt_u64(first_l3_mask) >= WINDOWS_MIN_L3_THREADS {
+                    true -> first_l3_mask,
+                    false -> 0u64
+                }
+        };
+        transition should_continue && next_word_offset > word_offset && next_word_offset <= word_limit {
+            true -> scan_cache_records(records, next_word_offset, word_limit, next_first_mask, next_first_group, next_domain_count),
+            false -> final_result
+        }
+    }
+}
+
+machine windows_system_processor_count(
+) -> u64
+    reaches |core_wait|::WaitWake
+{
+    mutable system_info: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    WindowsThreadIo::get_system_info(@mutable system_info);
+    // SYSTEM_INFO.dwNumberOfProcessors starts at byte 32 on both Win64 ABIs.
+    let processor_count: u64 = system_info[4u64] & 4294967295u64;
+    transition processor_count == 0u64 {
+        true -> 1u64,
+        false -> processor_count
+    }
+}
+
+machine windows_cpu_count(
+) -> u64
+    reaches |core_wait|::WaitWake
+{
+    let l3_affinity_mask: u64 = windows_first_l3_affinity_mask();
+    let result_count: u64 = match l3_affinity_mask != 0u64 {
+        true -> {
+            let current_thread: u64 = WindowsThreadIo::get_current_thread();
+            let previous_mask: u64 = WindowsThreadIo::set_thread_affinity_mask(current_thread, l3_affinity_mask);
+            match previous_mask != 0u64 {
+                true -> |bit_manipulation|::popcnt_u64(l3_affinity_mask),
+                false -> windows_system_processor_count()
+            }
+        },
+        false -> windows_system_processor_count()
+    };
+    result_count
+}
+
+machine windows_pin_worker_thread(
+    thread_handle: u64
+)
+    reaches |core_wait|::WaitWake
+{
+    match thread_handle != 0u64 {
+        true -> {
+            let l3_affinity_mask: u64 = windows_first_l3_affinity_mask();
+            match l3_affinity_mask != 0u64 {
+                true -> {
+                    _ = WindowsThreadIo::set_thread_affinity_mask(thread_handle, l3_affinity_mask);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine windows_join(
+    handle: u64
+)
+    reaches |core_wait|::WaitWake
+    blocks?
+{
+    match handle != 0u64 {
+        true -> {
+            _ = blocks? WindowsThreadIo::wait_for_single_object(handle, INFINITE_WAIT_MILLISECONDS);
+            _ = WindowsThreadIo::close_handle(handle);
+        },
+        false -> {}
+    };
+}
+
+machine posix_cpu_count(
+    online_processors: i32
+) -> u64
+    reaches |core_wait|::WaitWake
+{
+    let processor_count: i64 = PosixThreadIo::sysconf(online_processors);
+    transition processor_count > 0i64 {
+        true -> processor_count as u64,
+        false -> 1u64
+    }
+}
+
+machine posix_join(
+    handle: u64
+)
+    reaches |core_wait|::WaitWake
+    blocks?
+{
+    match handle != 0u64 {
+        true -> {
+            _ = blocks? PosixThreadIo::pthread_join(handle, 0u64);
+        },
+        false -> {}
+    };
+}
+
+// The caller owns initialized attributes only on success. In particular,
+// never pass a partially initialized object to pthread_create.
+machine prepare_worker_stack(
+    attributes: @mutable [u64; 8]
+) -> bool8
+    reaches |core_wait|::WaitWake
+{
+    let prepared: bool8 = match PosixThreadIo::pthread_attr_init(attributes) == 0i32 {
+        false -> false,
+        true -> {
+            match PosixThreadIo::pthread_attr_setstacksize(attributes, WORKER_STACK_BYTES) == 0i32 {
+                true -> true,
+                false -> {
+                    _ = PosixThreadIo::pthread_attr_destroy(attributes);
+                    false
+                }
+            }
+        }
+    };
+    prepared
+}
+
+public WindowsParallelWorkerEntry satisfies WindowsParallelThreadEntry {
+    machine run(
+        shared: @|parallel_directory|::ParallelShared
+    ) -> u32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        blocks? |parallel_directory|::parallel_worker_main(shared);
+        0u32
+    }
+}
+
+public WindowsParallelThreadPlatform satisfies |parallel_directory|::ParallelThreadPlatform {
+    machine logical_cpu_count(
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        let count: u64 = windows_cpu_count();
+        transition count > WINDOWS_DIR_MAX_WORKERS {
+            true -> WINDOWS_DIR_MAX_WORKERS,
+            false -> count
+        }
+    }
+
+    machine spawn_worker(
+        shared: @|parallel_directory|::ParallelShared
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        mutable thread_id: u32 = 0u32;
+        let thread_handle: u64 = WindowsThreadIo::create_parallel_thread::<WindowsParallelWorkerEntry::run>(
+            0u64,
+            WORKER_STACK_BYTES,
+            shared,
+            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            @mutable thread_id
+        );
+        windows_pin_worker_thread(thread_handle);
+        thread_handle
+    }
+
+    machine join_worker(
+        handle: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+    {
+        blocks? windows_join(handle);
+    }
+}
+
+public WindowsChunkWorkerEntry satisfies WindowsChunkThreadEntry {
+    machine run(
+        shared: @|parallel_file|::ChunkShared
+    ) -> u32
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        blocks? |parallel_file|::chunk_worker_main(shared);
+        0u32
+    }
+}
+
+public WindowsChunkThreadPlatform satisfies |parallel_file|::ChunkThreadPlatform {
+    machine logical_cpu_count(
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        windows_cpu_count()
+    }
+
+    machine spawn_worker(
+        shared: @|parallel_file|::ChunkShared
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        mutable thread_id: u32 = 0u32;
+        let thread_handle: u64 = WindowsThreadIo::create_chunk_thread::<WindowsChunkWorkerEntry::run>(
+            0u64,
+            WORKER_STACK_BYTES,
+            shared,
+            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            @mutable thread_id
+        );
+        windows_pin_worker_thread(thread_handle);
+        thread_handle
+    }
+
+    machine join_worker(
+        handle: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+    {
+        blocks? windows_join(handle);
+    }
+}
+
+public LinuxParallelWorkerEntry satisfies PosixParallelThreadEntry {
+    machine run(
+        shared: @|parallel_directory|::ParallelShared
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        blocks? |parallel_directory|::parallel_worker_main(shared);
+        0u64
+    }
+}
+
+public LinuxParallelThreadPlatform satisfies |parallel_directory|::ParallelThreadPlatform {
+    machine logical_cpu_count(
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        posix_cpu_count(LINUX_ONLINE_PROCESSORS)
+    }
+
+    machine spawn_worker(
+        shared: @|parallel_directory|::ParallelShared
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        mutable handle: u64 = 0u64;
+        mutable attributes: [u64; 8];
+        let create_status: i32 = match prepare_worker_stack(@mutable attributes) {
+            true -> {
+                let status: i32 = PosixThreadIo::pthread_create_parallel::<LinuxParallelWorkerEntry::run>(@mutable handle, @attributes, shared);
+                _ = PosixThreadIo::pthread_attr_destroy(@mutable attributes);
+                status
+            },
+            false -> PosixThreadIo::pthread_create_parallel_default::<LinuxParallelWorkerEntry::run>(@mutable handle, 0u64, shared)
+        };
+        transition create_status == 0i32 {
+            true -> handle,
+            false -> 0u64
+        }
+    }
+
+    machine join_worker(
+        handle: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+    {
+        blocks? posix_join(handle);
+    }
+}
+
+public LinuxChunkWorkerEntry satisfies PosixChunkThreadEntry {
+    machine run(
+        shared: @|parallel_file|::ChunkShared
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        blocks? |parallel_file|::chunk_worker_main(shared);
+        0u64
+    }
+}
+
+public LinuxChunkThreadPlatform satisfies |parallel_file|::ChunkThreadPlatform {
+    machine logical_cpu_count(
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        posix_cpu_count(LINUX_ONLINE_PROCESSORS)
+    }
+
+    machine spawn_worker(
+        shared: @|parallel_file|::ChunkShared
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        mutable handle: u64 = 0u64;
+        mutable attributes: [u64; 8];
+        let create_status: i32 = match prepare_worker_stack(@mutable attributes) {
+            true -> {
+                let status: i32 = PosixThreadIo::pthread_create_chunk::<LinuxChunkWorkerEntry::run>(@mutable handle, @attributes, shared);
+                _ = PosixThreadIo::pthread_attr_destroy(@mutable attributes);
+                status
+            },
+            false -> PosixThreadIo::pthread_create_chunk_default::<LinuxChunkWorkerEntry::run>(@mutable handle, 0u64, shared)
+        };
+        transition create_status == 0i32 {
+            true -> handle,
+            false -> 0u64
+        }
+    }
+
+    machine join_worker(
+        handle: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+    {
+        blocks? posix_join(handle);
+    }
+}
+
+public DarwinParallelWorkerEntry satisfies PosixParallelThreadEntry {
+    machine run(
+        shared: @|parallel_directory|::ParallelShared
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        // @Volatile: `33` is `QOS_CLASS_USER_INTERACTIVE` (`<sys/qos.h>`); biases Apple Silicon scheduling onto P-cores.
+        _ = DarwinThreadIo::pthread_set_qos_class_self_np(33u32, 0i32);
+        blocks? |parallel_directory|::parallel_worker_main(shared);
+        0u64
+    }
+}
+
+public DarwinParallelThreadPlatform satisfies |parallel_directory|::ParallelThreadPlatform {
+    machine logical_cpu_count(
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        posix_cpu_count(DARWIN_ONLINE_PROCESSORS)
+    }
+
+    machine spawn_worker(
+        shared: @|parallel_directory|::ParallelShared
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        mutable handle: u64 = 0u64;
+        mutable attributes: [u64; 8];
+        let create_status: i32 = match prepare_worker_stack(@mutable attributes) {
+            true -> {
+                let status: i32 = PosixThreadIo::pthread_create_parallel::<DarwinParallelWorkerEntry::run>(@mutable handle, @attributes, shared);
+                _ = PosixThreadIo::pthread_attr_destroy(@mutable attributes);
+                status
+            },
+            false -> PosixThreadIo::pthread_create_parallel_default::<DarwinParallelWorkerEntry::run>(@mutable handle, 0u64, shared)
+        };
+        transition create_status == 0i32 {
+            true -> handle,
+            false -> 0u64
+        }
+    }
+
+    machine join_worker(
+        handle: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+    {
+        blocks? posix_join(handle);
+    }
+}
+
+public DarwinChunkWorkerEntry satisfies PosixChunkThreadEntry {
+    machine run(
+        shared: @|parallel_file|::ChunkShared
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        // @Volatile: `33` is `QOS_CLASS_USER_INTERACTIVE` (`<sys/qos.h>`); biases Apple Silicon scheduling onto P-cores.
+        _ = DarwinThreadIo::pthread_set_qos_class_self_np(33u32, 0i32);
+        blocks? |parallel_file|::chunk_worker_main(shared);
+        0u64
+    }
+}
+
+public DarwinChunkThreadPlatform satisfies |parallel_file|::ChunkThreadPlatform {
+    machine logical_cpu_count(
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        posix_cpu_count(DARWIN_ONLINE_PROCESSORS)
+    }
+
+    machine spawn_worker(
+        shared: @|parallel_file|::ChunkShared
+    ) -> u64
+        reaches |core_wait|::WaitWake
+    {
+        mutable handle: u64 = 0u64;
+        mutable attributes: [u64; 8];
+        let create_status: i32 = match prepare_worker_stack(@mutable attributes) {
+            true -> {
+                let status: i32 = PosixThreadIo::pthread_create_chunk::<DarwinChunkWorkerEntry::run>(@mutable handle, @attributes, shared);
+                _ = PosixThreadIo::pthread_attr_destroy(@mutable attributes);
+                status
+            },
+            false -> PosixThreadIo::pthread_create_chunk_default::<DarwinChunkWorkerEntry::run>(@mutable handle, 0u64, shared)
+        };
+        transition create_status == 0i32 {
+            true -> handle,
+            false -> 0u64
+        }
+    }
+
+    machine join_worker(
+        handle: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?
+    {
+        blocks? posix_join(handle);
+    }
+}

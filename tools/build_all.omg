@@ -1,0 +1,424 @@
+// Pure-Omega 6-target cross-compiler packager for `ogrep`.
+// Replaces `tools/build_all.py`: builds each selected target into an isolated
+// scratch build directory under `target/`, publishes only `dist/<target>/ogrep[.exe]`,
+// and cleans up the scratch tree so `target/release/` stays untouched.
+
+use support.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/time/time_host.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+const TARGET_COUNT: u64 = 6u64;
+
+machine target_name_by_index(
+    index: u64
+) -> @[u8]
+    reaches none
+{
+    transition index {
+        0u64 -> "windows_x86_64",
+        1u64 -> "windows_arm64",
+        2u64 -> "linux_x86_64",
+        3u64 -> "linux_arm64",
+        4u64 -> "macos_arm64",
+        _ -> "macos_x86_64"
+    }
+}
+
+machine target_index_from_name(
+    name: @[u8]
+) -> u64
+    reaches none
+{
+    let is_win_x64: bool8 = |support|::bytes_equal(name, "windows_x86_64");
+    let is_win_arm64: bool8 = |support|::bytes_equal(name, "windows_arm64");
+    let is_lin_x64: bool8 = |support|::bytes_equal(name, "linux_x86_64");
+    let is_lin_arm64: bool8 = |support|::bytes_equal(name, "linux_arm64");
+    let is_mac_arm64: bool8 = |support|::bytes_equal(name, "macos_arm64");
+    let is_mac_x64: bool8 = |support|::bytes_equal(name, "macos_x86_64");
+    transition {
+        is_win_x64 -> 0u64,
+        is_win_arm64 -> 1u64,
+        is_lin_x64 -> 2u64,
+        is_lin_arm64 -> 3u64,
+        is_mac_arm64 -> 4u64,
+        is_mac_x64 -> 5u64,
+        _ -> TARGET_COUNT
+    }
+}
+
+machine target_suffix(
+    target: @[u8]
+) -> @[u8]
+    reaches none
+{
+    let is_windows_target: bool8 = |support|::starts_with(target, "windows_");
+    transition is_windows_target {
+        true -> ".exe",
+        false -> ""
+    }
+}
+
+public machine print_build_all_help()
+    reaches |proc_auth|::StandardOutput
+{
+    |console|::Console::write_line("Usage: ogrep-tools build-all [--omega PATH] [--target TARGET]...");
+    |console|::Console::write_line("");
+    |console|::Console::write_line("Cross-compile ogrep into dist/<target>/ for the selected hosted targets.");
+    |console|::Console::write_line("");
+    |console|::Console::write_line("Options:");
+    |console|::Console::write_line("  --omega PATH     Compiler path (default: OMEGA_COMPILER or omega on PATH)");
+    |console|::Console::write_line("  --target TARGET  Build this target (repeatable, defaults to all six):");
+    |console|::Console::write_line("                   windows_x86_64, windows_arm64, linux_x86_64,");
+    |console|::Console::write_line("                   linux_arm64, macos_arm64, macos_x86_64");
+    |console|::Console::write_line("  --help           Show this help message and exit");
+}
+
+public machine run_build_all(
+    first_arg_index: u64
+) -> u32
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable omega_override: [u8; 512];
+    mutable omega_override_len: u64 = 0u64;
+    mutable selected: [bool8; 6];
+    mutable any_selected: bool8 = false;
+    mutable show_help: bool8 = false;
+
+    let parse_ok: bool8 = parse_args(
+        first_arg_index,
+        @mutable omega_override[..],
+        @mutable omega_override_len,
+        @mutable selected[..],
+        @mutable any_selected,
+        @mutable show_help
+    );
+    let result_value: u32 = match {
+        show_help -> {
+            print_build_all_help();
+            0u32
+        },
+        !parse_ok -> 2u32,
+        _ -> {
+            mutable compiler_spec: [u8; 512];
+            let spec_len: u64 = resolve_compiler_spec(@omega_override[0u64..|support|::min_u64(omega_override_len, 512u64)], @mutable compiler_spec[..]);
+            mutable compiler_path: [u8; 1024];
+            let compiler_len: u64 = blocks? |support|::resolve_executable(@compiler_spec[0u64..spec_len], @mutable compiler_path[..]);
+            let result_value: u32 = match compiler_len == 0u64 {
+                true -> {
+                    |stderr|::ErrorConsole::write("ogrep-tools: Omega compiler not found: ");
+                    |stderr|::ErrorConsole::write_line(@compiler_spec[0u64..spec_len]);
+                    2u32
+                },
+                false -> blocks? build_selected(@compiler_path[0u64..compiler_len], @selected[..], any_selected, 0u64)
+            };
+            result_value
+        }
+    };
+    result_value
+
+    machine parse_args(
+        index: u64,
+        omega_override: @mutable [u8],
+        omega_override_len: @mutable u64,
+        selected: @mutable [bool8],
+        any_selected: @mutable bool8,
+        show_help: @mutable bool8
+    ) -> bool8
+        requires selected.length == TARGET_COUNT
+        terminates?
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
+    {
+        mutable arg_buf: [u8; 512];
+        mutable next_index: u64 = index;
+        mutable keep_going: bool8 = false;
+        mutable done_ok: bool8 = true;
+        let arg_read: |support|::ReadResult = |support|::read_argument_into(index, @mutable arg_buf[..]);
+        match index < 4096u64 {
+            false -> {
+                done_ok = false;
+            },
+            true ->
+                match arg_read {
+                    |support|::ReadResult::End -> {},
+                    |support|::ReadResult::Failed -> {
+                        |stderr|::ErrorConsole::write_line("ogrep-tools: failed to read argument");
+                        done_ok = false;
+                    },
+                    |support|::ReadResult::Ok { length } -> {
+                        let arg: @[u8] = @arg_buf[0u64..|support|::min_u64(length, 512u64)];
+                        let is_help: bool8 = |support|::bytes_equal(arg, "--help");
+                        let is_omega: bool8 = |support|::bytes_equal(arg, "--omega");
+                        let is_omega_eq: bool8 = arg.length >= 8u64 && |support|::starts_with(arg, "--omega=");
+                        let is_target: bool8 = |support|::bytes_equal(arg, "--target");
+                        let is_target_eq: bool8 = arg.length >= 9u64 && |support|::starts_with(arg, "--target=");
+                        match {
+                            is_help -> {
+                                $show_help = true;
+                            },
+                            is_omega -> {
+                                let next_res: |support|::ReadResult = |support|::read_argument_into(index + 1u64, omega_override);
+                                match next_res {
+                                    |support|::ReadResult::Ok { length as value_len } -> {
+                                        $omega_override_len = value_len;
+                                        next_index = index + 2u64;
+                                        keep_going = true;
+                                    },
+                                    _ -> {
+                                        |stderr|::ErrorConsole::write_line("ogrep-tools: --omega requires a path");
+                                        done_ok = false;
+                                    }
+                                };
+                            },
+                            is_omega_eq -> {
+                                let value: @[u8] = @arg[8u64..arg.length];
+                                $omega_override_len = |support|::copy_slice(omega_override, value);
+                                next_index = index + 1u64;
+                                keep_going = true;
+                            },
+                            is_target -> {
+                                mutable value_buf: [u8; 128];
+                                match |support|::read_argument_into(index + 1u64, @mutable value_buf[..]) {
+                                    |support|::ReadResult::Ok { length as value_len } ->
+                                        match record_target(@value_buf[0u64..|support|::min_u64(value_len, 128u64)], selected, any_selected) {
+                                            true -> {
+                                                next_index = index + 2u64;
+                                                keep_going = true;
+                                            },
+                                            false -> {
+                                                done_ok = false;
+                                            }
+                                        },
+                                    _ -> {
+                                        |stderr|::ErrorConsole::write_line("ogrep-tools: --target requires a target name");
+                                        done_ok = false;
+                                    }
+                                };
+                            },
+                            is_target_eq ->
+                                match record_target(@arg[9u64..arg.length], selected, any_selected) {
+                                    true -> {
+                                        next_index = index + 1u64;
+                                        keep_going = true;
+                                    },
+                                    false -> {
+                                        done_ok = false;
+                                    }
+                                },
+                            _ -> {
+                                |stderr|::ErrorConsole::write("ogrep-tools: unknown build-all option: ");
+                                |stderr|::ErrorConsole::write_line(arg);
+                                done_ok = false;
+                            }
+                        };
+                    }
+                }
+        };
+        transition keep_going {
+            true -> parse_args(next_index, omega_override, omega_override_len, selected, any_selected, show_help),
+            false -> done_ok
+        }
+    }
+
+    machine record_target(
+        name: @[u8],
+        selected: @mutable [bool8],
+        any_selected: @mutable bool8
+    ) -> bool8
+        requires selected.length == TARGET_COUNT
+        reaches |proc_auth|::StandardError
+    {
+        let slot: u64 = target_index_from_name(name);
+        let result_value: bool8 = match slot < TARGET_COUNT {
+            true -> {
+                selected[slot] = true;
+                $any_selected = true;
+                true
+            },
+            false -> {
+                |stderr|::ErrorConsole::write("ogrep-tools: unsupported target: ");
+                |stderr|::ErrorConsole::write_line(name);
+                false
+            }
+        };
+        result_value
+    }
+
+    machine resolve_compiler_spec(
+        override_spec: @[u8],
+        destination: @mutable [u8]
+    ) -> u64
+        ensures result <= destination.length
+        reaches |proc_auth|::ProcessArguments
+    {
+        let result_value: u64 = match override_spec.length > 0u64 {
+            true -> |support|::copy_slice(destination, override_spec),
+            false ->
+                match |support|::read_env_into("OMEGA_COMPILER", destination) {
+                    |support|::ReadResult::Ok { length } ->
+                        match length > 0u64 {
+                            true -> |support|::min_u64(length, destination.length),
+                            false -> |support|::copy_slice(destination, "omega")
+                        },
+                    _ -> |support|::copy_slice(destination, "omega")
+                }
+        };
+        result_value
+    }
+
+    machine build_selected(
+        compiler: @[u8],
+        selected: @[bool8],
+        any_selected: bool8,
+        index: u64
+    ) -> u32
+        requires selected.length == TARGET_COUNT && index <= TARGET_COUNT
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |time_host|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let more: bool8 = index < TARGET_COUNT;
+        let step_ok: bool8 = match more {
+            false -> true,
+            true -> {
+                let should_build: bool8 = !any_selected || selected[index];
+                match should_build {
+                    false -> true,
+                    true -> blocks? build_one_target(compiler, target_name_by_index(index))
+                }
+            }
+        };
+        transition {
+            !more -> 0u32,
+            !step_ok -> 1u32,
+            _ -> blocks? build_selected(compiler, selected, any_selected, index + 1u64)
+        }
+    }
+
+    machine build_one_target(
+        compiler: @[u8],
+        target: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |time_host|::TimeHost + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let suffix: @[u8] = target_suffix(target);
+        |console|::Console::write("Building ");
+        |console|::Console::write_line(target);
+
+        let target_dir_ok: bool8 = blocks? |support|::ensure_dir_all("target");
+        let result_value: bool8 = match target_dir_ok {
+            false -> {
+                |stderr|::ErrorConsole::write_line("ogrep-tools: failed to create target/");
+                false
+            },
+            true -> {
+                mutable prefix_buf: [u8; 64];
+                mutable prefix_cursor: u64 = 0u64;
+                _ = |support|::append_bytes(@mutable prefix_buf[..], @mutable prefix_cursor, target);
+                _ = |support|::append_byte(@mutable prefix_buf[..], @mutable prefix_cursor, 45u8);
+                let prefix_len: u64 = |support|::min_u64(prefix_cursor, 64u64);
+
+                mutable scratch_dir: [u8; 512];
+                let scratch_len: u64 = |support|::format_unique_dir("target", @prefix_buf[0u64..prefix_len], @mutable scratch_dir[..]);
+                let scratch_slice: @[u8] = @scratch_dir[0u64..scratch_len];
+
+                mutable product_dir: [u8; 512];
+                let product_len: u64 = |support|::join_path(scratch_slice, "product", @mutable product_dir[..]);
+                let product_slice: @[u8] = @product_dir[0u64..product_len];
+
+                let args: [@[u8]; 6] = [
+                    "build",
+                    "--target",
+                    target,
+                    "--build-dir",
+                    product_slice,
+                    "build.omg"
+                ];
+                let code: u32 = blocks? |support|::run_inherited(compiler, @args[..], ".");
+                let result_value: bool8 = match code != 0u32 {
+                    true -> {
+                        blocks? |support|::remove_dir_tree(scratch_slice);
+                        |stderr|::ErrorConsole::write("ogrep-tools: failed to build ");
+                        |stderr|::ErrorConsole::write_line(target);
+                        false
+                    },
+                    false -> {
+                        let published: bool8 = blocks? publish_binary(product_slice, target, suffix);
+                        blocks? |support|::remove_dir_tree(scratch_slice);
+                        published
+                    }
+                };
+                result_value
+            }
+        };
+        result_value
+    }
+
+    machine publish_binary(
+        product_dir: @[u8],
+        target: @[u8],
+        suffix: @[u8]
+    ) -> bool8
+        blocks?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable src_name: [u8; 64];
+        mutable src_name_cursor: u64 = 0u64;
+        _ = |support|::append_bytes(@mutable src_name[..], @mutable src_name_cursor, "omega-program");
+        _ = |support|::append_bytes(@mutable src_name[..], @mutable src_name_cursor, suffix);
+        let src_name_len: u64 = |support|::min_u64(src_name_cursor, 64u64);
+
+        mutable src_path: [u8; 512];
+        let src_len: u64 = |support|::join_path(product_dir, @src_name[0u64..src_name_len], @mutable src_path[..]);
+
+        mutable dist_dir: [u8; 256];
+        let dist_dir_len: u64 = |support|::join_path("dist", target, @mutable dist_dir[..]);
+
+        mutable dst_name: [u8; 32];
+        mutable dst_name_cursor: u64 = 0u64;
+        _ = |support|::append_bytes(@mutable dst_name[..], @mutable dst_name_cursor, "ogrep");
+        _ = |support|::append_bytes(@mutable dst_name[..], @mutable dst_name_cursor, suffix);
+        let dst_name_len: u64 = |support|::min_u64(dst_name_cursor, 32u64);
+
+        mutable dst_path: [u8; 512];
+        let dst_len: u64 = |support|::join_path(@dist_dir[0u64..dist_dir_len], @dst_name[0u64..dst_name_len], @mutable dst_path[..]);
+
+        let src_slice: @[u8] = @src_path[0u64..src_len];
+        let dst_slice: @[u8] = @dst_path[0u64..dst_len];
+        let dist_ready: bool8 = blocks? |support|::ensure_dir_all(@dist_dir[0u64..dist_dir_len]);
+        let result_value: bool8 = match dist_ready && |byte_obs|::no_nul(src_slice) && |byte_obs|::no_nul(dst_slice) {
+            false -> {
+                |stderr|::ErrorConsole::write_line("ogrep-tools: failed to prepare dist/<target>/");
+                false
+            },
+            true -> {
+                _ = blocks? |fs|::Filesystem::remove(dst_slice as + |fs_paths|::Path);
+                let result_value: bool8 = match blocks? |fs|::Filesystem::rename(src_slice as + |fs_paths|::Path, dst_slice as + |fs_paths|::Path) {
+                    |fs|::UnitResult::Ok -> {
+                        |console|::Console::write("Built ");
+                        |console|::Console::write_line(dst_slice);
+                        true
+                    },
+                    |fs|::UnitResult::Error { kind as _ } -> {
+                        |stderr|::ErrorConsole::write("ogrep-tools: failed to publish ");
+                        |stderr|::ErrorConsole::write_line(dst_slice);
+                        false
+                    }
+                };
+                result_value
+            }
+        };
+        result_value
+    }
+}

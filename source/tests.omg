@@ -1,0 +1,65 @@
+// Registers the seven Psi unit test suites (`cli`, `output`, `literal`, `regex`,
+// `walker`, `glob`, and `teddy`) under `Suite::run` for `omega run --tests build.omg`.
+
+use source/application/cli.omg;
+use source/application/output.omg;
+use source/subsystems/matching/literal.omg;
+use source/subsystems/matching/regex.omg;
+use source/subsystems/traversal/walker.omg;
+use source/subsystems/traversal/glob.omg;
+use source/subsystems/matching/teddy.omg;
+
+public trait Suite {
+    machine run()
+        terminates?
+        crashes? Trap;
+}
+
+public machine test_cli_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap {
+    |cli|::test_cli();
+}
+
+public machine test_output_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap {
+    |output|::test_output();
+}
+
+public machine test_literal_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap {
+    |literal|::test_literal();
+}
+
+public machine test_regex_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap {
+    |regex|::test_regex();
+}
+
+public machine test_walker_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap {
+    |walker|::test_walker();
+}
+
+public machine test_glob_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap {
+    |glob|::test_glob();
+}
+
+public machine test_teddy_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap {
+    |teddy|::test_teddy();
+}

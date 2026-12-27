@@ -1,0 +1,1105 @@
+// Streaming full-word CLI argument parser for `application/`: folds one argv
+// slice per call without retaining borrows and rejects single-letter flags with exit 2.
+//
+// @Volatile[ 2026-12-27]: Flag names, value syntax, `usage_text`, and flag
+// precedence/rejection rules must stay in sync with `tools/oracle.py` and `README.md`.
+use source/foundation/types.omg;
+use source/subsystems/traversal/glob.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public machine version_text(
+) -> @[u8]
+    reaches none
+{
+    "ogrep 0.1.0"
+}
+
+public machine usage_text(
+) -> @[u8]
+    reaches none
+{
+    "Usage: ogrep [OPTIONS] PATTERN [PATH ...]\n       ogrep [OPTIONS] --pattern PATTERN ... [PATH ...]\n       ogrep [OPTIONS] --pattern-file PATH ... [PATH ...]\n       ogrep --list-files [OPTIONS] [PATH ...]\n       ogrep --list-types\n\nExplicit full-word flags only (single-letter flags are rejected).\nPass values as --flag VALUE or --flag=VALUE. Use -- to stop parsing options.\n\nPattern matching:\n  --pattern PATTERN           Search for PATTERN (repeatable)\n  --pattern-file PATH         Read one pattern per line from PATH (repeatable)\n  --literal                   Treat patterns as literal text instead of regex\n  --ignore-case               Ignore ASCII case\n  --case-sensitive            Match case exactly (default)\n  --smart-case                Ignore case unless any pattern contains uppercase A-Z\n  --invert-match              Select lines that do not match\n  --whole-word                Match whole words only\n  --whole-line                Match entire lines only\n  --unicode                   Enable Unicode-aware regex matching (default)\n  --no-unicode                Disable Unicode-aware regex matching (ASCII byte mode)\n  --multiline                 Allow matches to span lines\n  --dot-matches-newline       Let . match newline, also across lines\n\nOutput formatting:\n  --show-line-numbers         Show 1-based line numbers\n  --hide-line-numbers         Hide line numbers\n  --show-columns              Show 1-based byte columns (implies line numbers unless hidden)\n  --show-byte-offset          Show 0-based byte offsets of lines or individual matches\n  --show-paths                Show file paths before matches\n  --hide-paths                Hide file paths\n  --heading                   Group results under each file path (default on terminals)\n  --no-heading                Show paths on individual records when enabled\n  --count-lines               Print the count of matching lines per file\n  --count-matches             Print the total count of individual matches per file\n  --list-matching-files       Print only paths of files with at least one match\n  --list-non-matching-files   Print only paths of files with no matches\n  --list-files                List searchable file paths without searching\n  --only-matches              Print only the matched substring of each match\n  --replace TEMPLATE          Replace matches in output ($0, ${0}, $&, $$)\n  --json                      Emit newline-delimited JSON search events\n  --stats                     Print search totals\n  --passthrough               Include non-matching lines in output\n  --context-after NUM         Show NUM lines after each match\n  --context-before NUM        Show NUM lines before each match\n  --context NUM               Show NUM lines before and after each match\n  --max-matches NUM           Stop searching each file after NUM matching lines\n  --quiet                     Suppress output and exit immediately on first match\n  --color MODE                Color output: never, always, or auto\n\nInput and traversal:\n  --stdin                     Read input from standard input\n  --include-hidden            Include hidden files and directories\n  --glob PATTERN              Include matching paths, or exclude with ! (repeatable)\n  --exclude-glob PATTERN      Exclude matching paths (repeatable)\n  --glob-case-insensitive PATTERN\n                              Apply a case-insensitive glob (repeatable, ! excludes)\n  --type NAME                 Include a built-in file type (repeatable)\n  --exclude-type NAME         Exclude a built-in file type (repeatable)\n  --list-types                List built-in file types and their globs\n  --no-ignore-vcs             Skip .gitignore rules only\n  --no-ignore                 Skip .gitignore, .ignore and .rgignore rules\n  --follow-symlinks           Follow symbolic links during traversal\n  --sort-paths                Search files in path order\n  --max-depth NUM             Limit directory traversal depth\n  --threads NUM               Use NUM worker threads (0 selects automatically)\n  --binary-as-text            Search binary files and print matches as text\n  --binary-detect             Search binary files and stop on first match\n  --null-delimited            Use NUL (0x00) instead of newline to delimit records\n  --suppress-errors           Suppress file and directory error messages\n\nGeneral:\n  --                          Treat remaining arguments as positional\n  --help                      Show this help message\n  --version                   Show version information\n"
+}
+
+public machine is_version_flag(
+    argument: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(argument, "--version")
+}
+
+public machine is_help_flag(
+    argument: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(argument, "--help")
+}
+
+public machine effective_case_insensitive(
+    config: @|types|::SearchConfig,
+    pattern: @[u8]
+) -> bool8
+    reaches none
+{
+    transition config.case_mode {
+        |types|::CaseMode::Sensitive -> false,
+        |types|::CaseMode::Insensitive -> true,
+        |types|::CaseMode::Smart -> no_uppercase(pattern, 0u64)
+    }
+
+    machine no_uppercase(
+        pattern: @[u8],
+        index: u64
+    ) -> bool8
+        requires index <= pattern.length
+        terminates by pattern.length - index
+        reaches none
+    {
+        transition {
+            index == pattern.length -> true,
+            pattern[index] >= 65u8 && pattern[index] <= 90u8 -> false,
+            _ -> no_uppercase(pattern, index + 1u64)
+        }
+    }
+}
+
+public machine should_show_paths(
+    config: @|types|::SearchConfig,
+    input_count: u64,
+    is_directory_search: bool8
+) -> bool8
+    reaches none
+{
+    !config.hide_paths && (config.show_paths || input_count > 1u64 || is_directory_search)
+}
+
+public machine should_show_line_numbers(
+    config: @|types|::SearchConfig,
+    is_stdout_tty: bool8
+) -> bool8
+    reaches none
+{
+    !config.hide_line_numbers && (config.show_line_numbers || config.show_columns || is_stdout_tty)
+}
+
+public machine should_show_heading(
+    config: @|types|::SearchConfig,
+    is_stdout_tty: bool8
+) -> bool8
+    reaches none
+{
+    let line_output: bool8 = (config.output_mode in |types|::OutputMode::Lines) || (config.output_mode in |types|::OutputMode::OnlyMatches);
+    transition {
+        config.hide_paths || config.json_output || !line_output -> false,
+        config.heading_mode in |types|::HeadingMode::Always -> true,
+        config.heading_mode in |types|::HeadingMode::Never -> false,
+        _ -> is_stdout_tty
+    }
+}
+
+// All indices refer to the original argv (program name is index zero).
+// Re-read argv[argument_index] and take bytes [start..end] to obtain the value.
+public data PatternSpan [copy] {
+    argument_index: u64;
+    start: u64;
+    end: u64;
+}
+
+public data ParseOutcome [copy] {
+    action: |types|::CliAction; // Terminal dispatch action (Search, Help, ListTypes, Version, Error).
+    config: |types|::SearchConfig; // Resolved search/output/traversal options.
+    error_code: |types|::SearchError; // Non-None only when action is CliAction::Error.
+    has_replace: bool8; // True when --replace was seen (replace_span may still be empty).
+    replace_span: PatternSpan; // Span of the last --replace template inside argv.
+    pattern_span: PatternSpan; // First pattern span (explicit --pattern or promoted first positional).
+    pattern_count: u64; // Total inline patterns; invariant: <= 64 (pattern_span + 63 additional).
+    additional_patterns: [PatternSpan; 63]; // Inline patterns 2..pattern_count in argv order.
+    pattern_file_count: u64; // Total --pattern-file paths; invariant: <= 16.
+    pattern_files: [PatternSpan; 16]; // --pattern-file path spans in argv order.
+    glob_filters: |glob|::GlobFilterSet; // Compiled --glob / --exclude-glob / --glob-case-insensitive rules.
+    type_filters: |glob|::FileTypeFilterSet; // Compiled --type / --exclude-type filters.
+    path_count: u64; // Valid entries in path_argument_indices; invariant: <= 64.
+    path_argument_indices: [u64; 64]; // 1-based argv indices of target paths (resolved in finish_arguments).
+}
+
+public data PendingValue [copy] {
+    case None;
+    case Pattern;
+    case PatternFile;
+    case Replace;
+    case Glob;
+    case ExcludeGlob;
+    case GlobCaseInsensitive;
+    case IncludeType;
+    case ExcludeType;
+    case ContextAfter;
+    case ContextBefore;
+    case ContextBoth;
+    case MaxMatches;
+    case MaxDepth;
+    case Threads;
+    case Color;
+}
+
+public data ParsedArguments [copy] {
+    outcome: ParseOutcome;
+    pending: PendingValue;
+    positional_only: bool8;
+    explicit_context_before: bool8;
+    explicit_context_after: bool8;
+    only_matches: bool8;
+    // An explicit pattern source or --list-files turns the first positional into a path.
+    has_first_positional: bool8;
+    first_positional: PatternSpan;
+}
+
+public machine new_arguments(
+) -> ParsedArguments
+    reaches none
+{
+    mutable state: ParsedArguments;
+    state.outcome.config = |types|::default_search_config();
+    state.outcome.action = |types|::CliAction::Search;
+    state.outcome.error_code = |types|::SearchError::None;
+    state.pending = PendingValue::None;
+    state
+}
+
+machine reject(
+    state: @mutable ParsedArguments,
+    code: |types|::SearchError
+)
+    reaches none
+{
+    state.outcome.action = |types|::CliAction::Error;
+    state.outcome.error_code = code;
+}
+
+machine invalid(
+    state: @mutable ParsedArguments
+)
+    reaches none
+{
+    reject(state, |types|::SearchError::InvalidArgument);
+}
+
+machine apply_flag(
+    state: @mutable ParsedArguments,
+    flag_name: @[u8]
+)
+    reaches none
+{
+    match {
+        |slice|::bytes_equal(flag_name, "--literal") -> {
+            state.outcome.config.literal_pattern = true;
+        },
+        |slice|::bytes_equal(flag_name, "--ignore-case") -> {
+            state.outcome.config.case_mode = |types|::CaseMode::Insensitive;
+        },
+        |slice|::bytes_equal(flag_name, "--case-sensitive") -> {
+            state.outcome.config.case_mode = |types|::CaseMode::Sensitive;
+        },
+        |slice|::bytes_equal(flag_name, "--smart-case") -> {
+            state.outcome.config.case_mode = |types|::CaseMode::Smart;
+        },
+        |slice|::bytes_equal(flag_name, "--invert-match") -> {
+            state.outcome.config.invert_match = true;
+        },
+        |slice|::bytes_equal(flag_name, "--whole-word") -> {
+            state.outcome.config.whole_word = true;
+            state.outcome.config.whole_line = false;
+        },
+        |slice|::bytes_equal(flag_name, "--whole-line") -> {
+            state.outcome.config.whole_line = true;
+            state.outcome.config.whole_word = false;
+        },
+        |slice|::bytes_equal(flag_name, "--unicode") -> {
+            state.outcome.config.unicode = true;
+        },
+        |slice|::bytes_equal(flag_name, "--no-unicode") -> {
+            state.outcome.config.unicode = false;
+        },
+        |slice|::bytes_equal(flag_name, "--multiline") -> {
+            state.outcome.config.multiline = true;
+        },
+        |slice|::bytes_equal(flag_name, "--dot-matches-newline") -> {
+            state.outcome.config.dot_matches_newline = true;
+        },
+        |slice|::bytes_equal(flag_name, "--pattern") -> {
+            state.pending = PendingValue::Pattern;
+        },
+        |slice|::bytes_equal(flag_name, "--pattern-file") -> {
+            state.pending = PendingValue::PatternFile;
+        },
+        |slice|::bytes_equal(flag_name, "--show-line-numbers") -> {
+            state.outcome.config.show_line_numbers = true;
+            state.outcome.config.hide_line_numbers = false;
+        },
+        |slice|::bytes_equal(flag_name, "--hide-line-numbers") -> {
+            state.outcome.config.hide_line_numbers = true;
+            state.outcome.config.show_line_numbers = false;
+        },
+        |slice|::bytes_equal(flag_name, "--show-columns") -> {
+            state.outcome.config.show_columns = true;
+        },
+        |slice|::bytes_equal(flag_name, "--show-byte-offset") -> {
+            state.outcome.config.show_byte_offset = true;
+        },
+        |slice|::bytes_equal(flag_name, "--heading") -> {
+            state.outcome.config.heading_mode = |types|::HeadingMode::Always;
+        },
+        |slice|::bytes_equal(flag_name, "--no-heading") -> {
+            state.outcome.config.heading_mode = |types|::HeadingMode::Never;
+        },
+        |slice|::bytes_equal(flag_name, "--show-paths") -> {
+            state.outcome.config.show_paths = true;
+            state.outcome.config.hide_paths = false;
+        },
+        |slice|::bytes_equal(flag_name, "--hide-paths") -> {
+            state.outcome.config.hide_paths = true;
+            state.outcome.config.show_paths = false;
+        },
+        |slice|::bytes_equal(flag_name, "--count-lines") -> {
+            state.outcome.config.output_mode = |types|::OutputMode::CountLines;
+        },
+        |slice|::bytes_equal(flag_name, "--count-matches") -> {
+            state.outcome.config.output_mode = |types|::OutputMode::CountMatches;
+        },
+        |slice|::bytes_equal(flag_name, "--list-matching-files") -> {
+            state.outcome.config.output_mode = |types|::OutputMode::ListMatchingFiles;
+        },
+        |slice|::bytes_equal(flag_name, "--list-non-matching-files") -> {
+            state.outcome.config.output_mode = |types|::OutputMode::ListNonMatchingFiles;
+        },
+        |slice|::bytes_equal(flag_name, "--list-files") -> {
+            state.outcome.config.list_files = true;
+        },
+        |slice|::bytes_equal(flag_name, "--only-matches") -> {
+            state.only_matches = true;
+        },
+        |slice|::bytes_equal(flag_name, "--replace") -> {
+            state.pending = PendingValue::Replace;
+        },
+        |slice|::bytes_equal(flag_name, "--json") -> {
+            state.outcome.config.json_output = true;
+        },
+        |slice|::bytes_equal(flag_name, "--stats") -> {
+            state.outcome.config.show_stats = true;
+        },
+        |slice|::bytes_equal(flag_name, "--passthrough") -> {
+            state.outcome.config.passthrough = true;
+        },
+        |slice|::bytes_equal(flag_name, "--context-after") -> {
+            state.pending = PendingValue::ContextAfter;
+        },
+        |slice|::bytes_equal(flag_name, "--context-before") -> {
+            state.pending = PendingValue::ContextBefore;
+        },
+        |slice|::bytes_equal(flag_name, "--context") -> {
+            state.pending = PendingValue::ContextBoth;
+        },
+        |slice|::bytes_equal(flag_name, "--max-matches") -> {
+            state.pending = PendingValue::MaxMatches;
+        },
+        |slice|::bytes_equal(flag_name, "--quiet") -> {
+            state.outcome.config.quiet = true;
+        },
+        |slice|::bytes_equal(flag_name, "--stdin") -> {
+            state.outcome.config.read_stdin = true;
+        },
+        |slice|::bytes_equal(flag_name, "--include-hidden") -> {
+            state.outcome.config.include_hidden = true;
+        },
+        |slice|::bytes_equal(flag_name, "--glob") -> {
+            state.pending = PendingValue::Glob;
+        },
+        |slice|::bytes_equal(flag_name, "--exclude-glob") -> {
+            state.pending = PendingValue::ExcludeGlob;
+        },
+        |slice|::bytes_equal(flag_name, "--glob-case-insensitive") -> {
+            state.pending = PendingValue::GlobCaseInsensitive;
+        },
+        |slice|::bytes_equal(flag_name, "--type") -> {
+            state.pending = PendingValue::IncludeType;
+        },
+        |slice|::bytes_equal(flag_name, "--exclude-type") -> {
+            state.pending = PendingValue::ExcludeType;
+        },
+        |slice|::bytes_equal(flag_name, "--list-types") -> {
+            state.outcome.action = |types|::CliAction::ListTypes;
+        },
+        |slice|::bytes_equal(flag_name, "--follow-symlinks") -> {
+            state.outcome.config.follow_symlinks = true;
+        },
+        |slice|::bytes_equal(flag_name, "--sort-paths") -> {
+            state.outcome.config.sort_paths = true;
+        },
+        |slice|::bytes_equal(flag_name, "--no-ignore-vcs") -> {
+            state.outcome.config.no_ignore_vcs = true;
+        },
+        |slice|::bytes_equal(flag_name, "--no-ignore") -> {
+            state.outcome.config.no_ignore = true;
+        },
+        |slice|::bytes_equal(flag_name, "--max-depth") -> {
+            state.pending = PendingValue::MaxDepth;
+        },
+        |slice|::bytes_equal(flag_name, "--threads") -> {
+            state.pending = PendingValue::Threads;
+        },
+        |slice|::bytes_equal(flag_name, "--color") -> {
+            state.pending = PendingValue::Color;
+        },
+        |slice|::bytes_equal(flag_name, "--binary-as-text") -> {
+            state.outcome.config.binary_as_text = true;
+            state.outcome.config.binary_detect = false;
+        },
+        |slice|::bytes_equal(flag_name, "--binary-detect") -> {
+            state.outcome.config.binary_detect = true;
+            state.outcome.config.binary_as_text = false;
+        },
+        |slice|::bytes_equal(flag_name, "--null-delimited") -> {
+            state.outcome.config.null_delimited = true;
+        },
+        |slice|::bytes_equal(flag_name, "--suppress-errors") -> {
+            state.outcome.config.suppress_errors = true;
+        },
+        |slice|::bytes_equal(flag_name, "--help") -> {
+            state.outcome.action = |types|::CliAction::Help;
+        },
+        |slice|::bytes_equal(flag_name, "--version") -> {
+            state.outcome.action = |types|::CliAction::Version;
+        },
+        _ -> invalid(state)
+    };
+}
+
+machine add_pattern(
+    state: @mutable ParsedArguments,
+    span: PatternSpan
+)
+    reaches none
+{
+    let count: u64 = state.outcome.pattern_count;
+    match {
+        count == 0u64 -> {
+            state.outcome.pattern_span = span;
+            state.outcome.pattern_count = 1u64;
+        },
+        count < 64u64 -> {
+            state.outcome.additional_patterns[count - 1u64] = span;
+            state.outcome.pattern_count = count + 1u64;
+        },
+        _ -> reject(state, |types|::SearchError::CapacityExceeded)
+    };
+}
+
+machine record_positional(
+    state: @mutable ParsedArguments,
+    argument_index: u64,
+    length: u64
+)
+    reaches none
+{
+    let count: u64 = state.outcome.path_count;
+    match {
+        !state.has_first_positional -> {
+            state.has_first_positional = true;
+            state.first_positional = PatternSpan { argument_index: argument_index, start: 0u64, end: length };
+        },
+        count < 64u64 -> {
+            state.outcome.path_argument_indices[count] = argument_index;
+            state.outcome.path_count = count + 1u64;
+        },
+        _ -> reject(state, |types|::SearchError::CapacityExceeded)
+    };
+}
+
+// Insert the first positional before the paths collected while parsing.
+machine prepend_path(
+    outcome: @mutable ParseOutcome,
+    count: u64,
+    argument_index: u64
+)
+    requires count < 64u64
+    terminates by count
+    reaches none
+{
+    match count > 0u64 {
+        true -> {
+            outcome.path_argument_indices[count] = outcome.path_argument_indices[count - 1u64];
+        },
+        false -> {
+            outcome.path_argument_indices[0u64] = argument_index;
+        }
+    };
+    transition count > 0u64 {
+        true -> prepend_path(outcome, count - 1u64, argument_index),
+        false -> {}
+    }
+}
+
+// Call once after the last argument. Only the finished outcome has the
+// resolved path list, implicit pattern, and output mode.
+public machine finish_arguments(
+    state: @ParsedArguments
+) -> ParseOutcome
+    reaches none
+{
+    mutable outcome: ParseOutcome = state.outcome;
+    let count: u64 = outcome.path_count;
+    match {
+        outcome.action in |types|::CliAction::Error -> {},
+        !(state.pending in PendingValue::None) -> {
+            outcome.action = |types|::CliAction::Error;
+            outcome.error_code = |types|::SearchError::InvalidArgument;
+        },
+        !(outcome.action in |types|::CliAction::Search) -> {},
+        outcome.config.list_files && outcome.config.read_stdin -> {
+            outcome.action = |types|::CliAction::Error;
+            outcome.error_code = |types|::SearchError::InvalidArgument;
+        },
+        outcome.pattern_count == 0u64 && outcome.pattern_file_count == 0u64 && !outcome.config.list_files -> {
+            match state.has_first_positional {
+                true -> {
+                    outcome.pattern_span = state.first_positional;
+                    outcome.pattern_count = 1u64;
+                },
+                false -> {
+                    outcome.action = |types|::CliAction::Error;
+                    outcome.error_code = |types|::SearchError::InvalidArgument;
+                }
+            }
+        },
+        state.has_first_positional && count < 64u64 -> {
+            prepend_path(@mutable outcome, count, state.first_positional.argument_index);
+            outcome.path_count = count + 1u64;
+        },
+        state.has_first_positional -> {
+            outcome.action = |types|::CliAction::Error;
+            outcome.error_code = |types|::SearchError::CapacityExceeded;
+        },
+        _ -> {}
+    };
+    // --only-matches modifies line counts but leaves file-list modes alone.
+    match {
+        state.only_matches && (outcome.config.output_mode in |types|::OutputMode::Lines) -> {
+            outcome.config.output_mode = |types|::OutputMode::OnlyMatches;
+        },
+        state.only_matches && (outcome.config.output_mode in |types|::OutputMode::CountLines) && !outcome.config.invert_match -> {
+            outcome.config.output_mode = |types|::OutputMode::CountMatches;
+        },
+        outcome.config.invert_match && (outcome.config.output_mode in |types|::OutputMode::CountMatches) -> {
+            outcome.config.output_mode = |types|::OutputMode::CountLines;
+        },
+        _ -> {}
+    };
+    outcome
+}
+
+machine take_value(
+    state: @mutable ParsedArguments,
+    argument_index: u64,
+    argument: @[u8],
+    start: u64
+)
+    requires start <= argument.length
+    terminates?
+    reaches none
+{
+    let pending: PendingValue = state.pending;
+    state.pending = PendingValue::None;
+    match {
+        pending in PendingValue::Pattern -> add_pattern(state, PatternSpan { argument_index: argument_index, start: start, end: argument.length }),
+        // An empty template removes each match.
+        pending in PendingValue::Replace -> {
+            state.outcome.has_replace = true;
+            state.outcome.config.has_replace = true;
+            state.outcome.replace_span = PatternSpan {
+                argument_index: argument_index,
+                start: start,
+                end: argument.length
+            };
+        },
+        pending in PendingValue::Color -> parse_color(state, @argument[start..argument.length]),
+        start == argument.length -> invalid(state),
+        pending in PendingValue::PatternFile -> {
+            let count: u64 = state.outcome.pattern_file_count;
+            match count < 16u64 {
+                true -> {
+                    state.outcome.pattern_files[count] = PatternSpan {
+                        argument_index: argument_index,
+                        start: start,
+                        end: argument.length
+                    };
+                    state.outcome.pattern_file_count = count + 1u64;
+                },
+                false -> reject(state, |types|::SearchError::CapacityExceeded)
+            }
+        },
+        (pending in PendingValue::Glob) || (pending in PendingValue::ExcludeGlob) || (pending in PendingValue::GlobCaseInsensitive) -> {
+            match |glob|::add_glob_rule(
+                    @mutable state.outcome.glob_filters,
+                    @argument[start..argument.length],
+                    pending in PendingValue::ExcludeGlob,
+                    pending in PendingValue::GlobCaseInsensitive
+                ) {
+                true -> {},
+                false -> invalid(state)
+            }
+        },
+        (pending in PendingValue::IncludeType) || (pending in PendingValue::ExcludeType) -> {
+            match |glob|::add_type_filter(@mutable state.outcome.type_filters, @argument[start..argument.length], pending in PendingValue::ExcludeType) {
+                true -> {},
+                false -> invalid(state)
+            }
+        },
+        _ -> parse_number(state, pending, argument, start, 0u64)
+    };
+
+    machine parse_color(
+        state: @mutable ParsedArguments,
+        value: @[u8]
+    )
+        reaches none
+    {
+        match {
+            |slice|::bytes_equal(value, "never") -> {
+                state.outcome.config.color_mode = |types|::ColorMode::Never;
+            },
+            |slice|::bytes_equal(value, "always") -> {
+                state.outcome.config.color_mode = |types|::ColorMode::Always;
+            },
+            |slice|::bytes_equal(value, "auto") -> {
+                state.outcome.config.color_mode = |types|::ColorMode::Auto;
+            },
+            _ -> invalid(state)
+        };
+    }
+
+    machine parse_number(
+        state: @mutable ParsedArguments,
+        pending: PendingValue,
+        argument: @[u8],
+        index: u64,
+        value: u64
+    )
+        requires index <= argument.length
+        terminates by argument.length - index
+        reaches none
+    {
+        let is_digit: bool8 = index < argument.length && argument[index] >= 48u8 && argument[index] <= 57u8;
+        let digit: u64 = match index < argument.length && argument[index] >= 48u8 && argument[index] <= 57u8 {
+            true -> (argument[index] - 48u8) as u64,
+            false -> 0u64
+        };
+        let base: u64 = match value <= 1844674407370955161u64 {
+            true -> value * 10u64,
+            false -> 0u64
+        };
+        transition {
+            index == argument.length -> set_number(state, pending, value),
+            !is_digit -> invalid(state),
+            value > 1844674407370955161u64 -> invalid(state),
+            digit <= 18446744073709551615u64 - base -> parse_number(state, pending, argument, index + 1u64, base + digit),
+            _ -> invalid(state)
+        }
+    }
+
+    machine set_number(
+        state: @mutable ParsedArguments,
+        pending: PendingValue,
+        value: u64
+    )
+        reaches none
+    {
+        match pending {
+            PendingValue::ContextAfter -> {
+                state.explicit_context_after = true;
+                state.outcome.config.context_after = value;
+            },
+            PendingValue::ContextBefore -> {
+                state.explicit_context_before = true;
+                state.outcome.config.context_before = value;
+            },
+            PendingValue::ContextBoth -> {
+                // Explicit --context-after and --context-before take precedence regardless of order.
+                match state.explicit_context_before {
+                    true -> {},
+                    false -> {
+                        state.outcome.config.context_before = value;
+                    }
+                };
+                match state.explicit_context_after {
+                    true -> {},
+                    false -> {
+                        state.outcome.config.context_after = value;
+                    }
+                }
+            },
+            PendingValue::MaxMatches -> {
+                state.outcome.config.max_matches = value;
+                state.outcome.config.has_max_matches = true;
+            },
+            PendingValue::MaxDepth -> {
+                state.outcome.config.max_depth = value;
+                state.outcome.config.has_max_depth = true;
+            },
+            PendingValue::Threads -> {
+                state.outcome.config.threads = value;
+            },
+            _ -> invalid(state)
+        };
+    }
+}
+
+// Parse through the last flag, including after informational actions, so
+// invalid arguments are always rejected. No borrow of argument survives.
+public machine parse_argument_step(
+    state: @mutable ParsedArguments,
+    argument_index: u64,
+    argument: @[u8]
+)
+    terminates?
+    reaches none
+{
+    match {
+        state.outcome.action in |types|::CliAction::Error -> {},
+        !(state.pending in PendingValue::None) -> take_value(state, argument_index, argument, 0u64),
+        state.positional_only || argument.length == 0u64 || argument[0u64] != 45u8 -> record_positional(state, argument_index, argument.length),
+        |slice|::bytes_equal(argument, "--") -> {
+            state.positional_only = true;
+        },
+        argument.length >= 3u64 && argument[1u64] == 45u8 -> parse_long_flag(state, argument_index, argument, 2u64),
+        // Reject single-dash flags and legacy short flags (-i, -l, -o, -c, -).
+        _ -> invalid(state)
+    };
+
+    machine parse_long_flag(
+        state: @mutable ParsedArguments,
+        argument_index: u64,
+        argument: @[u8],
+        index: u64
+    )
+        requires index <= argument.length
+        terminates?
+        reaches none
+    {
+        let found_equals: bool8 = index < argument.length && argument[index] == 61u8;
+        match index < argument.length && argument[index] == 61u8 {
+            true -> {
+                apply_flag(state, @argument[0u64..index]);
+            },
+            false -> {}
+        };
+        transition {
+            index == argument.length -> apply_flag(state, argument),
+            found_equals && (state.pending in PendingValue::None) -> invalid(state),
+            found_equals -> take_value(state, argument_index, argument, index + 1u64),
+            _ -> parse_long_flag(state, argument_index, argument, index + 1u64)
+        }
+    }
+}
+
+machine check_cli(
+    condition: bool8
+)
+    crashes? Trap
+{
+    match condition {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+machine single_argument(
+    argument: @[u8]
+) -> ParseOutcome
+    terminates?
+    reaches none
+{
+    mutable state: ParsedArguments = new_arguments();
+    parse_argument_step(@mutable state, 1u64, argument);
+    finish_arguments(@state)
+}
+
+machine expect_invalid(
+    argument: @[u8]
+)
+    terminates?
+    crashes? Trap
+{
+    mutable state: ParsedArguments = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "pattern");
+    parse_argument_step(@mutable state, 2u64, argument);
+    let outcome: ParseOutcome = finish_arguments(@state);
+    check_cli((outcome.action in |types|::CliAction::Error) && (outcome.error_code in |types|::SearchError::InvalidArgument));
+}
+
+machine repeat_argument(
+    state: @mutable ParsedArguments,
+    argument: @[u8],
+    index: u64,
+    end: u64
+)
+    terminates?
+    reaches none
+{
+    match index < end {
+        true -> {
+            parse_argument_step(state, index, argument);
+        },
+        false -> {}
+    };
+    transition index < end {
+        true -> repeat_argument(state, argument, index + 1u64, end),
+        false -> {}
+    }
+}
+
+public machine test_cli()
+    terminates?
+    crashes? Trap
+{
+    mutable state: ParsedArguments = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--ignore-case");
+    parse_argument_step(@mutable state, 2u64, "--show-line-numbers");
+    parse_argument_step(@mutable state, 3u64, "--context=2");
+    parse_argument_step(@mutable state, 4u64, "text");
+    parse_argument_step(@mutable state, 5u64, "--max-matches=18446744073709551615");
+    let outcome: ParseOutcome = finish_arguments(@state);
+    check_cli(outcome.config.case_mode in |types|::CaseMode::Insensitive);
+    check_cli(outcome.config.max_matches == 18446744073709551615u64);
+    check_cli(outcome.config.context_before == 2u64 && outcome.config.context_after == 2u64);
+    check_cli(outcome.config.show_line_numbers && outcome.pattern_span.argument_index == 4u64);
+    check_cli(is_version_flag("--version") && !is_version_flag("-V") && is_help_flag("--help") && !is_help_flag("-h"));
+    mutable parsed: ParseOutcome = single_argument("--version");
+    check_cli(parsed.action in |types|::CliAction::Version);
+    parsed = single_argument("--help");
+    check_cli(parsed.action in |types|::CliAction::Help);
+    parsed = single_argument("--list-types");
+    check_cli(parsed.action in |types|::CliAction::ListTypes);
+    parsed = single_argument("--ignore-case");
+    check_cli(parsed.action in |types|::CliAction::Error);
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--count-lines");
+    parse_argument_step(@mutable state, 2u64, "--literal");
+    parse_argument_step(@mutable state, 3u64, "--ignore-case");
+    parse_argument_step(@mutable state, 4u64, "--list-matching-files");
+    parse_argument_step(@mutable state, 5u64, "--invert-match");
+    parse_argument_step(@mutable state, 6u64, "--whole-word");
+    parse_argument_step(@mutable state, 7u64, "--whole-line");
+    parse_argument_step(@mutable state, 8u64, "--quiet");
+    parse_argument_step(@mutable state, 9u64, "--include-hidden");
+    parse_argument_step(@mutable state, 10u64, "--show-paths");
+    parse_argument_step(@mutable state, 11u64, "--hide-line-numbers");
+    parse_argument_step(@mutable state, 12u64, "--max-matches=5");
+    parse_argument_step(@mutable state, 13u64, "--threads=4");
+    parse_argument_step(@mutable state, 14u64, "word");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.literal_pattern && parsed.config.invert_match && parsed.config.quiet && parsed.config.include_hidden);
+    check_cli(parsed.config.whole_line && !parsed.config.whole_word);
+    check_cli(parsed.config.output_mode in |types|::OutputMode::ListMatchingFiles);
+    check_cli(parsed.config.has_max_matches && parsed.config.max_matches == 5u64 && parsed.config.threads == 4u64);
+    check_cli(should_show_paths(@parsed.config, 1u64, false) && !should_show_line_numbers(@parsed.config, true));
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--literal");
+    parse_argument_step(@mutable state, 2u64, "--ignore-case");
+    parse_argument_step(@mutable state, 3u64, "--case-sensitive");
+    parse_argument_step(@mutable state, 4u64, "--smart-case");
+    parse_argument_step(@mutable state, 5u64, "--hide-paths");
+    parse_argument_step(@mutable state, 6u64, "--show-line-numbers");
+    parse_argument_step(@mutable state, 7u64, "--binary-detect");
+    parse_argument_step(@mutable state, 8u64, "--null-delimited");
+    parse_argument_step(@mutable state, 9u64, "--suppress-errors");
+    parse_argument_step(@mutable state, 10u64, "--count-matches");
+    parse_argument_step(@mutable state, 11u64, "text");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.literal_pattern && parsed.config.binary_detect && parsed.config.null_delimited && parsed.config.suppress_errors);
+    check_cli(parsed.config.output_mode in |types|::OutputMode::CountMatches);
+    check_cli(effective_case_insensitive(@parsed.config, "abc-123") && !effective_case_insensitive(@parsed.config, "abcZ"));
+    check_cli(!effective_case_insensitive(@parsed.config, "A") && effective_case_insensitive(@parsed.config, ""));
+    check_cli(!should_show_paths(@parsed.config, 2u64, true) && should_show_line_numbers(@parsed.config, false));
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--context-after");
+    parse_argument_step(@mutable state, 2u64, "3");
+    parse_argument_step(@mutable state, 3u64, "--context=7");
+    parse_argument_step(@mutable state, 4u64, "--context-before=4");
+    parse_argument_step(@mutable state, 5u64, "--max-matches");
+    parse_argument_step(@mutable state, 6u64, "0");
+    parse_argument_step(@mutable state, 7u64, "--max-depth=2");
+    parse_argument_step(@mutable state, 8u64, "--threads");
+    parse_argument_step(@mutable state, 9u64, "8");
+    parse_argument_step(@mutable state, 10u64, "--color");
+    parse_argument_step(@mutable state, 11u64, "always");
+    parse_argument_step(@mutable state, 12u64, "--pattern=pat");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.context_before == 4u64 && parsed.config.context_after == 3u64);
+    check_cli(parsed.config.has_max_depth && parsed.config.max_depth == 2u64 && parsed.config.threads == 8u64);
+    check_cli(parsed.config.has_max_matches && parsed.config.max_matches == 0u64);
+    check_cli(parsed.config.color_mode in |types|::ColorMode::Always);
+    check_cli(parsed.pattern_span.argument_index == 12u64 && parsed.pattern_span.start == 10u64 && parsed.pattern_span.end == 13u64);
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--context-before=2");
+    parse_argument_step(@mutable state, 2u64, "--context-after");
+    parse_argument_step(@mutable state, 3u64, "4");
+    parse_argument_step(@mutable state, 4u64, "--context=7");
+    parse_argument_step(@mutable state, 5u64, "--color=never");
+    parse_argument_step(@mutable state, 6u64, "--count-lines");
+    parse_argument_step(@mutable state, 7u64, "--only-matches");
+    parse_argument_step(@mutable state, 8u64, "--pattern");
+    parse_argument_step(@mutable state, 9u64, "-foo");
+    parse_argument_step(@mutable state, 10u64, "--");
+    parse_argument_step(@mutable state, 11u64, "--help");
+    parse_argument_step(@mutable state, 12u64, "-V");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.context_before == 2u64 && parsed.config.context_after == 4u64);
+    check_cli(parsed.config.color_mode in |types|::ColorMode::Never);
+    check_cli(parsed.config.output_mode in |types|::OutputMode::CountMatches);
+    check_cli(parsed.pattern_span.argument_index == 9u64 && parsed.pattern_span.start == 0u64);
+    check_cli(parsed.path_count == 2u64 && parsed.path_argument_indices[0u64] == 11u64 && parsed.path_argument_indices[1u64] == 12u64);
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--");
+    parse_argument_step(@mutable state, 2u64, "-in");
+    parse_argument_step(@mutable state, 3u64, "-e");
+    parse_argument_step(@mutable state, 4u64, "--");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.pattern_span.argument_index == 2u64 && parsed.pattern_span.end == 3u64 && parsed.path_count == 2u64);
+    check_cli(!parsed.config.show_line_numbers && !effective_case_insensitive(@parsed.config, "abc"));
+    check_cli(!should_show_paths(@parsed.config, 1u64, false) && should_show_paths(@parsed.config, 1u64, true));
+    check_cli(should_show_paths(@parsed.config, 2u64, false) && should_show_line_numbers(@parsed.config, true));
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "path");
+    parse_argument_step(@mutable state, 2u64, "--pattern=abc");
+    parse_argument_step(@mutable state, 3u64, "--ignore-case");
+    parse_argument_step(@mutable state, 4u64, "--pattern=XYZ");
+    parse_argument_step(@mutable state, 5u64, "second");
+    parse_argument_step(@mutable state, 6u64, "--color=auto");
+    parse_argument_step(@mutable state, 7u64, "third");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.pattern_count == 2u64 && parsed.pattern_span.start == 10u64 && parsed.pattern_span.end == 13u64);
+    check_cli(parsed.additional_patterns[0u64].argument_index == 4u64 && parsed.additional_patterns[0u64].start == 10u64);
+    check_cli(parsed.path_count == 3u64 && parsed.path_argument_indices[0u64] == 1u64 && parsed.path_argument_indices[1u64] == 5u64 && parsed.path_argument_indices[2u64] == 7u64);
+    check_cli(effective_case_insensitive(@parsed.config, "ABC"));
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--list-files");
+    parse_argument_step(@mutable state, 2u64, "--no-ignore");
+    parse_argument_step(@mutable state, 3u64, "dir");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.list_files && parsed.pattern_count == 0u64 && parsed.path_argument_indices[0u64] == 3u64);
+    check_cli(parsed.config.no_ignore && !parsed.config.include_hidden && !parsed.config.binary_as_text);
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--no-ignore");
+    parse_argument_step(@mutable state, 2u64, "--include-hidden");
+    parse_argument_step(@mutable state, 3u64, "--binary-as-text");
+    parse_argument_step(@mutable state, 4u64, "--stdin");
+    parse_argument_step(@mutable state, 5u64, "--pattern=");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.no_ignore && parsed.config.include_hidden && parsed.config.binary_as_text && parsed.config.read_stdin);
+    check_cli(parsed.pattern_span.start == parsed.pattern_span.end);
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--list-files");
+    repeat_argument(@mutable state, "path", 2u64, 66u64);
+    parsed = finish_arguments(@state);
+    check_cli(parsed.path_count == 64u64 && parsed.path_argument_indices[0u64] == 2u64 && parsed.path_argument_indices[63u64] == 65u64);
+    parse_argument_step(@mutable state, 66u64, "overflow");
+    parsed = finish_arguments(@state);
+    check_cli((parsed.action in |types|::CliAction::Error) && (parsed.error_code in |types|::SearchError::CapacityExceeded));
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "src");
+    parse_argument_step(@mutable state, 2u64, "--pattern-file");
+    parse_argument_step(@mutable state, 3u64, "first");
+    parse_argument_step(@mutable state, 4u64, "--pattern-file=second");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.pattern_count == 0u64 && parsed.pattern_file_count == 2u64);
+    check_cli(parsed.pattern_files[0].argument_index == 3u64 && parsed.pattern_files[0].start == 0u64 && parsed.pattern_files[0].end == 5u64);
+    check_cli(parsed.pattern_files[1].argument_index == 4u64 && parsed.pattern_files[1].start == 15u64 && parsed.pattern_files[1].end == 21u64);
+    check_cli(parsed.path_count == 1u64 && parsed.path_argument_indices[0] == 1u64);
+    parse_argument_step(@mutable state, 5u64, "--pattern=extra");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.pattern_count == 1u64 && parsed.pattern_file_count == 2u64 && parsed.pattern_span.argument_index == 5u64);
+
+    state = new_arguments();
+    repeat_argument(@mutable state, "--pattern-file=file", 1u64, 17u64);
+    parsed = finish_arguments(@state);
+    check_cli((parsed.action in |types|::CliAction::Search) && parsed.pattern_file_count == 16u64);
+    parse_argument_step(@mutable state, 17u64, "--pattern-file=overflow");
+    parsed = finish_arguments(@state);
+    check_cli((parsed.action in |types|::CliAction::Error) && (parsed.error_code in |types|::SearchError::CapacityExceeded));
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--list-files");
+    parse_argument_step(@mutable state, 2u64, "--glob");
+    parse_argument_step(@mutable state, 3u64, "*.omg");
+    parse_argument_step(@mutable state, 4u64, "--glob=!generated*");
+    parse_argument_step(@mutable state, 5u64, "--exclude-glob=build.omg");
+    parse_argument_step(@mutable state, 6u64, "--glob-case-insensitive");
+    parse_argument_step(@mutable state, 7u64, "!test*");
+    parse_argument_step(@mutable state, 8u64, "--type=omega");
+    parse_argument_step(@mutable state, 9u64, "--type");
+    parse_argument_step(@mutable state, 10u64, "rust");
+    parse_argument_step(@mutable state, 11u64, "--exclude-type");
+    parse_argument_step(@mutable state, 12u64, "rust");
+    parse_argument_step(@mutable state, 13u64, "--follow-symlinks");
+    parse_argument_step(@mutable state, 14u64, "--no-ignore-vcs");
+    parse_argument_step(@mutable state, 15u64, "--sort-paths");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.path_count == 0u64 && parsed.glob_filters.rule_count == 4u64);
+    check_cli(parsed.config.follow_symlinks && parsed.config.sort_paths && parsed.config.no_ignore_vcs && !parsed.config.no_ignore);
+    check_cli(|glob|::glob_set_allows_file(@parsed.glob_filters, "src/main.omg", "main.omg"));
+    check_cli(!|glob|::glob_set_allows_file(@parsed.glob_filters, "generated.omg", "generated.omg"));
+    check_cli(!|glob|::glob_set_allows_file(@parsed.glob_filters, "build.omg", "build.omg"));
+    check_cli(!|glob|::glob_set_allows_file(@parsed.glob_filters, "TEST.omg", "TEST.omg"));
+    check_cli(parsed.type_filters.include_count == 2u64 && parsed.type_filters.exclude_count == 1u64);
+    check_cli(|glob|::type_set_allows_file(@parsed.type_filters, "main.omg"));
+    check_cli(!|glob|::type_set_allows_file(@parsed.type_filters, "main.rs"));
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--list-types");
+    parse_argument_step(@mutable state, 2u64, "-t");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Error);
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "word");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.config.heading_mode in |types|::HeadingMode::Auto);
+    check_cli(should_show_heading(@parsed.config, true) && !should_show_heading(@parsed.config, false));
+    check_cli(!parsed.config.show_columns && !parsed.config.show_byte_offset && !parsed.config.passthrough);
+    check_cli(!parsed.has_replace && !parsed.config.has_replace && !parsed.config.json_output && !parsed.config.show_stats);
+    parse_argument_step(@mutable state, 2u64, "--show-columns");
+    parse_argument_step(@mutable state, 3u64, "--show-byte-offset");
+    parse_argument_step(@mutable state, 4u64, "--heading");
+    parse_argument_step(@mutable state, 5u64, "--only-matches");
+    parse_argument_step(@mutable state, 6u64, "--replace=[$0]");
+    parse_argument_step(@mutable state, 7u64, "--dot-matches-newline");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.show_columns && parsed.config.show_byte_offset && should_show_line_numbers(@parsed.config, false));
+    check_cli(should_show_heading(@parsed.config, false) && (parsed.config.output_mode in |types|::OutputMode::OnlyMatches));
+    check_cli(parsed.config.dot_matches_newline && !parsed.config.multiline);
+    check_cli(parsed.has_replace && parsed.config.has_replace && parsed.replace_span.argument_index == 6u64);
+    check_cli(parsed.replace_span.start == 10u64 && parsed.replace_span.end == 14u64);
+    parse_argument_step(@mutable state, 8u64, "--hide-line-numbers");
+    parse_argument_step(@mutable state, 9u64, "--no-heading");
+    parse_argument_step(@mutable state, 10u64, "--multiline");
+    parse_argument_step(@mutable state, 11u64, "--replace");
+    parse_argument_step(@mutable state, 12u64, "");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.show_columns && !should_show_line_numbers(@parsed.config, true));
+    check_cli(!should_show_heading(@parsed.config, true) && parsed.config.multiline);
+    check_cli(parsed.has_replace && parsed.replace_span.argument_index == 12u64 && parsed.replace_span.end == 0u64);
+
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--hide-line-numbers");
+    parse_argument_step(@mutable state, 2u64, "--show-columns");
+    parse_argument_step(@mutable state, 3u64, "--passthrough");
+    parse_argument_step(@mutable state, 4u64, "--stats");
+    parse_argument_step(@mutable state, 5u64, "--json");
+    parse_argument_step(@mutable state, 6u64, "--heading");
+    parse_argument_step(@mutable state, 7u64, "pattern");
+    parsed = finish_arguments(@state);
+    check_cli(parsed.action in |types|::CliAction::Search);
+    check_cli(parsed.config.passthrough && parsed.config.show_stats && parsed.config.json_output);
+    check_cli(parsed.config.unicode);
+    check_cli(!should_show_heading(@parsed.config, true) && !should_show_line_numbers(@parsed.config, true));
+
+    // --unicode / --no-unicode toggle (default true, last flag wins).
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--no-unicode");
+    parse_argument_step(@mutable state, 2u64, "pattern");
+    parsed = finish_arguments(@state);
+    check_cli((parsed.action in |types|::CliAction::Search) && !parsed.config.unicode);
+    parse_argument_step(@mutable state, 3u64, "--unicode");
+    parsed = finish_arguments(@state);
+    check_cli((parsed.action in |types|::CliAction::Search) && parsed.config.unicode);
+
+    // Reject unknown flags, legacy flags, short flags, and invalid values.
+    expect_invalid("--unicode=true");
+    expect_invalid("--no-unicode=false");
+    expect_invalid("--unknown");
+    expect_invalid("--fixed-strings");
+    expect_invalid("--regexp=abc");
+    expect_invalid("-l");
+    expect_invalid("-k");
+    expect_invalid("-o");
+    expect_invalid("-s");
+    expect_invalid("-f");
+    expect_invalid("-g");
+    expect_invalid("-t");
+    expect_invalid("-T");
+    expect_invalid("-L");
+    expect_invalid("-u");
+    expect_invalid("-c");
+    expect_invalid("-i");
+    expect_invalid("-F");
+    expect_invalid("-n");
+    expect_invalid("-V");
+    expect_invalid("-h");
+    expect_invalid("-r");
+    expect_invalid("-U");
+    expect_invalid("-b");
+    expect_invalid("-p");
+    expect_invalid("-");
+    expect_invalid("-in");
+    expect_invalid("--replace");
+    expect_invalid("--json=true");
+    expect_invalid("--multiline=false");
+    expect_invalid("--heading=auto");
+    expect_invalid("--show-columns=1");
+    expect_invalid("--quiet=1");
+    expect_invalid("--color=bad");
+    expect_invalid("--max-matches");
+    expect_invalid("--pattern");
+    expect_invalid("--pattern-file");
+    expect_invalid("--pattern-file=");
+    expect_invalid("--glob");
+    expect_invalid("--glob=!");
+    expect_invalid("--exclude-glob");
+    expect_invalid("--glob-case-insensitive=");
+    expect_invalid("--type");
+    expect_invalid("--type=unknown");
+    expect_invalid("--exclude-type=unknown");
+    expect_invalid("--follow-symlinks=true");
+    expect_invalid("--no-ignore-vcs=false");
+    expect_invalid("--sort-paths=path");
+    expect_invalid("--list-types=omega");
+    expect_invalid("--context-after");
+    expect_invalid("--context=");
+    expect_invalid("--threads=-1");
+    expect_invalid("--context-after=1x");
+    expect_invalid("--context-before=-2");
+    expect_invalid("--context=18446744073709551616");
+    expect_invalid("--max-depth=99999999999999999999999");
+
+    // --list-files combined with --stdin is invalid.
+    state = new_arguments();
+    parse_argument_step(@mutable state, 1u64, "--list-files");
+    parse_argument_step(@mutable state, 2u64, "--stdin");
+    parsed = finish_arguments(@state);
+    check_cli((parsed.action in |types|::CliAction::Error) && (parsed.error_code in |types|::SearchError::InvalidArgument));
+}

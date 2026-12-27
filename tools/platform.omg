@@ -1,0 +1,155 @@
+// Hosted target metadata boundary for `ogrep-tools`.
+// Selected per target in `tools/build.omg` so path separators, executable
+// suffixes, and default candidate binary paths stay portable with zero `#ifdef`.
+
+public boundary trait HostPlatform {
+    machine is_windows(
+    ) -> bool8
+        reaches none;
+
+    machine executable_suffix(
+    ) -> @[u8]
+        reaches none;
+
+    machine default_ogrep_binary(
+    ) -> @[u8]
+        reaches none;
+}
+
+public WindowsX86_64Platform satisfies HostPlatform {
+    machine is_windows(
+    ) -> bool8
+        reaches none
+    {
+        true
+    }
+
+    machine executable_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        ".exe"
+    }
+
+    machine default_ogrep_binary(
+    ) -> @[u8]
+        reaches none
+    {
+        "target/release/omega-program.exe"
+    }
+}
+
+public WindowsArm64Platform satisfies HostPlatform {
+    machine is_windows(
+    ) -> bool8
+        reaches none
+    {
+        true
+    }
+
+    machine executable_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        ".exe"
+    }
+
+    machine default_ogrep_binary(
+    ) -> @[u8]
+        reaches none
+    {
+        "target/release/omega-program.exe"
+    }
+}
+
+public LinuxX86_64Platform satisfies HostPlatform {
+    machine is_windows(
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
+    machine executable_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
+
+    machine default_ogrep_binary(
+    ) -> @[u8]
+        reaches none
+    {
+        "target/release/omega-program"
+    }
+}
+
+public LinuxArm64Platform satisfies HostPlatform {
+    machine is_windows(
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
+    machine executable_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
+
+    machine default_ogrep_binary(
+    ) -> @[u8]
+        reaches none
+    {
+        "target/release/omega-program"
+    }
+}
+
+public MacosArm64Platform satisfies HostPlatform {
+    machine is_windows(
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
+    machine executable_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
+
+    machine default_ogrep_binary(
+    ) -> @[u8]
+        reaches none
+    {
+        "target/release/omega-program"
+    }
+}
+
+public MacosX86_64Platform satisfies HostPlatform {
+    machine is_windows(
+    ) -> bool8
+        reaches none
+    {
+        false
+    }
+
+    machine executable_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
+
+    machine default_ogrep_binary(
+    ) -> @[u8]
+        reaches none
+    {
+        "target/release/omega-program"
+    }
+}

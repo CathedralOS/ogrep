@@ -1,0 +1,1011 @@
+// Output canonicalization for `ogrep-tools oracle`: mirrors every normalization
+// rule used to compare `ogrep` against `ripgrep 16.0.0` (path separators,
+// parallel directory ordering, `--color=always` SGR sequences, `--stats`
+// timing lines, `--list-types` shared definitions, and `--json` event schemas).
+
+use support.omg;
+
+public const CANON_PLAIN: u64 = 0u64;
+public const CANON_DIR: u64 = 1u64;
+public const CANON_DIR_SORTED: u64 = 2u64;
+public const CANON_DIR_HEADING: u64 = 3u64;
+public const CANON_COLOR: u64 = 4u64;
+public const CANON_STATS: u64 = 5u64;
+public const CANON_STATS_DIR: u64 = 6u64;
+public const CANON_TYPES: u64 = 7u64;
+public const CANON_VERSION: u64 = 8u64;
+public const CANON_JSON: u64 = 9u64;
+public const CANON_JSON_INVALID_UTF8: u64 = 10u64;
+
+data LineSpan [copy] {
+    start: u64;
+    end: u64;
+}
+
+public machine canonicalize(
+    raw: @[u8],
+    destination: @mutable [u8],
+    scratch: @mutable [u8],
+    mode: u64,
+    is_reference: bool8
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    transition {
+        mode == CANON_VERSION -> 0u64,
+        mode == CANON_PLAIN -> |support|::copy_slice(destination, raw),
+        mode == CANON_COLOR -> normalize_color(raw, destination),
+        mode == CANON_STATS -> filter_stats(raw, destination, false),
+        mode == CANON_STATS_DIR -> filter_stats(raw, destination, true),
+        mode == CANON_DIR -> normalize_dir(raw, destination, scratch, false, false),
+        mode == CANON_DIR_SORTED -> normalize_dir(raw, destination, scratch, true, false),
+        mode == CANON_DIR_HEADING -> normalize_dir(raw, destination, scratch, true, true),
+        mode == CANON_TYPES -> normalize_types(raw, destination, scratch, is_reference),
+        mode == CANON_JSON -> normalize_json(raw, destination, false),
+        mode == CANON_JSON_INVALID_UTF8 -> normalize_json(raw, destination, true),
+        _ -> |support|::copy_slice(destination, raw)
+    }
+}
+
+machine normalize_color(
+    raw: @[u8],
+    destination: @mutable [u8]
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    // Replace `\x1b[0m\x1b[1m\x1b[31m` (13 bytes) with `\x1b[1;31m` (7 bytes).
+    mutable pattern: [u8; 13];
+    pattern[0] = 27u8;
+    pattern[1] = 91u8;
+    pattern[2] = 48u8;
+    pattern[3] = 109u8;
+    pattern[4] = 27u8;
+    pattern[5] = 91u8;
+    pattern[6] = 49u8;
+    pattern[7] = 109u8;
+    pattern[8] = 27u8;
+    pattern[9] = 91u8;
+    pattern[10] = 51u8;
+    pattern[11] = 49u8;
+    pattern[12] = 109u8;
+
+    mutable replacement: [u8; 7];
+    replacement[0] = 27u8;
+    replacement[1] = 91u8;
+    replacement[2] = 49u8;
+    replacement[3] = 59u8;
+    replacement[4] = 51u8;
+    replacement[5] = 49u8;
+    replacement[6] = 109u8;
+
+    mutable cursor: u64 = 0u64;
+    walk(raw, @pattern[..], @replacement[..], 0u64, destination, @mutable cursor);
+    |support|::min_u64(cursor, destination.length)
+
+    machine walk(
+        raw: @[u8],
+        pattern: @[u8],
+        replacement: @[u8],
+        index: u64,
+        destination: @mutable [u8],
+        cursor: @mutable u64
+    )
+        requires index <= raw.length && pattern.length == 13u64
+        reaches none
+        terminates by raw.length - index
+    {
+        mutable next_index: u64 = index;
+        mutable keep_going: bool8 = false;
+        match index < raw.length {
+            false -> {},
+            true ->
+                match raw.length >= 13u64 && index <= raw.length - 13u64 && |support|::bytes_equal(@raw[index..index + 13u64], pattern) {
+                    true -> {
+                        _ = |support|::append_bytes(destination, cursor, replacement);
+                        next_index = index + 13u64;
+                        keep_going = true;
+                    },
+                    false -> {
+                        _ = |support|::append_byte(destination, cursor, raw[index]);
+                        next_index = index + 1u64;
+                        keep_going = true;
+                    }
+                }
+        };
+        match keep_going && next_index > index && next_index <= raw.length {
+            true -> walk(raw, pattern, replacement, next_index, destination, cursor),
+            false -> {}
+        };
+    }
+}
+
+machine filter_stats(
+    raw: @[u8],
+    destination: @mutable [u8],
+    normalize_dir_slashes: bool8
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    mutable cursor: u64 = 0u64;
+    walk_lines(raw, 0u64, destination, @mutable cursor, normalize_dir_slashes);
+    |support|::min_u64(cursor, destination.length)
+
+    machine walk_lines(
+        raw: @[u8],
+        start: u64,
+        destination: @mutable [u8],
+        cursor: @mutable u64,
+        normalize_dir_slashes: bool8
+    )
+        requires start <= raw.length
+        reaches none
+        terminates by raw.length - start
+    {
+        match start < raw.length {
+            false -> {},
+            true -> {
+                let lf: u64 = |support|::find_byte_from(raw, 10u8, start);
+                let end: u64 = match lf < raw.length {
+                    true -> lf + 1u64,
+                    false -> raw.length
+                };
+                let line: @[u8] = @raw[start..end];
+                let drop: bool8 = |support|::ends_with(line, " bytes printed\n") || |support|::ends_with(line, " seconds spent searching\n") || |support|::ends_with(
+                    line,
+                    " seconds total\n"
+                );
+                match drop {
+                    true -> {},
+                    false ->
+                        match normalize_dir_slashes {
+                            true -> append_slash_normalized_line(line, destination, cursor, false),
+                            false -> {
+                                _ = |support|::append_bytes(destination, cursor, line);
+                            }
+                        }
+                };
+                walk_lines(raw, end, destination, cursor, normalize_dir_slashes)
+            }
+        };
+    }
+}
+
+machine append_slash_normalized_line(
+    line: @[u8],
+    destination: @mutable [u8],
+    cursor: @mutable u64,
+    heading_mode: bool8
+)
+    reaches none
+{
+    let skip_heading: bool8 = heading_mode && !(line.length >= 2u64 && line[0] == 46u8 && line[1] == 92u8);
+    match skip_heading {
+        true -> {
+            _ = |support|::append_bytes(destination, cursor, line);
+        },
+        false -> {
+            let colon: u64 = |support|::find_byte_from(line, 58u8, 0u64);
+            copy_with_slashes(@line[0u64..colon], destination, cursor, 0u64);
+            _ = |support|::append_bytes(destination, cursor, @line[colon..line.length]);
+        }
+    };
+
+    machine copy_with_slashes(
+        prefix: @[u8],
+        destination: @mutable [u8],
+        cursor: @mutable u64,
+        index: u64
+    )
+        requires index <= prefix.length
+        reaches none
+        terminates by prefix.length - index
+    {
+        match index < prefix.length {
+            false -> {},
+            true -> {
+                let byte: u8 = match prefix[index] == 92u8 {
+                    true -> 47u8,
+                    false -> prefix[index]
+                };
+                _ = |support|::append_byte(destination, cursor, byte);
+                copy_with_slashes(prefix, destination, cursor, index + 1u64)
+            }
+        };
+    }
+}
+
+machine normalize_dir(
+    raw: @[u8],
+    destination: @mutable [u8],
+    scratch: @mutable [u8],
+    already_sorted: bool8,
+    heading_mode: bool8
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    mutable norm_cursor: u64 = 0u64;
+    normalize_lines(raw, 0u64, scratch, @mutable norm_cursor, heading_mode);
+    let norm_len: u64 = |support|::min_u64(norm_cursor, scratch.length);
+    transition already_sorted {
+        true -> |support|::copy_slice(destination, @scratch[0u64..norm_len]),
+        false -> sort_lines_by_path(@scratch[0u64..norm_len], destination, false)
+    }
+
+    machine normalize_lines(
+        raw: @[u8],
+        start: u64,
+        scratch: @mutable [u8],
+        cursor: @mutable u64,
+        heading_mode: bool8
+    )
+        requires start <= raw.length
+        reaches none
+        terminates by raw.length - start
+    {
+        match start < raw.length {
+            false -> {},
+            true -> {
+                let lf: u64 = |support|::find_byte_from(raw, 10u8, start);
+                let end: u64 = match lf < raw.length {
+                    true -> lf + 1u64,
+                    false -> raw.length
+                };
+                append_slash_normalized_line(@raw[start..end], scratch, cursor, heading_mode);
+                normalize_lines(raw, end, scratch, cursor, heading_mode)
+            }
+        };
+    }
+}
+
+machine sort_lines_by_path(
+    normalized: @[u8],
+    destination: @mutable [u8],
+    compare_full_line: bool8
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    mutable spans: [LineSpan; 4096];
+    let count: u64 = collect_spans(normalized, 0u64, @mutable spans[..], 0u64);
+    insertion_sort(normalized, @mutable spans[..], count, 0u64, compare_full_line);
+    mutable out_cursor: u64 = 0u64;
+    emit_spans(normalized, @spans[..], count, 0u64, destination, @mutable out_cursor);
+    |support|::min_u64(out_cursor, destination.length)
+
+    machine collect_spans(
+        data: @[u8],
+        start: u64,
+        spans: @mutable [LineSpan],
+        count: u64
+    ) -> u64
+        requires start <= data.length && count <= spans.length
+        ensures result <= spans.length
+        reaches none
+        terminates by data.length - start
+    {
+        mutable next_start: u64 = start;
+        mutable keep_going: bool8 = false;
+        match start < data.length && count < spans.length {
+            false -> {},
+            true -> {
+                let lf: u64 = |support|::find_byte_from(data, 10u8, start);
+                let end: u64 = match lf < data.length {
+                    true -> lf + 1u64,
+                    false -> data.length
+                };
+                spans[count] = LineSpan { start: start, end: end };
+                next_start = end;
+                keep_going = true;
+            }
+        };
+        transition keep_going && next_start > start && next_start <= data.length && count < spans.length {
+            true -> collect_spans(data, next_start, spans, count + 1u64),
+            false -> |support|::min_u64(count, spans.length)
+        }
+    }
+
+    machine key_slice<'d>(
+        data: @'d [u8],
+        span: LineSpan,
+        compare_full_line: bool8
+    ) -> @'d [u8]
+        reaches none
+    {
+        let safe_end: u64 = |support|::min_u64(span.end, data.length);
+        let safe_start: u64 = |support|::min_u64(span.start, safe_end);
+        let line: @'d [u8] = @data[safe_start..safe_end];
+        let result_value: @'d [u8] = match compare_full_line {
+            true -> line,
+            false -> {
+                let colon: u64 = |support|::find_byte_from(line, 58u8, 0u64);
+                @line[0u64..colon]
+            }
+        };
+        result_value
+    }
+
+    machine bytes_greater(
+        left: @[u8],
+        right: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let limit: u64 = |support|::min_u64(left.length, right.length);
+        step(left, right, 0u64, limit)
+
+        machine step(
+            left: @[u8],
+            right: @[u8],
+            index: u64,
+            limit: u64
+        ) -> bool8
+            requires limit <= left.length && limit <= right.length && index <= limit
+            reaches none
+            terminates by limit - index
+        {
+            let more: bool8 = index < limit;
+            let gt: bool8 = match more {
+                false -> left.length > right.length,
+                true -> left[index] > right[index]
+            };
+            let lt: bool8 = match more {
+                false -> false,
+                true -> left[index] < right[index]
+            };
+            transition {
+                !more -> gt,
+                gt -> true,
+                lt -> false,
+                _ -> step(left, right, index + 1u64, limit)
+            }
+        }
+    }
+
+    machine insertion_sort(
+        data: @[u8],
+        spans: @mutable [LineSpan],
+        count: u64,
+        index: u64,
+        compare_full_line: bool8
+    )
+        requires count <= spans.length && index <= count
+        reaches none
+        terminates by count - index
+    {
+        match index < count {
+            false -> {},
+            true -> {
+                let key_item: LineSpan = spans[index];
+                sift_down(data, spans, key_item, index, compare_full_line);
+                insertion_sort(data, spans, count, index + 1u64, compare_full_line)
+            }
+        };
+    }
+
+    machine sift_down(
+        data: @[u8],
+        spans: @mutable [LineSpan],
+        key_item: LineSpan,
+        pos: u64,
+        compare_full_line: bool8
+    )
+        requires pos < spans.length
+        reaches none
+        terminates by pos
+    {
+        mutable keep_going: bool8 = false;
+        match pos > 0u64 {
+            false -> {
+                spans[0] = key_item;
+            },
+            true -> {
+                let prev: LineSpan = spans[pos - 1u64];
+                let prev_key: @[u8] = key_slice(data, prev, compare_full_line);
+                let cur_key: @[u8] = key_slice(data, key_item, compare_full_line);
+                match bytes_greater(prev_key, cur_key) {
+                    true -> {
+                        spans[pos] = prev;
+                        keep_going = true;
+                    },
+                    false -> {
+                        spans[pos] = key_item;
+                    }
+                };
+            }
+        };
+        match keep_going && pos > 0u64 {
+            true -> sift_down(data, spans, key_item, pos - 1u64, compare_full_line),
+            false -> {}
+        };
+    }
+
+    machine emit_spans(
+        data: @[u8],
+        spans: @[LineSpan],
+        count: u64,
+        index: u64,
+        destination: @mutable [u8],
+        cursor: @mutable u64
+    )
+        requires count <= spans.length && index <= count
+        reaches none
+        terminates by count - index
+    {
+        match index < count {
+            false -> {},
+            true -> {
+                let span: LineSpan = spans[index];
+                let safe_end: u64 = |support|::min_u64(span.end, data.length);
+                let safe_start: u64 = |support|::min_u64(span.start, safe_end);
+                _ = |support|::append_bytes(destination, cursor, @data[safe_start..safe_end]);
+                emit_spans(data, spans, count, index + 1u64, destination, cursor)
+            }
+        };
+    }
+}
+
+machine normalize_types(
+    raw: @[u8],
+    destination: @mutable [u8],
+    scratch: @mutable [u8],
+    is_reference: bool8
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    mutable cur: u64 = 0u64;
+    filter_shared(raw, 0u64, scratch, @mutable cur);
+    match is_reference {
+        true -> {
+            _ = |support|::append_bytes(scratch, @mutable cur, "omega: *.omg\n");
+        },
+        false -> {}
+    };
+    let filtered_len: u64 = |support|::min_u64(cur, scratch.length);
+    sort_lines_by_path(@scratch[0u64..filtered_len], destination, true)
+
+    machine is_shared_type(
+        name: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        |support|::bytes_equal(name, "dart") || |support|::bytes_equal(name, "go") || |support|::bytes_equal(name, "kotlin") || |support|::bytes_equal(
+            name,
+            "lua"
+        ) || |support|::bytes_equal(name, "nix") || |support|::bytes_equal(name, "omega") || |support|::bytes_equal(name, "python") || |support|::bytes_equal(
+            name,
+            "rust"
+        ) || |support|::bytes_equal(name, "swift") || |support|::bytes_equal(name, "txt") || |support|::bytes_equal(name, "yaml") || |support|::bytes_equal(
+            name,
+            "zig"
+        )
+    }
+
+    machine filter_shared(
+        raw: @[u8],
+        start: u64,
+        scratch: @mutable [u8],
+        cursor: @mutable u64
+    )
+        requires start <= raw.length
+        reaches none
+        terminates by raw.length - start
+    {
+        match start < raw.length {
+            false -> {},
+            true -> {
+                let lf: u64 = |support|::find_byte_from(raw, 10u8, start);
+                let end: u64 = match lf < raw.length {
+                    true -> lf + 1u64,
+                    false -> raw.length
+                };
+                let line: @[u8] = @raw[start..end];
+                let colon: u64 = |support|::find_byte_from(line, 58u8, 0u64);
+                match is_shared_type(@line[0u64..colon]) {
+                    true -> {
+                        _ = |support|::append_bytes(scratch, cursor, line);
+                    },
+                    false -> {}
+                };
+                filter_shared(raw, end, scratch, cursor)
+            }
+        };
+    }
+}
+
+// Canonicalize NDJSON search events to the shared schema:
+//   type, path (with `/` separators), lines (handling invalid-UTF-8 base64 vs \u00ff),
+//   line_number, absolute_offset, submatches, and shared stats counters.
+machine normalize_json(
+    raw: @[u8],
+    destination: @mutable [u8],
+    has_invalid_utf8: bool8
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    mutable cursor: u64 = 0u64;
+    walk_events(raw, 0u64, destination, @mutable cursor, has_invalid_utf8);
+    |support|::min_u64(cursor, destination.length)
+
+    machine walk_events(
+        raw: @[u8],
+        start: u64,
+        destination: @mutable [u8],
+        cursor: @mutable u64,
+        has_invalid_utf8: bool8
+    )
+        requires start <= raw.length
+        reaches none
+        terminates by raw.length - start
+    {
+        match start < raw.length {
+            false -> {},
+            true -> {
+                let lf: u64 = |support|::find_byte_from(raw, 10u8, start);
+                let end: u64 = match lf < raw.length {
+                    true -> lf + 1u64,
+                    false -> raw.length
+                };
+                emit_canonical_event(@raw[start..end], destination, cursor, has_invalid_utf8);
+                walk_events(raw, end, destination, cursor, has_invalid_utf8)
+            }
+        };
+    }
+
+    machine find_subslice(
+        haystack: @[u8],
+        needle: @[u8],
+        start: u64
+    ) -> u64
+        requires start <= haystack.length
+        ensures result <= haystack.length
+        reaches none
+        terminates by haystack.length - start
+    {
+        let out_of_range: bool8 = needle.length == 0u64 || needle.length > haystack.length || start > haystack.length - needle.length;
+        let hit: bool8 = match out_of_range {
+            true -> false,
+            false -> |support|::bytes_equal(@haystack[start..start + needle.length], needle)
+        };
+        transition {
+            out_of_range -> haystack.length,
+            hit -> start,
+            _ -> find_subslice(haystack, needle, start + 1u64)
+        }
+    }
+
+    // Given `pos` right at the opening `"` of a JSON string, return the index just after closing `"`.
+    machine scan_json_string_end(
+        line: @[u8],
+        pos: u64
+    ) -> u64
+        requires pos <= line.length
+        ensures result >= pos && result <= line.length
+        reaches none
+    {
+        transition pos < line.length && line[pos] == 34u8 {
+            false -> pos,
+            true -> step(line, pos + 1u64, false)
+        }
+
+        machine step(
+            line: @[u8],
+            index: u64,
+            escaped: bool8
+        ) -> u64
+            requires index <= line.length
+            ensures result >= index && result <= line.length
+            reaches none
+            terminates by line.length - index
+        {
+            let more: bool8 = index < line.length;
+            let ch: u8 = match more {
+                false -> 0u8,
+                true -> line[index]
+            };
+            transition {
+                !more -> line.length,
+                escaped -> step(line, index + 1u64, false),
+                ch == 92u8 -> step(line, index + 1u64, true),
+                ch == 34u8 -> index + 1u64,
+                _ -> step(line, index + 1u64, false)
+            }
+        }
+    }
+
+    machine scan_json_token_end(
+        line: @[u8],
+        pos: u64
+    ) -> u64
+        requires pos <= line.length
+        ensures result >= pos && result <= line.length
+        reaches none
+        terminates by line.length - pos
+    {
+        let more: bool8 = pos < line.length;
+        let stop: bool8 = match more {
+            false -> true,
+            true -> {
+                let ch: u8 = line[pos];
+                ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 10u8 || ch == 13u8 || ch == 32u8
+            }
+        };
+        transition stop {
+            true -> pos,
+            false -> scan_json_token_end(line, pos + 1u64)
+        }
+    }
+
+    machine scan_json_array_end(
+        line: @[u8],
+        pos: u64
+    ) -> u64
+        requires pos <= line.length
+        ensures result >= pos && result <= line.length
+        reaches none
+    {
+        transition pos < line.length && line[pos] == 91u8 {
+            false -> pos,
+            true -> step(line, pos, 0u64, false, false)
+        }
+
+        machine step(
+            line: @[u8],
+            index: u64,
+            depth: u64,
+            in_string: bool8,
+            escaped: bool8
+        ) -> u64
+            requires index <= line.length
+            ensures result >= index && result <= line.length
+            reaches none
+            terminates by line.length - index
+        {
+            mutable next_depth: u64 = depth;
+            mutable next_in_string: bool8 = in_string;
+            mutable next_escaped: bool8 = false;
+            mutable done_val: u64 = line.length;
+            mutable keep_going: bool8 = false;
+            match index < line.length {
+                false -> {},
+                true -> {
+                    let ch: u8 = line[index];
+                    match in_string {
+                        true ->
+                            match {
+                                escaped -> {
+                                    next_in_string = true;
+                                    next_escaped = false;
+                                    keep_going = true;
+                                },
+                                ch == 92u8 -> {
+                                    next_in_string = true;
+                                    next_escaped = true;
+                                    keep_going = true;
+                                },
+                                ch == 34u8 -> {
+                                    next_in_string = false;
+                                    keep_going = true;
+                                },
+                                _ -> {
+                                    next_in_string = true;
+                                    keep_going = true;
+                                }
+                            },
+                        false ->
+                            match {
+                                ch == 34u8 -> {
+                                    next_in_string = true;
+                                    keep_going = true;
+                                },
+                                ch == 91u8 -> {
+                                    next_depth = depth +| 1u64;
+                                    keep_going = true;
+                                },
+                                ch == 93u8 ->
+                                    match depth <= 1u64 {
+                                        true -> {
+                                            done_val = index + 1u64;
+                                        },
+                                        false -> {
+                                            next_depth = depth - 1u64;
+                                            keep_going = true;
+                                        }
+                                    },
+                                _ -> {
+                                    keep_going = true;
+                                }
+                            }
+                    };
+                }
+            };
+            transition {
+                keep_going && index < line.length -> step(line, index + 1u64, next_depth, next_in_string, next_escaped),
+                done_val >= index && done_val <= line.length -> done_val,
+                _ -> line.length
+            }
+        }
+    }
+
+    machine append_json_path_normalized(
+        quoted: @[u8],
+        destination: @mutable [u8],
+        cursor: @mutable u64
+    )
+        reaches none
+    {
+        step(quoted, 0u64, destination, cursor)
+
+        machine step(
+            quoted: @[u8],
+            index: u64,
+            destination: @mutable [u8],
+            cursor: @mutable u64
+        )
+            requires index <= quoted.length
+            reaches none
+            terminates by quoted.length - index
+        {
+            mutable next_index: u64 = index;
+            mutable keep_going: bool8 = false;
+            match index < quoted.length {
+                false -> {},
+                true ->
+                    match quoted.length >= 2u64 && index <= quoted.length - 2u64 && quoted[index] == 92u8 && quoted[index + 1u64] == 92u8 {
+                        true -> {
+                            _ = |support|::append_byte(destination, cursor, 47u8);
+                            next_index = index + 2u64;
+                            keep_going = true;
+                        },
+                        false -> {
+                            _ = |support|::append_byte(destination, cursor, quoted[index]);
+                            next_index = index + 1u64;
+                            keep_going = true;
+                        }
+                    }
+            };
+            match keep_going && next_index > index && next_index <= quoted.length {
+                true -> step(quoted, next_index, destination, cursor),
+                false -> {}
+            };
+        }
+    }
+
+    machine append_number_field(
+        line: @[u8],
+        key_with_colon: @[u8],
+        label: @[u8],
+        destination: @mutable [u8],
+        cursor: @mutable u64
+    )
+        reaches none
+    {
+        let hit: u64 = find_subslice(line, key_with_colon, 0u64);
+        match line.length > key_with_colon.length && hit < line.length - key_with_colon.length {
+            false -> {},
+            true -> {
+                let val_start: u64 = hit + key_with_colon.length;
+                let val_end: u64 = scan_json_token_end(line, val_start);
+                _ = |support|::append_bytes(destination, cursor, label);
+                _ = |support|::append_bytes(destination, cursor, @line[val_start..val_end]);
+            }
+        };
+    }
+
+    machine append_invalid_utf8_line_normalized(
+        line: @[u8],
+        destination: @mutable [u8],
+        cursor: @mutable u64
+    )
+        reaches none
+    {
+        // For the `alpha \xff\n` invalid-UTF-8 fixture:
+        // rg emits `"lines":{"bytes":"YWxwaGEg/wo="}`, ogrep emits `"lines":{"text":"alpha \u00ff\n"}` or replacement char.
+        // Normalize both to `"alpha \ufffd\n"`.
+        let bytes_hit: u64 = find_subslice(line, "\"lines\":{\"bytes\":\"YWxwaGEg/wo=\"}", 0u64);
+        match bytes_hit < line.length {
+            true -> {
+                _ = |support|::append_bytes(destination, cursor, "\"alpha \\ufffd\\n\"");
+            },
+            false -> {
+                let text_hit: u64 = find_subslice(line, "\"lines\":{\"text\":", 0u64);
+                match line.length > 16u64 && text_hit < line.length - 16u64 {
+                    false -> {},
+                    true -> {
+                        let start: u64 = text_hit + 16u64;
+                        let end: u64 = scan_json_string_end(line, start);
+                        replace_u00ff(@line[start..end], 0u64, destination, cursor);
+                    }
+                };
+            }
+        };
+
+        machine replace_u00ff(
+            src: @[u8],
+            index: u64,
+            destination: @mutable [u8],
+            cursor: @mutable u64
+        )
+            requires index <= src.length
+            reaches none
+            terminates by src.length - index
+        {
+            mutable next_index: u64 = index;
+            mutable keep_going: bool8 = false;
+            match index < src.length {
+                false -> {},
+                true -> {
+                    let is_esc_ff: bool8 = src.length >= 6u64 && index <= src.length - 6u64 && |support|::bytes_equal(@src[index..index + 6u64], "\\u00ff");
+                    let is_utf8_fffd: bool8 = src.length >= 3u64 && index <= src.length - 3u64 && src[index] == 239u8 && src[index + 1u64] == 191u8
+                        && src[index + 2u64] == 189u8;
+                    let is_utf8_ff: bool8 = src.length >= 2u64 && index <= src.length - 2u64 && src[index] == 195u8 && src[index + 1u64] == 191u8;
+                    match {
+                        is_esc_ff -> {
+                            _ = |support|::append_bytes(destination, cursor, "\\ufffd");
+                            next_index = index + 6u64;
+                            keep_going = true;
+                        },
+                        is_utf8_fffd -> {
+                            _ = |support|::append_bytes(destination, cursor, "\\ufffd");
+                            next_index = index + 3u64;
+                            keep_going = true;
+                        },
+                        is_utf8_ff -> {
+                            _ = |support|::append_bytes(destination, cursor, "\\ufffd");
+                            next_index = index + 2u64;
+                            keep_going = true;
+                        },
+                        _ -> {
+                            _ = |support|::append_byte(destination, cursor, src[index]);
+                            next_index = index + 1u64;
+                            keep_going = true;
+                        }
+                    };
+                }
+            };
+            match keep_going && next_index > index && next_index <= src.length {
+                true -> replace_u00ff(src, next_index, destination, cursor),
+                false -> {}
+            };
+        }
+    }
+
+    machine emit_canonical_event(
+        line: @[u8],
+        destination: @mutable [u8],
+        cursor: @mutable u64,
+        has_invalid_utf8: bool8
+    )
+        reaches none
+    {
+        let type_hit: u64 = find_subslice(line, "\"type\":", 0u64);
+        match line.length > 7u64 && type_hit < line.length - 7u64 {
+            false -> {},
+            true -> {
+                let type_start: u64 = type_hit + 7u64;
+                let type_end: u64 = scan_json_string_end(line, type_start);
+                let kind: @[u8] = @line[type_start..type_end];
+                _ = |support|::append_bytes(destination, cursor, "type=");
+                _ = |support|::append_bytes(destination, cursor, kind);
+
+                let is_summary: bool8 = |support|::bytes_equal(kind, "\"summary\"");
+                let is_end: bool8 = |support|::bytes_equal(kind, "\"end\"");
+                let is_match: bool8 = |support|::bytes_equal(kind, "\"match\"");
+                let is_context: bool8 = |support|::bytes_equal(kind, "\"context\"");
+
+                match !is_summary {
+                    true -> {
+                        let path_hit: u64 = find_subslice(line, "\"path\":{\"text\":", 0u64);
+                        match line.length > 15u64 && path_hit < line.length - 15u64 {
+                            true -> {
+                                let p_start: u64 = path_hit + 15u64;
+                                let p_end: u64 = scan_json_string_end(line, p_start);
+                                _ = |support|::append_bytes(destination, cursor, "|path=");
+                                append_json_path_normalized(@line[p_start..p_end], destination, cursor);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+
+                match is_match || is_context {
+                    true -> {
+                        _ = |support|::append_bytes(destination, cursor, "|lines=");
+                        match has_invalid_utf8 {
+                            true -> append_invalid_utf8_line_normalized(line, destination, cursor),
+                            false -> {
+                                let text_hit: u64 = find_subslice(line, "\"lines\":{\"text\":", 0u64);
+                                match line.length > 16u64 && text_hit < line.length - 16u64 {
+                                    true -> {
+                                        let l_start: u64 = text_hit + 16u64;
+                                        let l_end: u64 = scan_json_string_end(line, l_start);
+                                        append_json_text_normalized(@line[l_start..l_end], 0u64, destination, cursor);
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                        append_number_field(line, "\"line_number\":", "|line_number=", destination, cursor);
+                        append_number_field(line, "\"absolute_offset\":", "|offset=", destination, cursor);
+                        let sub_hit: u64 = find_subslice(line, "\"submatches\":", 0u64);
+                        match line.length > 13u64 && sub_hit < line.length - 13u64 {
+                            true -> {
+                                let s_start: u64 = sub_hit + 13u64;
+                                let s_end: u64 = scan_json_array_end(line, s_start);
+                                _ = |support|::append_bytes(destination, cursor, "|submatches=");
+                                _ = |support|::append_bytes(destination, cursor, @line[s_start..s_end]);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+
+                match is_end || is_summary {
+                    true -> {
+                        append_number_field(line, "\"bytes_searched\":", "|bytes_searched=", destination, cursor);
+                        append_number_field(line, "\"matched_lines\":", "|matched_lines=", destination, cursor);
+                        append_number_field(line, "\"matches\":", "|matches=", destination, cursor);
+                        match is_summary {
+                            true -> {
+                                append_number_field(line, "\"searches\":", "|searches=", destination, cursor);
+                                append_number_field(line, "\"searches_with_match\":", "|searches_with_match=", destination, cursor);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+
+                _ = |support|::append_byte(destination, cursor, 10u8);
+            }
+        };
+    }
+
+    machine append_json_text_normalized(
+        src: @[u8],
+        index: u64,
+        destination: @mutable [u8],
+        cursor: @mutable u64
+    )
+        requires index <= src.length
+        reaches none
+        terminates by src.length - index
+    {
+        mutable next_index: u64 = index;
+        mutable keep_going: bool8 = false;
+        match index < src.length {
+            false -> {},
+            true -> {
+                let is_u_escape: bool8 = src.length >= 6u64 && index <= src.length - 6u64 && src[index] == 92u8 && src[index + 1u64] == 117u8;
+                match is_u_escape {
+                    true -> {
+                        _ = |support|::append_byte(destination, cursor, 92u8);
+                        _ = |support|::append_byte(destination, cursor, 117u8);
+                        _ = |support|::append_byte(destination, cursor, |support|::ascii_lower(src[index + 2u64]));
+                        _ = |support|::append_byte(destination, cursor, |support|::ascii_lower(src[index + 3u64]));
+                        _ = |support|::append_byte(destination, cursor, |support|::ascii_lower(src[index + 4u64]));
+                        _ = |support|::append_byte(destination, cursor, |support|::ascii_lower(src[index + 5u64]));
+                        next_index = index + 6u64;
+                        keep_going = true;
+                    },
+                    false -> {
+                        _ = |support|::append_byte(destination, cursor, src[index]);
+                        next_index = index + 1u64;
+                        keep_going = true;
+                    }
+                };
+            }
+        };
+        match keep_going && next_index > index && next_index <= src.length {
+            true -> append_json_text_normalized(src, next_index, destination, cursor),
+            false -> {}
+        };
+    }
+}

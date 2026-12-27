@@ -1,0 +1,450 @@
+// Per-case execution and comparison harness for `ogrep-tools oracle`.
+// Runs `ogrep` and `ripgrep` with captured stdin/stdout/stderr, canonicalizes
+// both outputs via `oracle_canonical`, updates pass/fail/skip counters, and
+// prints one concise status row per case.
+
+use oracle_canonical.omg as canon;
+use support.omg;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/console/console.omg;
+use {system}/virtual_memory/pages.omg;
+
+public const FIXTURE_BASIC: u64 = 0u64;
+public const FIXTURE_TREE: u64 = 1u64;
+public const FIXTURE_POWER: u64 = 2u64;
+public const FIXTURE_W2: u64 = 3u64;
+public const FIXTURE_LARGE: u64 = 4u64;
+public const FIXTURE_LINKS: u64 = 5u64;
+public const FIXTURE_LOOP: u64 = 6u64;
+
+public data OracleCounters [copy] {
+    passed: u64;
+    failed: u64;
+    skipped: u64;
+    links_ready: bool8;
+    loop_ready: bool8;
+}
+
+public data OraclePaths [copy] {
+    ogrep_buf: [u8; 1024];
+    ogrep_len: u64;
+    rg_buf: [u8; 1024];
+    rg_len: u64;
+    filter_buf: [u8; 256];
+    filter_len: u64;
+    root_buf: [u8; 512];
+    root_len: u64;
+}
+
+public data OracleBuffers {
+    rg_out: |pages|::PageBuffer<u8>;
+    og_out: |pages|::PageBuffer<u8>;
+    rg_canon: |pages|::PageBuffer<u8>;
+    og_canon: |pages|::PageBuffer<u8>;
+    scratch: |pages|::PageBuffer<u8>;
+    err_buf: |pages|::PageBuffer<u8>;
+}
+
+machine fixture_subdir_name(
+    fixture: u64
+) -> @[u8]
+    reaches none
+{
+    transition {
+        fixture == FIXTURE_BASIC -> "basic",
+        fixture == FIXTURE_TREE -> "tree",
+        fixture == FIXTURE_POWER -> "power",
+        fixture == FIXTURE_W2 -> "w2",
+        fixture == FIXTURE_LARGE -> "large",
+        fixture == FIXTURE_LINKS -> "links",
+        _ -> "loop"
+    }
+}
+
+public machine check_str_case(
+    paths: @OraclePaths,
+    counters: @mutable OracleCounters,
+    buffers: @mutable OracleBuffers,
+    name: @[u8],
+    fixture: u64,
+    rg_args: @[str],
+    og_args: @[str],
+    expected_status: u32,
+    stdin_bytes: @[u8],
+    canon_mode: u64,
+    omega_only: bool8
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    let rg_slices: [@[u8]; 72] = [
+        arg_at(rg_args, 0u64),
+        arg_at(rg_args, 1u64),
+        arg_at(rg_args, 2u64),
+        arg_at(rg_args, 3u64),
+        arg_at(rg_args, 4u64),
+        arg_at(rg_args, 5u64),
+        arg_at(rg_args, 6u64),
+        arg_at(rg_args, 7u64),
+        arg_at(rg_args, 8u64),
+        arg_at(rg_args, 9u64),
+        arg_at(rg_args, 10u64),
+        arg_at(rg_args, 11u64),
+        arg_at(rg_args, 12u64),
+        arg_at(rg_args, 13u64),
+        arg_at(rg_args, 14u64),
+        arg_at(rg_args, 15u64),
+        arg_at(rg_args, 16u64),
+        arg_at(rg_args, 17u64),
+        arg_at(rg_args, 18u64),
+        arg_at(rg_args, 19u64),
+        arg_at(rg_args, 20u64),
+        arg_at(rg_args, 21u64),
+        arg_at(rg_args, 22u64),
+        arg_at(rg_args, 23u64),
+        arg_at(rg_args, 24u64),
+        arg_at(rg_args, 25u64),
+        arg_at(rg_args, 26u64),
+        arg_at(rg_args, 27u64),
+        arg_at(rg_args, 28u64),
+        arg_at(rg_args, 29u64),
+        arg_at(rg_args, 30u64),
+        arg_at(rg_args, 31u64),
+        arg_at(rg_args, 32u64),
+        arg_at(rg_args, 33u64),
+        arg_at(rg_args, 34u64),
+        arg_at(rg_args, 35u64),
+        arg_at(rg_args, 36u64),
+        arg_at(rg_args, 37u64),
+        arg_at(rg_args, 38u64),
+        arg_at(rg_args, 39u64),
+        arg_at(rg_args, 40u64),
+        arg_at(rg_args, 41u64),
+        arg_at(rg_args, 42u64),
+        arg_at(rg_args, 43u64),
+        arg_at(rg_args, 44u64),
+        arg_at(rg_args, 45u64),
+        arg_at(rg_args, 46u64),
+        arg_at(rg_args, 47u64),
+        arg_at(rg_args, 48u64),
+        arg_at(rg_args, 49u64),
+        arg_at(rg_args, 50u64),
+        arg_at(rg_args, 51u64),
+        arg_at(rg_args, 52u64),
+        arg_at(rg_args, 53u64),
+        arg_at(rg_args, 54u64),
+        arg_at(rg_args, 55u64),
+        arg_at(rg_args, 56u64),
+        arg_at(rg_args, 57u64),
+        arg_at(rg_args, 58u64),
+        arg_at(rg_args, 59u64),
+        arg_at(rg_args, 60u64),
+        arg_at(rg_args, 61u64),
+        arg_at(rg_args, 62u64),
+        arg_at(rg_args, 63u64),
+        arg_at(rg_args, 64u64),
+        arg_at(rg_args, 65u64),
+        arg_at(rg_args, 66u64),
+        arg_at(rg_args, 67u64),
+        arg_at(rg_args, 68u64),
+        arg_at(rg_args, 69u64),
+        arg_at(rg_args, 70u64),
+        arg_at(rg_args, 71u64)
+    ];
+    let og_slices: [@[u8]; 72] = [
+        arg_at(og_args, 0u64),
+        arg_at(og_args, 1u64),
+        arg_at(og_args, 2u64),
+        arg_at(og_args, 3u64),
+        arg_at(og_args, 4u64),
+        arg_at(og_args, 5u64),
+        arg_at(og_args, 6u64),
+        arg_at(og_args, 7u64),
+        arg_at(og_args, 8u64),
+        arg_at(og_args, 9u64),
+        arg_at(og_args, 10u64),
+        arg_at(og_args, 11u64),
+        arg_at(og_args, 12u64),
+        arg_at(og_args, 13u64),
+        arg_at(og_args, 14u64),
+        arg_at(og_args, 15u64),
+        arg_at(og_args, 16u64),
+        arg_at(og_args, 17u64),
+        arg_at(og_args, 18u64),
+        arg_at(og_args, 19u64),
+        arg_at(og_args, 20u64),
+        arg_at(og_args, 21u64),
+        arg_at(og_args, 22u64),
+        arg_at(og_args, 23u64),
+        arg_at(og_args, 24u64),
+        arg_at(og_args, 25u64),
+        arg_at(og_args, 26u64),
+        arg_at(og_args, 27u64),
+        arg_at(og_args, 28u64),
+        arg_at(og_args, 29u64),
+        arg_at(og_args, 30u64),
+        arg_at(og_args, 31u64),
+        arg_at(og_args, 32u64),
+        arg_at(og_args, 33u64),
+        arg_at(og_args, 34u64),
+        arg_at(og_args, 35u64),
+        arg_at(og_args, 36u64),
+        arg_at(og_args, 37u64),
+        arg_at(og_args, 38u64),
+        arg_at(og_args, 39u64),
+        arg_at(og_args, 40u64),
+        arg_at(og_args, 41u64),
+        arg_at(og_args, 42u64),
+        arg_at(og_args, 43u64),
+        arg_at(og_args, 44u64),
+        arg_at(og_args, 45u64),
+        arg_at(og_args, 46u64),
+        arg_at(og_args, 47u64),
+        arg_at(og_args, 48u64),
+        arg_at(og_args, 49u64),
+        arg_at(og_args, 50u64),
+        arg_at(og_args, 51u64),
+        arg_at(og_args, 52u64),
+        arg_at(og_args, 53u64),
+        arg_at(og_args, 54u64),
+        arg_at(og_args, 55u64),
+        arg_at(og_args, 56u64),
+        arg_at(og_args, 57u64),
+        arg_at(og_args, 58u64),
+        arg_at(og_args, 59u64),
+        arg_at(og_args, 60u64),
+        arg_at(og_args, 61u64),
+        arg_at(og_args, 62u64),
+        arg_at(og_args, 63u64),
+        arg_at(og_args, 64u64),
+        arg_at(og_args, 65u64),
+        arg_at(og_args, 66u64),
+        arg_at(og_args, 67u64),
+        arg_at(og_args, 68u64),
+        arg_at(og_args, 69u64),
+        arg_at(og_args, 70u64),
+        arg_at(og_args, 71u64)
+    ];
+    let rg_count: u64 = |support|::min_u64(rg_args.length, 72u64);
+    let og_count: u64 = |support|::min_u64(og_args.length, 72u64);
+    blocks? check_case(
+        paths,
+        counters,
+        buffers,
+        name,
+        fixture,
+        @rg_slices[0u64..rg_count],
+        @og_slices[0u64..og_count],
+        expected_status,
+        stdin_bytes,
+        canon_mode,
+        omega_only
+    );
+
+    machine arg_at<'s>(
+        args: @'s [str],
+        index: u64
+    ) -> @'s [u8]
+        reaches none
+    {
+        transition index < args.length {
+            true -> args[index],
+            false -> ""
+        }
+    }
+}
+
+public machine check_case(
+    paths: @OraclePaths,
+    counters: @mutable OracleCounters,
+    buffers: @mutable OracleBuffers,
+    name: @[u8],
+    fixture: u64,
+    rg_args: @[@[u8]],
+    og_args: @[@[u8]],
+    expected_status: u32,
+    stdin_bytes: @[u8],
+    canon_mode: u64,
+    omega_only: bool8
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    let filter_slice: @[u8] = @paths.filter_buf[0u64..|support|::min_u64(paths.filter_len, 256u64)];
+    let matches_filter: bool8 = filter_slice.length == 0u64 || |support|::contains_ignore_case(name, filter_slice);
+    match matches_filter {
+        false -> {},
+        true -> {
+            let unavailable: bool8 = (fixture == FIXTURE_LINKS && !counters.links_ready) || (fixture == FIXTURE_LOOP && !counters.loop_ready);
+            match unavailable {
+                true -> {
+                    counters.skipped = counters.skipped +| 1u64;
+                    print_case_row(name, 999u32, 999u32, true, false);
+                },
+                false -> {
+                    mutable work_dir: [u8; 1024];
+                    let root_slice: @[u8] = @paths.root_buf[0u64..|support|::min_u64(paths.root_len, 512u64)];
+                    let work_len: u64 = |support|::join_path(root_slice, fixture_subdir_name(fixture), @mutable work_dir[..]);
+                    let cwd: @[u8] = @work_dir[0u64..work_len];
+                    let og_exe: @[u8] = @paths.ogrep_buf[0u64..|support|::min_u64(paths.ogrep_len, 1024u64)];
+                    let rg_exe: @[u8] = @paths.rg_buf[0u64..|support|::min_u64(paths.rg_len, 1024u64)];
+
+                    let og_run: |support|::CapturedRun = blocks? |support|::run_captured(
+                        og_exe,
+                        og_args,
+                        cwd,
+                        stdin_bytes,
+                        |pages|::as_mut_slice::<u8>(@mutable buffers.og_out),
+                        |pages|::as_mut_slice::<u8>(@mutable buffers.err_buf)
+                    );
+
+                    match omega_only {
+                        true -> {
+                            let err_ok: bool8 = expected_status != 2u32 || og_run.stderr_len > 0u64;
+                            let ok: bool8 = og_run.spawned && og_run.exit_code == expected_status && og_run.stdout_len == 0u64 && err_ok;
+                            record_result(counters, name, 999u32, og_run.exit_code, ok);
+                        },
+                        false -> {
+                            let rg_run: |support|::CapturedRun = blocks? |support|::run_captured(
+                                rg_exe,
+                                rg_args,
+                                cwd,
+                                stdin_bytes,
+                                |pages|::as_mut_slice::<u8>(@mutable buffers.rg_out),
+                                |pages|::as_mut_slice::<u8>(@mutable buffers.scratch)
+                            );
+
+                            let rg_raw_full: @[u8] = |pages|::as_slice::<u8>(@buffers.rg_out);
+                            let og_raw_full: @[u8] = |pages|::as_slice::<u8>(@buffers.og_out);
+                            let rg_raw: @[u8] = @rg_raw_full[0u64..|support|::min_u64(rg_run.stdout_len, rg_raw_full.length)];
+                            let og_raw: @[u8] = @og_raw_full[0u64..|support|::min_u64(og_run.stdout_len, og_raw_full.length)];
+
+                            let rg_c_len: u64 = |canon|::canonicalize(
+                                rg_raw,
+                                |pages|::as_mut_slice::<u8>(@mutable buffers.rg_canon),
+                                |pages|::as_mut_slice::<u8>(@mutable buffers.scratch),
+                                canon_mode,
+                                true
+                            );
+                            let og_c_len: u64 = |canon|::canonicalize(
+                                og_raw,
+                                |pages|::as_mut_slice::<u8>(@mutable buffers.og_canon),
+                                |pages|::as_mut_slice::<u8>(@mutable buffers.scratch),
+                                canon_mode,
+                                false
+                            );
+
+                            let rg_c_full: @[u8] = |pages|::as_slice::<u8>(@buffers.rg_canon);
+                            let og_c_full: @[u8] = |pages|::as_slice::<u8>(@buffers.og_canon);
+                            let rg_slice: @[u8] = @rg_c_full[0u64..|support|::min_u64(rg_c_len, rg_c_full.length)];
+                            let og_slice: @[u8] = @og_c_full[0u64..|support|::min_u64(og_c_len, og_c_full.length)];
+
+                            let err_ok: bool8 = expected_status != 2u32 || og_run.stderr_len > 0u64;
+                            let ok: bool8 = og_run.spawned && rg_run.spawned && og_run.exit_code == expected_status && rg_run.exit_code == expected_status
+                                && err_ok && |support|::bytes_equal(rg_slice, og_slice);
+                            record_result(counters, name, rg_run.exit_code, og_run.exit_code, ok);
+                            match ok {
+                                true -> {},
+                                false -> print_failure_detail(rg_slice, og_slice, expected_status, rg_run.exit_code, og_run.exit_code)
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+
+    machine record_result(
+        counters: @mutable OracleCounters,
+        name: @[u8],
+        rg_code: u32,
+        og_code: u32,
+        ok: bool8
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        match ok {
+            true -> {
+                counters.passed = counters.passed +| 1u64;
+            },
+            false -> {
+                counters.failed = counters.failed +| 1u64;
+            }
+        };
+        print_case_row(name, rg_code, og_code, false, ok);
+    }
+
+    machine print_case_row(
+        name: @[u8],
+        rg_code: u32,
+        og_code: u32,
+        skipped: bool8,
+        ok: bool8
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable row: [u8; 128];
+        mutable cursor: u64 = 0u64;
+        _ = |support|::append_bytes(@mutable row[..], @mutable cursor, name);
+        let pad: u64 = match name.length < 34u64 {
+            true -> 34u64 - name.length,
+            false -> 1u64
+        };
+        _ = |support|::append_repeated_byte(@mutable row[..], @mutable cursor, 32u8, pad);
+        match skipped {
+            true -> {
+                _ = |support|::append_bytes(@mutable row[..], @mutable cursor, "SKIP");
+            },
+            false -> {
+                match rg_code == 999u32 {
+                    true -> {
+                        _ = |support|::append_byte(@mutable row[..], @mutable cursor, 45u8);
+                    },
+                    false -> {
+                        _ = |support|::append_u64(@mutable row[..], @mutable cursor, rg_code as u64);
+                    }
+                };
+                _ = |support|::append_byte(@mutable row[..], @mutable cursor, 47u8);
+                _ = |support|::append_u64(@mutable row[..], @mutable cursor, og_code as u64);
+                _ = |support|::append_bytes(@mutable row[..], @mutable cursor, "    ");
+                match ok {
+                    true -> {
+                        _ = |support|::append_bytes(@mutable row[..], @mutable cursor, "PASS");
+                    },
+                    false -> {
+                        _ = |support|::append_bytes(@mutable row[..], @mutable cursor, "FAIL");
+                    }
+                };
+            }
+        };
+        let len: u64 = |support|::min_u64(cursor, 128u64);
+        |console|::Console::write_line(@row[0u64..len]);
+    }
+
+    machine print_failure_detail(
+        expected: @[u8],
+        actual: @[u8],
+        want_rc: u32,
+        rg_rc: u32,
+        og_rc: u32
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable line: [u8; 256];
+        mutable cursor: u64 = 0u64;
+        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, "    want rc=");
+        _ = |support|::append_u64(@mutable line[..], @mutable cursor, want_rc as u64);
+        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " rg=");
+        _ = |support|::append_u64(@mutable line[..], @mutable cursor, rg_rc as u64);
+        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " ogrep=");
+        _ = |support|::append_u64(@mutable line[..], @mutable cursor, og_rc as u64);
+        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " | rg_bytes=");
+        _ = |support|::append_u64(@mutable line[..], @mutable cursor, expected.length);
+        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " ogrep_bytes=");
+        _ = |support|::append_u64(@mutable line[..], @mutable cursor, actual.length);
+        |console|::Console::write_line(@line[0u64..|support|::min_u64(cursor, 256u64)]);
+    }
+}

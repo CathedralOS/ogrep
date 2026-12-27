@@ -1,0 +1,344 @@
+// Detailed per-file record presentation for `application/`: emits headings,
+// context windows, replacements, multiline rows, and JSON events from raw
+// delimiter-inclusive slices so byte offsets stay anchored to the input.
+use source/foundation/types.omg;
+use source/application/output.omg;
+use source/subsystems/matching/literal.omg;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+
+public data Presentation [copy] {
+    // Per-file rendering configuration (set once before scanning the file)
+    heading: bool8; // Emit the file path once as a heading before the first visible record.
+    multiline: bool8; // True only when multiline/dot-matches-newline is enabled and the regex can match delimiter.
+    delimiter: u8; // Record terminator byte: LF (10) normally, NUL (0) under --null-delimited.
+
+    // Per-file cursor bookkeeping (updated as records print)
+    last_printed: u64; // 1-based line number of the last emitted line; 0 means nothing emitted yet for this file.
+    after_through: u64; // 1-based line number through which trailing --context-after lines remain visible.
+}
+
+public machine record_end(
+    content: @[u8],
+    start: u64,
+    delimiter: u8
+) -> u64
+    reaches none
+{
+    let found_result: |types|::FindOffsetResult = |literal|::find_byte(content, delimiter, start);
+    transition found_result {
+        |types|::FindOffsetResult::Found { offset } -> offset +| 1u64,
+        |types|::FindOffsetResult::NotFound -> content.length
+    }
+}
+
+public machine text_length(
+    raw: @[u8],
+    delimiter: u8
+) -> u64
+    reaches none
+    ensures result <= raw.length
+{
+    transition raw.length > 0u64 && raw[raw.length - 1u64] == delimiter {
+        true -> raw.length - 1u64,
+        false -> raw.length
+    }
+}
+
+machine fields_for(
+    config: @|types|::SearchConfig,
+    line_number: u64,
+    column: u64,
+    offset: u64,
+    context: bool8
+) -> |output|::LinePrefix
+    reaches none
+{
+    |output|::LinePrefix {
+        line_number: line_number,
+        column: column,
+        offset: offset,
+        show_column: config.show_columns && !context && !config.invert_match,
+        show_offset: config.show_byte_offset,
+        context: context,
+        only_matches: !context && (config.output_mode in |types|::OutputMode::OnlyMatches)
+    }
+}
+
+// A match that crosses a delimiter needs a new prefix on each physical line.
+// In only-matches mode every continuation retains the original match offset.
+machine print_rows(
+    writer: @mutable |output|::OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    fields: |output|::LinePrefix,
+    raw: @[u8],
+    spans: @[|types|::MatchSpan],
+    delimiter: u8,
+    omit_empty: bool8,
+    start: u64,
+    span_index: u64
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let invalid_bounds: bool8 = span_index > spans.length || start > raw.length;
+    let skip_span: bool8 = !invalid_bounds && span_index < spans.length && spans[span_index].end <= start;
+    let stop: u64 = match invalid_bounds || skip_span {
+        true -> start,
+        false -> record_end(raw, start, delimiter)
+    };
+    let valid_stop: bool8 = !invalid_bounds && !skip_span && stop >= start && stop <= raw.length;
+    mutable next_fields: |output|::LinePrefix = fields;
+    let written: bool8 = match !invalid_bounds && !skip_span && start <= stop && stop <= raw.length && span_index <= spans.length {
+        false -> false,
+        true -> {
+            let row: @[u8] = @raw[start..stop];
+            let length: u64 = text_length(row, delimiter);
+            let row_written: bool8 = (omit_empty && length == 0u64) || |output|::format_block_line(
+                writer,
+                buffer,
+                path,
+                fields,
+                @row[0u64..length],
+                @spans[span_index..spans.length],
+                start
+            );
+            match row_written && stop < raw.length && stop > start {
+                true -> {
+                    next_fields.line_number = fields.line_number +| 1u64;
+                    match !fields.only_matches {
+                        true -> {
+                            next_fields.offset = fields.offset +| (stop -| start);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            row_written
+        }
+    };
+    transition {
+        span_index > spans.length || start > raw.length -> false,
+        span_index < spans.length && spans[span_index].end <= start ->
+            print_rows(writer, buffer, path, fields, raw, spans, delimiter, omit_empty, start, span_index + 1u64),
+        !valid_stop || !written -> false,
+        stop >= raw.length -> true,
+        stop <= start -> false,
+        _ -> print_rows(writer, buffer, path, next_fields, raw, spans, delimiter, omit_empty, stop, span_index)
+    }
+}
+
+machine print_occurrences(
+    writer: @mutable |output|::OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    config: @|types|::SearchConfig,
+    template: @[u8],
+    raw: @[u8],
+    spans: @[|types|::MatchSpan],
+    delimiter: u8,
+    multiline: bool8,
+    offset: u64,
+    line_number: u64,
+    previous_start: u64,
+    index: u64
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    mutable next_number: u64 = line_number;
+    mutable next_previous_start: u64 = previous_start;
+    let step_written: bool8 = match index < spans.length {
+        false -> false,
+        true -> {
+            let span: |types|::MatchSpan = spans[index];
+            match span.start <= span.end && span.end <= raw.length && previous_start <= span.start {
+                false -> false,
+                true -> {
+                    let number: u64 = line_number +| |literal|::count_byte(raw, delimiter, previous_start, span.start);
+                    let fields: |output|::LinePrefix = fields_for(config, number, span.start +| 1u64, offset +| span.start, false);
+                    let matched: @[u8] = @raw[span.start..span.end];
+                    let relative: [|types|::MatchSpan; 1] = [|types|::MatchSpan { start: 0u64, end: matched.length }];
+                    next_number = number;
+                    next_previous_start = span.start;
+                    match config.has_replace {
+                        true -> |output|::format_replaced_line(writer, buffer, path, fields, matched, @relative[..], template),
+                        false -> print_rows(writer, buffer, path, fields, matched, @relative[..], delimiter, multiline, 0u64, 0u64)
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        index >= spans.length -> true,
+        !step_written -> false,
+        _ -> print_occurrences(writer, buffer, path, config, template, raw, spans, delimiter, multiline, offset, next_number, next_previous_start, index + 1u64)
+    }
+}
+
+machine print_match(
+    writer: @mutable |output|::OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    config: @|types|::SearchConfig,
+    template: @[u8],
+    raw: @[u8],
+    spans: @[|types|::MatchSpan],
+    delimiter: u8,
+    multiline: bool8,
+    offset: u64,
+    line_number: u64
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let column: u64 = match spans.length > 0u64 {
+        true -> spans[0u64].start +| 1u64,
+        false -> 1u64
+    };
+    let fields: |output|::LinePrefix = fields_for(config, line_number, column, offset, false);
+    let length: u64 = text_length(raw, delimiter);
+    // Do not strip a line break consumed by the final match.
+    let extent: u64 = match config.has_replace && spans.length > 0u64 && spans[spans.length - 1u64].end > length {
+        true -> raw.length,
+        false -> length
+    };
+    transition {
+        config.json_output -> |output|::format_json_match(writer, buffer, path, line_number, offset, raw, spans),
+        fields.only_matches && !config.invert_match ->
+            print_occurrences(writer, buffer, path, config, template, raw, spans, delimiter, multiline, offset, line_number, 0u64, 0u64),
+        config.has_replace && spans.length > 0u64 -> |output|::format_replaced_line(writer, buffer, path, fields, @raw[0u64..extent], spans, template),
+        (config.multiline || config.dot_matches_newline) -> print_rows(writer, buffer, path, fields, raw, spans, delimiter, false, 0u64, 0u64),
+        _ -> |output|::format_match_line_extended(writer, buffer, path, fields, @raw[0u64..length], spans)
+    }
+}
+
+machine before_start(
+    content: @[u8],
+    offset: u64,
+    count: u64,
+    delimiter: u8
+) -> u64
+    terminates?
+    reaches none
+{
+    mutable found_previous: bool8 = false;
+    mutable previous_offset: u64 = 0u64;
+    match count > 0u64 && offset > 0u64 {
+        true -> {
+            match |literal|::find_byte_reverse(content, delimiter, offset - 1u64) {
+                |types|::FindOffsetResult::NotFound -> {},
+                |types|::FindOffsetResult::Found { offset as previous } -> {
+                    found_previous = true;
+                    previous_offset = previous;
+                }
+            }
+        },
+        false -> {}
+    };
+    transition {
+        count == 0u64 || offset == 0u64 -> offset,
+        !found_previous -> 0u64,
+        _ -> before_start(content, previous_offset +| 1u64, count - 1u64, delimiter)
+    }
+}
+
+machine print_context(
+    writer: @mutable |output|::OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    config: @|types|::SearchConfig,
+    content: @[u8],
+    delimiter: u8,
+    line_number: u64,
+    offset: u64,
+    limit: u64
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let stop: u64 = match offset < limit {
+        false -> offset,
+        true -> record_end(content, offset, delimiter)
+    };
+    let valid_step: bool8 = offset < limit && offset < stop && stop <= limit && stop <= content.length;
+    let written: bool8 = match valid_step {
+        false -> false,
+        true -> {
+            let raw: @[u8] = @content[offset..stop];
+            let length: u64 = text_length(raw, delimiter);
+            match config.json_output {
+                true -> |output|::format_json_context(writer, buffer, path, line_number, offset, raw),
+                false -> {
+                    let fields: |output|::LinePrefix = fields_for(config, line_number, 0u64, offset, true);
+                    mutable empty: [|types|::MatchSpan; 1];
+                    |output|::format_match_line_extended(writer, buffer, path, fields, @raw[0u64..length], @empty[0u64..0u64])
+                }
+            }
+        }
+    };
+    transition {
+        offset >= limit -> true,
+        offset >= stop || stop > limit || stop > content.length || !written -> false,
+        _ -> print_context(writer, buffer, path, config, content, delimiter, line_number +| 1u64, stop, limit)
+    }
+}
+
+public machine present(
+    writer: @mutable |output|::OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    config: @|types|::SearchConfig,
+    template: @[u8],
+    content: @[u8],
+    spans: @[|types|::MatchSpan],
+    state: @mutable Presentation,
+    line_number: u64,
+    last_line: u64,
+    start: u64,
+    stop: u64,
+    selected: bool8
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let first: bool8 = state.last_printed == 0u64;
+    let separate: bool8 = writer.had_output;
+    let before: u64 = line_number -| (state.last_printed +| 1u64);
+    let count: u64 = match {
+        !selected -> 0u64,
+        before < config.context_before -> before,
+        _ -> config.context_before
+    };
+    let gap: bool8 = !first && count < before && !config.json_output && (config.context_before > 0u64 || config.context_after > 0u64);
+    let result_value: bool8 = match {
+        start > stop || stop > content.length -> false,
+        first && state.heading && !|output|::format_heading_path(writer, buffer, path, separate) -> false,
+        first && config.json_output && !|output|::format_json_begin(writer, buffer, path) -> false,
+        gap && !|output|::format_context_separator(writer, buffer) -> false,
+        _ -> {
+            let context_start: u64 = before_start(content, start, count, state.delimiter);
+            let limit: u64 = match selected {
+                true -> start,
+                false -> stop
+            };
+            state.last_printed = last_line;
+            print_context(writer, buffer, path, config, content, state.delimiter, line_number -| count, context_start, limit) && (!selected || (start <= stop
+                && stop <= content.length && print_match(
+                writer,
+                buffer,
+                path,
+                config,
+                template,
+                @content[start..stop],
+                spans,
+                state.delimiter,
+                state.multiline,
+                start,
+                line_number
+            )))
+        }
+    };
+    result_value
+}

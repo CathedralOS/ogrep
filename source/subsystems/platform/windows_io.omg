@@ -1,0 +1,931 @@
+// Windows `PlatformFastIo` implementation using `ntdll.dll` (`NtOpenFile`,
+// `NtQueryDirectoryFile`, `NtReadFile`, `NtClose`) and `kernel32.dll`
+// (`CreateFileW`, `GetFileSizeEx`, `SetFilePointerEx`, `EncodePointer` /
+// `DecodePointer`) for synchronous sequential reads, 64 KiB UTF-16LE directory
+// batching, and directory-relative opens.
+//
+// @Volatile: all native trait signatures and calling policies below must stay
+// in sync with `bind_windows_x86_64` and `bind_windows_arm64` in `build.omg`,
+// and with Win64 `NTSTATUS`, `IO_STATUS_BLOCK`, `OBJECT_ATTRIBUTES`, and
+// `FILE_DIRECTORY_INFORMATION` layouts (`ntdef.h`, `ntstatus.h`, `wdm.h`).
+
+use source/subsystems/platform/fast_io.omg;
+use source/subsystems/traversal/walker.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/slice.omg as slices;
+use {system}/calling/calling.omg as abi;
+use {system}/calling/platforms/windows/arm64/calling.omg as arm64_calling;
+use {system}/entry/entry_shapes.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/platforms/windows/x86_64/filesystem_calling.omg as x64_transfer;
+
+// @Volatile: Win32 and NT syscall flag/status constants (`winnt.h`, `ntstatus.h`, `wdm.h`).
+const GENERIC_READ: u32 = 2147483648u32; // 0x80000000
+const FILE_SHARE_ALL: u32 = 7u32; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+const OPEN_EXISTING: u32 = 3u32;
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 134217728u32; // 0x08000000; doubles Windows Cache Manager read-ahead window
+const FILE_LIST_DIRECTORY_SYNC: u32 = 1048577u32; // FILE_LIST_DIRECTORY (1) | SYNCHRONIZE (0x00100000)
+const FILE_READ_DATA_SYNC: u32 = 1048577u32; // FILE_READ_DATA (1) | SYNCHRONIZE (0x00100000)
+const FILE_OPEN_REL_OPTIONS: u32 = 100u32; // FILE_SEQUENTIAL_ONLY (4) | FILE_SYNCHRONOUS_IO_NONALERT (32) | FILE_NON_DIRECTORY_FILE (64)
+const OBJ_CASE_INSENSITIVE: u32 = 64u32; // 0x00000040
+const OBJ_CASE_INSENSITIVE_NO_REPARSE: u32 = 4160u32; // OBJ_CASE_INSENSITIVE (0x40) | OBJ_DONT_REPARSE (0x1000)
+const FILE_FLAG_BACKUP_SEMANTICS_SQOS: u32 = 34603008u32; // FILE_FLAG_BACKUP_SEMANTICS (0x02000000) | SECURITY_SQOS_PRESENT (0x00100000)
+const DIR_BATCH_BYTES: u64 = 65536u64;
+const DIR_BATCH_BYTES_U32: u32 = 65536u32;
+const FILE_DIRECTORY_INFO_CLASS: u32 = 1u32; // `FileDirectoryInformation` (`FILE_DIRECTORY_INFORMATION`)
+const STATUS_REPARSE: i32 = 260; // 0x00000104
+const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = -1073740533; // 0xC000050B
+const STATUS_NO_MORE_FILES: i32 = -2147483642; // 0x80000006
+const STATUS_NO_SUCH_FILE: i32 = -1073741809; // 0xC000000F
+const STATUS_END_OF_FILE: i32 = -1073741807; // 0xC0000011
+
+// @Volatile: exact 16-byte Win64 `IO_STATUS_BLOCK` binary layout (`wdm.h`).
+public data FastIoStatus [copy] {
+    status: i64; // `NTSTATUS` status union padded to 8 bytes on Win64.
+    information: u64; // Bytes transferred by `NtReadFile` / `NtQueryDirectoryFile`, or open disposition.
+}
+
+machine register_place(
+    bytes: u64,
+    register: |abi|::MachineRegister
+) -> |abi|::ValuePlacement {
+    mutable place: |abi|::ValuePlacement;
+    place.shape = |abi|::AbiValueShape {
+        class: |abi|::AbiValueClass::Integer,
+        byte_size: bytes,
+        alignment: bytes
+    };
+    place.location_count = 1;
+    place.locations[0] = |abi|::ValueLocation::Register { register: register, value_byte_offset: 0, byte_size: bytes };
+    place
+}
+
+machine stack_place(
+    stack_byte_offset: u64,
+    bytes: u64
+) -> |abi|::ValuePlacement {
+    mutable place: |abi|::ValuePlacement;
+    place.shape = |abi|::AbiValueShape {
+        class: |abi|::AbiValueClass::Integer,
+        byte_size: bytes,
+        alignment: 8
+    };
+    place.location_count = 1;
+    place.locations[0] = |abi|::ValueLocation::Stack {
+        stack_byte_offset: stack_byte_offset,
+        value_byte_offset: 0,
+        byte_size: bytes,
+        alignment: 8
+    };
+    place
+}
+
+// @Volatile: custom 8-parameter Win64 x86_64 calling policy for `ntdll!NtReadFile`.
+// `NtReadFile` takes nine native arguments; a single borrowed `@mutable [u8]`
+// slice supplies native arguments 6 and 7 (buffer pointer and `ULONG` length).
+// Microsoft x64 places both words on the stack after its 32-byte home area.
+public FastX64NtReadCalling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        let plan_result: |abi|::BoundaryPlanResult = match signature.parameter_count == 8 && signature.native_parameter_count == 8 && signature.has_result {
+            true -> |abi|::BoundaryPlanResult::Accepted { plan: x64_nt_read_entry() },
+            _ ->
+                |abi|::BoundaryPlanResult::Rejected {
+                    reason: |abi|::CallingPolicyRejection {
+                        reason: "expected NtReadFile 8-parameter signature" as + |abi|::Utf8
+                    }
+                }
+        };
+        plan_result
+    }
+}
+
+machine x64_nt_read_entry(
+) -> |abi|::BoundaryEntryPlan {
+    mutable plan: |abi|::BoundaryEntryPlan;
+    plan.call.stack_alignment = 16;
+    plan.call.shadow_bytes = 32;
+    plan.call.entry_control = |abi|::EntryControl::CallReturn;
+    plan.call.ordinary_clobbers.registers[0] = |abi|::MachineRegister::X86Rax;
+    plan.call.ordinary_clobbers.registers[1] = |abi|::MachineRegister::X86Rcx;
+    plan.call.ordinary_clobbers.registers[2] = |abi|::MachineRegister::X86Rdx;
+    plan.call.ordinary_clobbers.registers[3] = |abi|::MachineRegister::X86R8;
+    plan.call.ordinary_clobbers.registers[4] = |abi|::MachineRegister::X86R9;
+    plan.call.ordinary_clobbers.registers[5] = |abi|::MachineRegister::X86R10;
+    plan.call.ordinary_clobbers.registers[6] = |abi|::MachineRegister::X86R11;
+    plan.call.ordinary_clobbers.registers[7] = |abi|::MachineRegister::X86Xmm { index: 0 };
+    plan.call.ordinary_clobbers.registers[8] = |abi|::MachineRegister::X86Xmm { index: 1 };
+    plan.call.ordinary_clobbers.registers[9] = |abi|::MachineRegister::X86Xmm { index: 2 };
+    plan.call.ordinary_clobbers.registers[10] = |abi|::MachineRegister::X86Xmm { index: 3 };
+    plan.call.ordinary_clobbers.registers[11] = |abi|::MachineRegister::X86Xmm { index: 4 };
+    plan.call.ordinary_clobbers.registers[12] = |abi|::MachineRegister::X86Xmm { index: 5 };
+    plan.call.ordinary_clobbers.register_count = 13;
+    plan.state.initial_regime = |abi|::MachineRegime::X86Long64;
+    plan.state.permitted_transitive_use.general_registers = true;
+    plan.state.permitted_transitive_use.vector_registers = true;
+    plan.state.permitted_transitive_use.flags = true;
+    plan.state.stack = |abi|::EntryStack::ProviderSelected;
+    plan.state.preemption = |abi|::Preemption::NotApplicable;
+    plan.call.parameter_count = 8;
+    plan.call.parameters[0] = register_place(8, |abi|::MachineRegister::X86Rcx);
+    plan.call.parameters[1] = register_place(8, |abi|::MachineRegister::X86Rdx);
+    plan.call.parameters[2] = register_place(8, |abi|::MachineRegister::X86R8);
+    plan.call.parameters[3] = register_place(8, |abi|::MachineRegister::X86R9);
+    plan.call.parameters[4] = stack_place(32, 8);
+    plan.call.parameters[5].shape = |abi|::AbiValueShape {
+        class: |abi|::AbiValueClass::Integer,
+        byte_size: 16,
+        alignment: 8
+    };
+    plan.call.parameters[5].location_count = 2;
+    plan.call.parameters[5].locations[0] = |abi|::ValueLocation::Stack {
+        stack_byte_offset: 40,
+        value_byte_offset: 0,
+        byte_size: 8,
+        alignment: 8
+    };
+    plan.call.parameters[5].locations[1] = |abi|::ValueLocation::Stack {
+        stack_byte_offset: 48,
+        value_byte_offset: 8,
+        byte_size: 8,
+        alignment: 8
+    };
+    plan.call.parameters[6] = stack_place(56, 8);
+    plan.call.parameters[7] = stack_place(64, 8);
+    plan.call.has_result = true;
+    plan.call.result = register_place(4, |abi|::MachineRegister::X86Rax);
+    plan
+}
+
+// @Volatile: custom 8-parameter Windows ARM64 calling policy for `ntdll!NtReadFile`.
+// Places the borrowed slice in X5/X6 and `ByteOffset` in X7; only `Key` goes on
+// the stack. The hosted platform clobber set preserves X18 (TEB register).
+public FastArm64NtReadCalling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        let plan_result: |abi|::BoundaryPlanResult = match signature.parameter_count == 8 && signature.native_parameter_count == 8 && signature.has_result {
+            true -> |abi|::BoundaryPlanResult::Accepted { plan: arm64_nt_read_entry() },
+            _ ->
+                |abi|::BoundaryPlanResult::Rejected {
+                    reason: |abi|::CallingPolicyRejection {
+                        reason: "expected NtReadFile 8-parameter signature" as + |abi|::Utf8
+                    }
+                }
+        };
+        plan_result
+    }
+}
+
+machine arm64_nt_read_entry(
+) -> |abi|::BoundaryEntryPlan {
+    mutable plan: |abi|::BoundaryEntryPlan;
+    plan.call.stack_alignment = 16;
+    plan.call.entry_control = |abi|::EntryControl::CallReturn;
+    plan.call.ordinary_clobbers = |entry_shapes|::hosted_entry_aarch64_platform_clobbers();
+    plan.state.initial_regime = |abi|::MachineRegime::Aarch64A64 { exception_level: 0 };
+    plan.state.permitted_transitive_use.general_registers = true;
+    plan.state.permitted_transitive_use.vector_registers = true;
+    plan.state.permitted_transitive_use.flags = true;
+    plan.state.stack = |abi|::EntryStack::ProviderSelected;
+    plan.state.preemption = |abi|::Preemption::NotApplicable;
+    plan.call.parameter_count = 8;
+    plan.call.parameters[0] = register_place(8, |abi|::MachineRegister::Aarch64X { index: 0 });
+    plan.call.parameters[1] = register_place(8, |abi|::MachineRegister::Aarch64X { index: 1 });
+    plan.call.parameters[2] = register_place(8, |abi|::MachineRegister::Aarch64X { index: 2 });
+    plan.call.parameters[3] = register_place(8, |abi|::MachineRegister::Aarch64X { index: 3 });
+    plan.call.parameters[4] = register_place(8, |abi|::MachineRegister::Aarch64X { index: 4 });
+    plan.call.parameters[5] = |entry_shapes|::hosted_entry_register_extent_value(
+        |abi|::MachineRegister::Aarch64X { index: 5 },
+        |abi|::MachineRegister::Aarch64X { index: 6 }
+    );
+    plan.call.parameters[6] = register_place(8, |abi|::MachineRegister::Aarch64X { index: 7 });
+    plan.call.parameters[7] = stack_place(0, 8);
+    plan.call.has_result = true;
+    plan.call.result = register_place(4, |abi|::MachineRegister::Aarch64X { index: 0 });
+    plan
+}
+
+public boundary trait FastFileScalarIo {
+    machine create_file_w(
+        path: @[u16; 512],
+        desired_access: u32,
+        share_mode: u32,
+        security_attributes: u64,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: u64
+    ) -> i64
+        requires security_attributes == 0 && template_file == 0
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+
+    machine close_handle(
+        handle: i64
+    ) -> i32
+        requires handle != 0 && handle != -1
+        blocks?
+        reaches none;
+
+    machine nt_close(
+        handle: i64
+    ) -> i32
+        requires handle != 0 && handle != -1
+        blocks?
+        reaches none;
+
+    machine get_file_size_ex(
+        handle: i64,
+        file_size: @mutable i64
+    ) -> i32
+        requires handle != 0 && handle != -1
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery;
+
+    machine set_file_pointer_ex(
+        handle: i64,
+        distance_to_move: i64,
+        new_file_pointer: @mutable i64,
+        move_method: u32
+    ) -> i32
+        requires handle != 0 && handle != -1 && move_method <= 2u32
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+
+    machine encode_wide_ptr(
+        wide_buffer: @[u8; 520]
+    ) -> u64
+        reaches none;
+
+    machine encode_unicode_ptr(
+        unicode_string: @|fast_io|::FastUnicodeString
+    ) -> u64
+        reaches none;
+
+    machine decode_ptr(
+        encoded: u64
+    ) -> u64
+        reaches none;
+
+    machine nt_open_file(
+        file_handle: @mutable i64,
+        desired_access: u32,
+        object_attributes: @|fast_io|::FastObjectAttributes,
+        io_status: @mutable FastIoStatus,
+        share_access: u32,
+        open_options: u32
+    ) -> i32
+        requires desired_access == 1048577 && share_access == 7 && open_options == 100
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+
+    machine nt_query_directory_file(
+        handle: i64,
+        event: u64,
+        apc_routine: u64,
+        apc_context: u64,
+        io_status: @mutable FastIoStatus,
+        buffer: @mutable |fast_io|::FastDirBuffer,
+        length: u32,
+        information_class: u32,
+        return_single_entry: u8,
+        file_name: u64,
+        restart_scan: u8
+    ) -> i32
+        requires handle != 0
+            && handle != -1
+            && event == 0
+            && apc_routine == 0
+            && apc_context == 0
+            && length == 65536
+            && information_class == 1
+            && return_single_entry == 0
+            && file_name == 0
+            && restart_scan <= 1
+        blocks?
+        reaches |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery;
+}
+
+public boundary trait FastFileReadIo: |abi|::Calling<|x64_transfer|::WindowsFilesystemTransferCalling> {
+    machine read_file(
+        handle: i64,
+        bytes: @mutable [u8],
+        transferred: @mutable u32,
+        overlapped: u64
+    ) -> i32
+        requires handle != 0 && handle != -1 && bytes.length <= 4294967295 && overlapped == 0
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+}
+
+public boundary trait FastFileNtReadIo: |abi|::Calling<FastX64NtReadCalling> {
+    machine nt_read_file(
+        handle: i64,
+        event: u64,
+        apc_routine: u64,
+        apc_context: u64,
+        io_status: @mutable FastIoStatus,
+        bytes: @mutable [u8],
+        byte_offset: u64,
+        key: u64
+    ) -> i32
+        requires handle != 0 && handle != -1 && event == 0 && apc_routine == 0 && apc_context == 0 && bytes.length <= 4294967295 && byte_offset == 0 && key == 0
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+}
+
+public boundary trait FastFileArm64ReadIo: |abi|::Calling<|arm64_calling|::WindowsArm64ByteViewCalling> {
+    machine read_file(
+        handle: i64,
+        bytes: @mutable [u8],
+        transferred: @mutable u32,
+        overlapped: u64
+    ) -> i32
+        requires handle != 0 && handle != -1 && bytes.length <= 4294967295 && overlapped == 0
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+}
+
+public boundary trait FastFileArm64NtReadIo: |abi|::Calling<FastArm64NtReadCalling> {
+    machine nt_read_file(
+        handle: i64,
+        event: u64,
+        apc_routine: u64,
+        apc_context: u64,
+        io_status: @mutable FastIoStatus,
+        bytes: @mutable [u8],
+        byte_offset: u64,
+        key: u64
+    ) -> i32
+        requires handle != 0 && handle != -1 && event == 0 && apc_routine == 0 && apc_context == 0 && bytes.length <= 4294967295 && byte_offset == 0 && key == 0
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+}
+
+public boundary trait WindowsFileTransfer {
+    machine nt_read_file(
+        handle: i64,
+        io_status: @mutable FastIoStatus,
+        bytes: @mutable [u8]
+    ) -> i32
+        requires handle != 0 && handle != -1 && bytes.length <= 4294967295
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+}
+
+public WindowsX64FileTransfer satisfies WindowsFileTransfer {
+    machine nt_read_file(
+        handle: i64,
+        io_status: @mutable FastIoStatus,
+        bytes: @mutable [u8]
+    ) -> i32
+        requires handle != 0 && handle != -1 && bytes.length <= 4294967295
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        blocks? FastFileNtReadIo::nt_read_file(handle, 0u64, 0u64, 0u64, io_status, bytes, 0u64, 0u64)
+    }
+}
+
+public WindowsArm64FileTransfer satisfies WindowsFileTransfer {
+    machine nt_read_file(
+        handle: i64,
+        io_status: @mutable FastIoStatus,
+        bytes: @mutable [u8]
+    ) -> i32
+        requires handle != 0 && handle != -1 && bytes.length <= 4294967295
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        blocks? FastFileArm64NtReadIo::nt_read_file(handle, 0u64, 0u64, 0u64, io_status, bytes, 0u64, 0u64)
+    }
+}
+
+machine encode_ascii_utf16(
+    path: @[u8],
+    wide: @mutable [u16; 512]
+) -> bool8
+    reaches none
+{
+    let encoded: bool8 = match path.length > 0u64 && path.length < 512u64 {
+        false -> false,
+        true -> {
+            match widen_ascii_non_nul(path, wide, 0u64) {
+                false -> false,
+                true -> {
+                    wide[path.length] = 0u16;
+                    true
+                }
+            }
+        }
+    };
+    encoded
+
+    machine widen_ascii_non_nul(
+        path: @[u8],
+        wide: @mutable [u16; 512],
+        offset: u64
+    ) -> bool8
+        requires path.length < 512u64 && offset <= path.length
+        terminates by path.length - offset
+        reaches none
+    {
+        mutable next_offset: u64 = offset;
+        mutable step_status: u8 = 0u8;
+        match {
+            path.length >= 4u64 && offset <= path.length - 4u64 -> {
+                let byte_0: u8 = path[offset];
+                let byte_1: u8 = path[offset + 1u64];
+                let byte_2: u8 = path[offset + 2u64];
+                let byte_3: u8 = path[offset + 3u64];
+                match ((byte_0 | byte_1 | byte_2 | byte_3) < 128u8) && byte_0 != 0u8 && byte_1 != 0u8 && byte_2 != 0u8 && byte_3 != 0u8 {
+                    false -> {
+                        step_status = 2u8;
+                    },
+                    true -> {
+                        wide[offset] = byte_0 as u16;
+                        wide[offset + 1u64] = byte_1 as u16;
+                        wide[offset + 2u64] = byte_2 as u16;
+                        wide[offset + 3u64] = byte_3 as u16;
+                        next_offset = offset + 4u64;
+                        step_status = 1u8;
+                    }
+                };
+            },
+            offset < path.length -> {
+                let current_byte: u8 = path[offset];
+                match current_byte > 0u8 && current_byte < 128u8 {
+                    false -> {
+                        step_status = 2u8;
+                    },
+                    true -> {
+                        wide[offset] = current_byte as u16;
+                        next_offset = offset + 1u64;
+                        step_status = 1u8;
+                    }
+                };
+            },
+            _ -> {}
+        };
+        transition {
+            step_status == 0u8 -> true,
+            step_status == 1u8 && next_offset > offset && next_offset <= path.length -> widen_ascii_non_nul(path, wide, next_offset),
+            _ -> false
+        }
+    }
+}
+
+// Relative-name `NtOpenFile` anchored at `directory_handle` (`RootDirectory`).
+// We intentionally open by relative UTF-16LE name rather than by NTFS file ID:
+// `FILE_OPEN_BY_FILE_ID` was measured 5-10% slower on NTFS walks than relative
+// `NtOpenFile`. We first try `OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE` and
+// retry once without `OBJ_DONT_REPARSE` on `STATUS_REPARSE*` so reparse-point
+// files still resolve.
+machine open_relative_handle(
+    directory_handle: i64,
+    directory_buffer: @|fast_io|::FastDirBuffer,
+    name_offset: u64,
+    name_bytes: u64,
+    open_state: @mutable |fast_io|::FastRelativeOpenState
+) -> |fast_io|::FastFileHandle
+    blocks?
+    reaches |fs_auth|::FilesystemContentRead
+{
+    let result_handle: |fast_io|::FastFileHandle = match !open_state.initialized || directory_handle == 0 || directory_handle == -1 || name_bytes == 0u64
+            || name_bytes > 520u64 || (name_bytes & 1u64) != 0u64 || name_offset > DIR_BATCH_BYTES || name_bytes > DIR_BATCH_BYTES - name_offset {
+        true -> |fast_io|::invalid_file_handle(),
+        false -> {
+            // UNICODE_STRING is counted. Only the current name is needed,
+            // with no trailing NUL or clearing of the worker's scratch.
+            let copied: bool8 = |slices|::copy_bytes_range(@directory_buffer.bytes[..], @mutable open_state.wide_bytes[..], name_offset, 0u64, name_bytes);
+            match !copied {
+                true -> |fast_io|::invalid_file_handle(),
+                false -> {
+                    open_state.unicode_name.length = name_bytes as u16;
+                    open_state.unicode_name.max_length = name_bytes as u16;
+                    open_state.object_attributes.root_directory = directory_handle;
+                    mutable file_handle: i64 = 0i64;
+                    mutable io_status: FastIoStatus = FastIoStatus { status: 0i64, information: 0u64 };
+                    let initial_status: i32 = blocks? FastFileScalarIo::nt_open_file(
+                        @mutable file_handle,
+                        FILE_READ_DATA_SYNC,
+                        @open_state.object_attributes,
+                        @mutable io_status,
+                        FILE_SHARE_ALL,
+                        FILE_OPEN_REL_OPTIONS
+                    );
+                    let status: i32 = match initial_status == STATUS_REPARSE_POINT_ENCOUNTERED || initial_status == STATUS_REPARSE {
+                        false -> initial_status,
+                        true -> {
+                            open_state.object_attributes.attributes = OBJ_CASE_INSENSITIVE;
+                            let retry_status: i32 = blocks? FastFileScalarIo::nt_open_file(
+                                @mutable file_handle,
+                                FILE_READ_DATA_SYNC,
+                                @open_state.object_attributes,
+                                @mutable io_status,
+                                FILE_SHARE_ALL,
+                                FILE_OPEN_REL_OPTIONS
+                            );
+                            open_state.object_attributes.attributes = OBJ_CASE_INSENSITIVE_NO_REPARSE;
+                            retry_status
+                        }
+                    };
+                    let opened_handle: i64 = file_handle;
+                    match status == 0 && opened_handle != 0 && opened_handle != -1 {
+                        false -> |fast_io|::invalid_file_handle(),
+                        true -> |fast_io|::FastFileHandle { valid: true, raw: opened_handle, offset: 0i64 }
+                    }
+                }
+            }
+        }
+    };
+    result_handle
+}
+
+// Tiered synchronous `NtReadFile` loop: starts at `chunk_limit` (64 KiB for
+// unknown-size files, or `file_size + 1` in `read_file_relative`) and
+// quadruples up to `1 MiB` so small files finish in one syscall without
+// faulting unnecessary buffer pages while large files hit the 1 MiB ceiling.
+machine read_tiered_nt(
+    handle: i64,
+    output: @mutable [u8],
+    total: u64,
+    chunk_limit: u64
+) -> |fs|::IoResult
+    requires handle != 0 && handle != -1 && output.length <= 4294967295u64 && chunk_limit > 0u64 && chunk_limit <= 1048576u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead
+{
+    mutable should_continue: bool8 = false;
+    mutable next_total: u64 = total;
+    mutable next_limit: u64 = chunk_limit;
+    mutable final_result: |fs|::IoResult = |fs|::IoResult::Ok { count: total };
+    match total < output.length {
+        false -> {},
+        true -> {
+            let remaining: u64 = output.length - total;
+            let requested_bytes: u64 = match chunk_limit <= remaining {
+                true -> chunk_limit,
+                false -> remaining
+            };
+            let end: u64 = total + requested_bytes;
+            mutable io_status: FastIoStatus = FastIoStatus { status: 0i64, information: 0u64 };
+            let status: i32 = blocks? WindowsFileTransfer::nt_read_file(handle, @mutable io_status, @mutable output[total..end]);
+            match {
+                status == STATUS_END_OF_FILE -> {
+                    final_result = |fs|::IoResult::Ok { count: total };
+                },
+                status != 0 -> {
+                    final_result = |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other };
+                },
+                _ -> {
+                    let bytes_read: u64 = io_status.information;
+                    match bytes_read > requested_bytes {
+                        true -> {
+                            final_result = |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other };
+                        },
+                        false -> {
+                            let updated_total: u64 = total + bytes_read;
+                            match bytes_read < requested_bytes {
+                                true -> {
+                                    final_result = |fs|::IoResult::Ok { count: updated_total };
+                                },
+                                false -> {
+                                    next_total = updated_total;
+                                    next_limit = match chunk_limit <= 262144u64 {
+                                        true -> chunk_limit * 4u64,
+                                        false -> 1048576u64
+                                    };
+                                    should_continue = true;
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition should_continue && next_limit > 0u64 && next_limit <= 1048576u64 {
+        true -> blocks? read_tiered_nt(handle, output, next_total, next_limit),
+        false -> final_result
+    }
+}
+
+public WindowsPlatformFastIo satisfies |fast_io|::PlatformFastIo {
+    machine stream_chunk_bytes(
+    ) -> u64
+        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        reaches none
+    {
+        1048576u64
+    }
+
+    machine fast_open_file_read(
+        path: @[u8]
+    ) -> |fast_io|::FastFileHandle
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable wide: [u16; 512];
+        let raw_handle: i64 = match encode_ascii_utf16(path, @mutable wide) {
+            false -> 0i64,
+            true -> blocks? FastFileScalarIo::create_file_w(@wide, GENERIC_READ, FILE_SHARE_ALL, 0u64, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0u64)
+        };
+        |fast_io|::FastFileHandle {
+            valid: raw_handle != 0 && raw_handle != -1,
+            raw: raw_handle,
+            offset: 0i64
+        }
+    }
+
+    machine fast_get_file_size(
+        handle: |fast_io|::FastFileHandle
+    ) -> i64
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        let raw_handle: i64 = handle.raw;
+        let result_size: i64 = match handle.valid && raw_handle != 0 && raw_handle != -1 {
+            false -> -1i64,
+            true -> {
+                mutable file_size: i64 = 0i64;
+                let succeeded: i32 = blocks? FastFileScalarIo::get_file_size_ex(raw_handle, @mutable file_size);
+                match succeeded != 0 && file_size >= 0i64 {
+                    true -> file_size,
+                    false -> -1i64
+                }
+            }
+        };
+        result_size
+    }
+
+    machine fast_seek_file(
+        handle: @mutable |fast_io|::FastFileHandle,
+        offset: i64
+    ) -> bool8
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let raw_handle: i64 = handle.raw;
+        let sought: bool8 = match handle.valid && raw_handle != 0 && raw_handle != -1 && offset >= 0i64 {
+            false -> false,
+            true -> {
+                mutable new_position: i64 = 0i64;
+                let succeeded: i32 = blocks? FastFileScalarIo::set_file_pointer_ex(raw_handle, offset, @mutable new_position, 0u32);
+                succeeded != 0 && new_position == offset
+            }
+        };
+        sought
+    }
+
+    machine fast_read_chunk_nt(
+        handle: @mutable |fast_io|::FastFileHandle,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let raw_handle: i64 = handle.raw;
+        let result_io: |fs|::IoResult = match handle.valid && raw_handle != 0 && raw_handle != -1 && output.length > 0u64 && output.length <= 4294967295u64 {
+            false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
+            true -> {
+                mutable io_status: FastIoStatus = FastIoStatus { status: 0i64, information: 0u64 };
+                let status: i32 = blocks? WindowsFileTransfer::nt_read_file(raw_handle, @mutable io_status, output);
+                match {
+                    status == STATUS_END_OF_FILE -> |fs|::IoResult::Ok { count: 0u64 },
+                    status != 0 -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
+                    _ ->
+                        match io_status.information <= output.length {
+                            true -> |fs|::IoResult::Ok { count: io_status.information },
+                            false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other }
+                        }
+                }
+            }
+        };
+        result_io
+    }
+
+    // The caller owns the handle. Start small so a short file touches few pages.
+    machine read_open_file(
+        handle: @mutable |fast_io|::FastFileHandle,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let raw_handle: i64 = handle.raw;
+        transition handle.valid && raw_handle != 0 && raw_handle != -1 && output.length <= 4294967295u64 {
+            true -> blocks? read_tiered_nt(raw_handle, output, 0u64, 65536u64),
+            false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other }
+        }
+    }
+
+    machine fast_close_file(
+        handle: |fast_io|::FastFileHandle
+    )
+        blocks?
+        reaches none
+    {
+        let raw_handle: i64 = handle.raw;
+        match handle.valid && raw_handle != 0 && raw_handle != -1 {
+            false -> {},
+            true -> {
+                _ = blocks? FastFileScalarIo::nt_close(raw_handle);
+            }
+        };
+    }
+
+    machine read_file_direct(
+        path: @[u8],
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let result_io: |fs|::IoResult = match output.length > 4294967295u64 {
+            true -> blocks? |walker|::read_file_once(path, output),
+            false -> {
+                mutable wide: [u16; 512];
+                match encode_ascii_utf16(path, @mutable wide) {
+                    false -> blocks? |walker|::read_file_once(path, output),
+                    true -> {
+                        let handle: i64 = blocks? FastFileScalarIo::create_file_w(
+                            @wide,
+                            GENERIC_READ,
+                            FILE_SHARE_ALL,
+                            0u64,
+                            OPEN_EXISTING,
+                            FILE_FLAG_SEQUENTIAL_SCAN,
+                            0u64
+                        );
+                        match handle != 0 && handle != -1 {
+                            false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
+                            true -> {
+                                let result: |fs|::IoResult = blocks? read_tiered_nt(handle, output, 0u64, 65536u64);
+                                _ = blocks? FastFileScalarIo::nt_close(handle);
+                                result
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        result_io
+    }
+
+    machine fast_dir_open_handle(
+        directory_path: @[u8]
+    ) -> i64
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        mutable wide: [u16; 512];
+        let dir_handle: i64 = match encode_ascii_utf16(directory_path, @mutable wide) {
+            false -> 0i64,
+            true ->
+                blocks? FastFileScalarIo::create_file_w(
+                    @wide,
+                    FILE_LIST_DIRECTORY_SYNC,
+                    FILE_SHARE_ALL,
+                    0u64,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS_SQOS,
+                    0u64
+                )
+        };
+        dir_handle
+    }
+
+    machine fast_dir_close_handle(
+        handle: i64
+    )
+        blocks?
+        reaches none
+    {
+        match handle != 0 && handle != -1 {
+            false -> {},
+            true -> {
+                _ = blocks? FastFileScalarIo::nt_close(handle);
+            }
+        };
+    }
+
+    machine fast_dir_query_batch(
+        handle: i64,
+        buffer: @mutable |fast_io|::FastDirBuffer,
+        restart: u8
+    ) -> u64
+        blocks?
+        reaches |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let result_bytes: u64 = match handle != 0 && handle != -1 && restart <= 1u8 {
+            false -> |fast_io|::DIR_QUERY_ERROR,
+            true -> {
+                mutable io_status: FastIoStatus = FastIoStatus { status: 0i64, information: 0u64 };
+                let status: i32 = blocks? FastFileScalarIo::nt_query_directory_file(
+                    handle,
+                    0u64,
+                    0u64,
+                    0u64,
+                    @mutable io_status,
+                    buffer,
+                    DIR_BATCH_BYTES_U32,
+                    FILE_DIRECTORY_INFO_CLASS,
+                    0u8,
+                    0u64,
+                    restart
+                );
+                match {
+                    status == 0 ->
+                        match io_status.information <= DIR_BATCH_BYTES {
+                            true -> io_status.information,
+                            false -> |fast_io|::DIR_QUERY_ERROR
+                        },
+                    status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE -> 0u64,
+                    _ -> |fast_io|::DIR_QUERY_ERROR
+                }
+            }
+        };
+        result_bytes
+    }
+
+    // Resolve raw virtual addresses of `state.wide_bytes` and `state.unicode_name`
+    // via `EncodePointer` + `DecodePointer` without unsafe pointer casts.
+    // The caller must keep `state` at a fixed address for its remaining lifetime.
+    machine init_relative_open_state(
+        state: @mutable |fast_io|::FastRelativeOpenState
+    )
+        reaches none
+    {
+        let encoded_wide: u64 = FastFileScalarIo::encode_wide_ptr(@state.wide_bytes);
+        let encoded_unicode: u64 = FastFileScalarIo::encode_unicode_ptr(@state.unicode_name);
+        let wide_buffer_pointer: u64 = FastFileScalarIo::decode_ptr(encoded_wide);
+        let unicode_name_pointer: u64 = FastFileScalarIo::decode_ptr(encoded_unicode);
+        state.unicode_name.length = 0u16;
+        state.unicode_name.max_length = 0u16;
+        state.unicode_name.pad = 0u32;
+        state.unicode_name.buffer = wide_buffer_pointer;
+        state.object_attributes.length = 48u32;
+        state.object_attributes.pad0 = 0u32;
+        state.object_attributes.root_directory = 0i64;
+        state.object_attributes.object_name = unicode_name_pointer;
+        state.object_attributes.attributes = OBJ_CASE_INSENSITIVE_NO_REPARSE;
+        state.object_attributes.pad1 = 0u32;
+        state.object_attributes.security_descriptor = 0u64;
+        state.object_attributes.security_qos = 0u64;
+        state.initialized = wide_buffer_pointer != 0u64 && unicode_name_pointer != 0u64;
+    }
+
+    machine open_file_relative(
+        directory_handle: i64,
+        directory_buffer: @|fast_io|::FastDirBuffer,
+        name_offset: u64,
+        name_bytes: u64,
+        open_state: @mutable |fast_io|::FastRelativeOpenState
+    ) -> |fast_io|::FastFileHandle
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        blocks? open_relative_handle(directory_handle, directory_buffer, name_offset, name_bytes, open_state)
+    }
+
+    machine read_file_relative(
+        directory_handle: i64,
+        directory_buffer: @|fast_io|::FastDirBuffer,
+        name_offset: u64,
+        name_bytes: u64,
+        file_size: u64,
+        open_state: @mutable |fast_io|::FastRelativeOpenState,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let result_io: |fs|::IoResult = match output.length > 4294967295u64 {
+            true -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
+            false -> {
+                let handle: |fast_io|::FastFileHandle = blocks? open_relative_handle(directory_handle, directory_buffer, name_offset, name_bytes, open_state);
+                let raw_handle: i64 = handle.raw;
+                match handle.valid && raw_handle != 0 && raw_handle != -1 {
+                    false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
+                    true -> {
+                        let initial_limit: u64 = match {
+                            file_size == 0u64 -> 4096u64,
+                            file_size < 1048576u64 -> file_size + 1u64,
+                            _ -> 1048576u64
+                        };
+                        let result: |fs|::IoResult = blocks? read_tiered_nt(raw_handle, output, 0u64, initial_limit);
+                        _ = blocks? FastFileScalarIo::nt_close(raw_handle);
+                        result
+                    }
+                }
+            }
+        };
+        result_io
+    }
+}

@@ -1,0 +1,938 @@
+// Shared pure-safe utilities for `ogrep-tools`: byte-slice builders, path
+// joins, `PATH` executable resolution, parent-creating file writers, and
+// portable `ConsoleProcessService` subprocess launch with stdout/stderr capture.
+
+use platform.omg as host_platform;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/arguments/arguments.omg as args_svc;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/console_process/console_process.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/time/time_host.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+public data CapturedRun [copy] {
+    spawned: bool8;
+    exit_code: u32;
+    stdout_len: u64;
+    stderr_len: u64;
+}
+
+public data ReadResult [copy] {
+    case End;
+    case Ok(length: u64);
+    case Failed;
+}
+
+public machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    reaches none
+    ensures result <= left && result <= right
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+public machine ascii_lower(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition byte >= 65u8 && byte <= 90u8 {
+        true -> byte + 32u8,
+        false -> byte
+    }
+}
+
+public machine copy_slice<'dst, 'src>(
+    destination: @'dst mutable [u8],
+    source: @'src [u8]
+) -> u64
+    reaches none
+    ensures result <= destination.length && result <= source.length
+{
+    let count: u64 = min_u64(destination.length, source.length);
+    step(destination, source, 0u64, count);
+    count
+
+    machine step<'dst, 'src>(
+        destination: @'dst mutable [u8],
+        source: @'src [u8],
+        offset: u64,
+        total: u64
+    )
+        requires total <= destination.length && total <= source.length && offset <= total
+        reaches none
+        terminates by total - offset
+    {
+        match offset < total {
+            true -> {
+                destination[offset] = source[offset];
+                step(destination, source, offset + 1u64, total)
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine append_bytes(
+    buffer: @mutable [u8],
+    cursor: @mutable u64,
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let position: u64 = $cursor;
+    let capacity: u64 = buffer.length;
+    let result_value: bool8 = match position <= capacity && bytes.length <= capacity - position {
+        false -> false,
+        true -> {
+            _ = copy_slice(@mutable buffer[position..capacity], bytes);
+            $cursor = position + bytes.length;
+            true
+        }
+    };
+    result_value
+}
+
+public machine append_byte(
+    buffer: @mutable [u8],
+    cursor: @mutable u64,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let position: u64 = $cursor;
+    let result_value: bool8 = match position < buffer.length {
+        false -> false,
+        true -> {
+            buffer[position] = value;
+            $cursor = position + 1u64;
+            true
+        }
+    };
+    result_value
+}
+
+public machine append_repeated_byte(
+    buffer: @mutable [u8],
+    cursor: @mutable u64,
+    value: u8,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let position: u64 = $cursor;
+    let result_value: bool8 = match position <= buffer.length && count <= buffer.length - position {
+        false -> false,
+        true -> {
+            fill(buffer, position, position + count, value);
+            $cursor = position + count;
+            true
+        }
+    };
+    result_value
+
+    machine fill(
+        buffer: @mutable [u8],
+        index: u64,
+        end: u64,
+        value: u8
+    )
+        requires index <= end && end <= buffer.length
+        reaches none
+        terminates by end - index
+    {
+        match index < end {
+            true -> {
+                buffer[index] = value;
+                fill(buffer, index + 1u64, end, value)
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine append_u64(
+    buffer: @mutable [u8],
+    cursor: @mutable u64,
+    number: u64
+) -> bool8
+    reaches none
+{
+    mutable digits: [u8; 24];
+    let digit_count: u64 = format_digits(number, @mutable digits[..], 0u64);
+    append_reversed(buffer, cursor, @digits[0u64..digit_count], digit_count)
+
+    machine format_digits(
+        value: u64,
+        digits: @mutable [u8],
+        written: u64
+    ) -> u64
+        requires digits.length >= 24u64 && written < 24u64
+        ensures result <= 24u64
+        reaches none
+        terminates by 24u64 - written
+    {
+        let remainder: u64 = value % 10u64;
+        digits[written] = (48u64 + remainder) as u8;
+        let next_value: u64 = value / 10u64;
+        transition next_value > 0u64 && written + 1u64 < 24u64 {
+            true -> format_digits(next_value, digits, written + 1u64),
+            false -> written + 1u64
+        }
+    }
+
+    machine append_reversed(
+        buffer: @mutable [u8],
+        cursor: @mutable u64,
+        digits: @[u8],
+        remaining: u64
+    ) -> bool8
+        requires remaining <= digits.length
+        reaches none
+        terminates by remaining
+    {
+        let can_step: bool8 = remaining > 0u64;
+        let wrote_ok: bool8 = match can_step {
+            false -> true,
+            true -> append_byte(buffer, cursor, digits[remaining - 1u64])
+        };
+        transition {
+            !can_step -> true,
+            !wrote_ok -> false,
+            _ -> append_reversed(buffer, cursor, digits, remaining - 1u64)
+        }
+    }
+}
+
+public machine bytes_equal(
+    left: @[u8],
+    right: @[u8]
+) -> bool8
+    reaches none
+{
+    transition left.length == right.length {
+        false -> false,
+        true -> compare(left, right, 0u64)
+    }
+
+    machine compare(
+        left: @[u8],
+        right: @[u8],
+        index: u64
+    ) -> bool8
+        requires left.length == right.length && index <= left.length
+        reaches none
+        terminates by left.length - index
+    {
+        let more: bool8 = index < left.length;
+        let eq: bool8 = match more {
+            false -> true,
+            true -> left[index] == right[index]
+        };
+        transition {
+            !more -> true,
+            !eq -> false,
+            _ -> compare(left, right, index + 1u64)
+        }
+    }
+}
+
+public machine starts_with(
+    text: @[u8],
+    prefix: @[u8]
+) -> bool8
+    reaches none
+{
+    transition text.length >= prefix.length {
+        false -> false,
+        true -> bytes_equal(@text[0u64..prefix.length], prefix)
+    }
+}
+
+public machine ends_with(
+    text: @[u8],
+    suffix: @[u8]
+) -> bool8
+    reaches none
+{
+    transition text.length >= suffix.length {
+        false -> false,
+        true -> bytes_equal(@text[text.length - suffix.length..text.length], suffix)
+    }
+}
+
+public machine contains_ignore_case(
+    haystack: @[u8],
+    needle: @[u8]
+) -> bool8
+    reaches none
+{
+    transition {
+        needle.length == 0u64 -> true,
+        haystack.length < needle.length -> false,
+        _ -> scan(haystack, needle, 0u64)
+    }
+
+    machine scan(
+        haystack: @[u8],
+        needle: @[u8],
+        start: u64
+    ) -> bool8
+        requires needle.length <= haystack.length && start <= haystack.length
+        reaches none
+        terminates by haystack.length - start
+    {
+        let can_fit: bool8 = start <= haystack.length - needle.length;
+        let hit: bool8 = match can_fit {
+            false -> false,
+            true -> match_at(haystack, needle, start, 0u64)
+        };
+        let can_advance: bool8 = start < haystack.length;
+        transition {
+            !can_fit -> false,
+            hit -> true,
+            !can_advance -> false,
+            _ -> scan(haystack, needle, start + 1u64)
+        }
+    }
+
+    machine match_at(
+        haystack: @[u8],
+        needle: @[u8],
+        base: u64,
+        offset: u64
+    ) -> bool8
+        requires offset <= needle.length && needle.length <= haystack.length && base <= haystack.length - needle.length
+        reaches none
+        terminates by needle.length - offset
+    {
+        let more: bool8 = offset < needle.length && base <= haystack.length && offset < haystack.length - base;
+        let eq: bool8 = match more {
+            false -> true,
+            true -> ascii_lower(haystack[base + offset]) == ascii_lower(needle[offset])
+        };
+        transition {
+            !more -> true,
+            !eq -> false,
+            _ -> match_at(haystack, needle, base, offset + 1u64)
+        }
+    }
+}
+
+public machine find_byte_from(
+    bytes: @[u8],
+    target: u8,
+    start: u64
+) -> u64
+    requires start <= bytes.length
+    ensures result >= start && result <= bytes.length
+    reaches none
+    terminates by bytes.length - start
+{
+    let more: bool8 = start < bytes.length;
+    let hit: bool8 = match more {
+        false -> false,
+        true -> bytes[start] == target
+    };
+    transition {
+        !more -> bytes.length,
+        hit -> start,
+        _ -> find_byte_from(bytes, target, start + 1u64)
+    }
+}
+
+public machine has_path_separator(
+    path: @[u8]
+) -> bool8
+    reaches none
+{
+    scan(path, 0u64)
+
+    machine scan(
+        path: @[u8],
+        index: u64
+    ) -> bool8
+        requires index <= path.length
+        reaches none
+        terminates by path.length - index
+    {
+        let more: bool8 = index < path.length;
+        let hit: bool8 = match more {
+            false -> false,
+            true -> path[index] == 47u8 || path[index] == 92u8
+        };
+        transition {
+            !more -> false,
+            hit -> true,
+            _ -> scan(path, index + 1u64)
+        }
+    }
+}
+
+public machine join_path(
+    left: @[u8],
+    right: @[u8],
+    destination: @mutable [u8]
+) -> u64
+    ensures result <= destination.length
+    reaches none
+{
+    mutable cursor: u64 = 0u64;
+    let separator: u8 = match |host_platform|::HostPlatform::is_windows() {
+        true -> 92u8,
+        false -> 47u8
+    };
+    let result_value: u64 = match left.length == 0u64 {
+        true -> {
+            _ = append_bytes(destination, @mutable cursor, right);
+            min_u64(cursor, destination.length)
+        },
+        false -> {
+            _ = append_bytes(destination, @mutable cursor, left);
+            let last: u8 = left[left.length - 1u64];
+            let needs_sep: bool8 = last != 47u8 && last != 92u8 && right.length > 0u64;
+            match needs_sep {
+                true -> {
+                    _ = append_byte(destination, @mutable cursor, separator);
+                },
+                false -> {}
+            };
+            _ = append_bytes(destination, @mutable cursor, right);
+            min_u64(cursor, destination.length)
+        }
+    };
+    result_value
+}
+
+public machine read_argument_into(
+    index: u64,
+    destination: @mutable [u8]
+) -> ReadResult
+    reaches |proc_auth|::ProcessArguments
+{
+    let result_value: ReadResult = match |args_svc|::ProcessArgumentReader::read_argument(index, destination) {
+        |args_svc|::ArgumentRead::End -> ReadResult::End,
+        |args_svc|::ArgumentRead::Ok { length } -> ReadResult::Ok { length: min_u64(length, destination.length) },
+        |args_svc|::ArgumentRead::InsufficientStorage { required as _ } -> ReadResult::Failed,
+        |args_svc|::ArgumentRead::InvalidEncoding { index as _ } -> ReadResult::Failed,
+        |args_svc|::ArgumentRead::Error -> ReadResult::Failed
+    };
+    result_value
+}
+
+public machine read_env_into(
+    name: @[u8],
+    destination: @mutable [u8]
+) -> ReadResult
+    reaches |proc_auth|::ProcessArguments
+{
+    let result_value: ReadResult = match |args_svc|::ProcessEnvironmentReader::read_variable(name, destination) {
+        |args_svc|::EnvironmentRead::Missing -> ReadResult::End,
+        |args_svc|::EnvironmentRead::Ok { length } -> ReadResult::Ok { length: min_u64(length, destination.length) },
+        |args_svc|::EnvironmentRead::InsufficientStorage { required as _ } -> ReadResult::Failed,
+        |args_svc|::EnvironmentRead::InvalidEncoding -> ReadResult::Failed,
+        |args_svc|::EnvironmentRead::Unsupported -> ReadResult::Failed
+    };
+    result_value
+}
+
+public machine is_regular_file(
+    path: @[u8]
+) -> bool8
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: bool8 = match path.length > 0u64 && |byte_obs|::no_nul(path) {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |fs_paths|::Path) {
+                |fs|::MetadataResult::Ok { meta } -> |fs|::metadata_is_file(@meta),
+                |fs|::MetadataResult::Error { kind as _ } -> false
+            }
+    };
+    result_value
+}
+
+public machine is_directory(
+    path: @[u8]
+) -> bool8
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: bool8 = match path.length > 0u64 && |byte_obs|::no_nul(path) {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |fs_paths|::Path) {
+                |fs|::MetadataResult::Ok { meta } -> |fs|::metadata_is_dir(@meta),
+                |fs|::MetadataResult::Error { kind as _ } -> false
+            }
+    };
+    result_value
+}
+
+public machine canonicalize_into(
+    path: @[u8],
+    destination: @mutable [u8]
+) -> u64
+    blocks?
+    ensures result <= destination.length
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: u64 = match path.length > 0u64 && |byte_obs|::no_nul(path) {
+        false -> 0u64,
+        true ->
+            match blocks? |fs|::Filesystem::canonicalize(path as + |fs_paths|::Path, destination) {
+                |fs|::UnitResult::Ok -> find_byte_from(destination, 0u8, 0u64),
+                |fs|::UnitResult::Error { kind as _ } -> copy_slice(destination, path)
+            }
+    };
+    result_value
+}
+
+public machine ensure_dir_all(
+    path: @[u8]
+) -> bool8
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: bool8 = match path.length > 0u64 && |byte_obs|::no_nul(path) {
+        false -> false,
+        true ->
+            match blocks? |fs|::Filesystem::create_dir_all(path as + |fs_paths|::Path) {
+                |fs|::UnitResult::Ok -> true,
+                |fs|::UnitResult::Error { kind as _ } -> false
+            }
+    };
+    result_value
+}
+
+public machine ensure_parent_dir(
+    path: @[u8]
+) -> bool8
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let parent_end: u64 = last_separator(path, path.length);
+    transition parent_end == 0u64 {
+        true -> true,
+        false -> blocks? ensure_dir_all(@path[0u64..parent_end])
+    }
+
+    machine last_separator(
+        bytes: @[u8],
+        remaining: u64
+    ) -> u64
+        requires remaining <= bytes.length
+        ensures result <= bytes.length
+        reaches none
+        terminates by remaining
+    {
+        let more: bool8 = remaining > 0u64;
+        let is_sep: bool8 = match more {
+            false -> false,
+            true -> bytes[remaining - 1u64] == 47u8 || bytes[remaining - 1u64] == 92u8
+        };
+        transition {
+            !more -> 0u64,
+            is_sep -> remaining - 1u64,
+            _ -> last_separator(bytes, remaining - 1u64)
+        }
+    }
+}
+
+public machine write_file_at(
+    root: @[u8],
+    relative: @[u8],
+    content: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable full_path: [u8; 1024];
+    let full_len: u64 = join_path(root, relative, @mutable full_path[..]);
+    let target_path: @[u8] = @full_path[0u64..full_len];
+    let result_value: bool8 = match full_len > 0u64 && |byte_obs|::no_nul(target_path) {
+        false -> false,
+        true ->
+            match blocks? ensure_parent_dir(target_path) {
+                false -> false,
+                true ->
+                    match blocks? |fs|::Filesystem::write_all(target_path as + |fs_paths|::Path, content) {
+                        |fs|::UnitResult::Ok -> true,
+                        |fs|::UnitResult::Error { kind as _ } -> false
+                    }
+            }
+    };
+    result_value
+}
+
+public machine remove_dir_tree(
+    path: @[u8]
+)
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    match path.length > 0u64 && |byte_obs|::no_nul(path) {
+        false -> {},
+        true -> {
+            _ = blocks? |fs|::Filesystem::remove_dir_all(path as + |fs_paths|::Path);
+        }
+    };
+}
+
+// Resolve `program` into `destination` as an absolute/existing path:
+// 1. If `program` already contains a path separator and exists as a file, canonicalize it.
+// 2. Otherwise search each segment of `PATH` (trying `.exe` on Windows as well).
+public machine resolve_executable(
+    program: @[u8],
+    destination: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    ensures result <= destination.length
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemMetadataQuery + |vm|::OsPageMemory
+{
+    let result_value: u64 = match has_path_separator(program) {
+        true ->
+            match blocks? is_regular_file(program) {
+                true -> blocks? canonicalize_into(program, destination),
+                false -> 0u64
+            },
+        false ->
+            match |pages|::allocate_bytes(65536u64) {
+                |pages|::ZeroedAllocation::Failed -> 0u64,
+                |pages|::ZeroedAllocation::Ready { storage as env_pages } -> {
+                    mutable env_storage: |pages|::PageBuffer<u8> = move env_pages;
+                    let found_len: u64 = blocks? resolve_from_path_env(program, destination, @mutable env_storage);
+                    |pages|::release_plain::<u8>(move env_storage);
+                    found_len
+                }
+            }
+    };
+    result_value
+
+    machine resolve_from_path_env(
+        program: @[u8],
+        destination: @mutable [u8],
+        env_storage: @mutable |pages|::PageBuffer<u8>
+    ) -> u64
+        blocks?
+        terminates?
+        ensures result <= destination.length
+        reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemMetadataQuery
+    {
+        let read_outcome: ReadResult = read_env_into("PATH", |pages|::as_mut_slice::<u8>(env_storage));
+        let result_value: u64 = match read_outcome {
+            ReadResult::Ok { length } -> {
+                let raw_env: @[u8] = |pages|::as_slice::<u8>(env_storage);
+                let env_slice: @[u8] = @raw_env[0u64..min_u64(length, raw_env.length)];
+                let is_win: bool8 = |host_platform|::HostPlatform::is_windows();
+                let separator: u8 = match is_win {
+                    true -> 59u8,
+                    false -> 58u8
+                };
+                blocks? scan_path_segments(program, env_slice, separator, is_win, 0u64, destination)
+            },
+            _ -> 0u64
+        };
+        result_value
+    }
+
+    machine scan_path_segments(
+        program: @[u8],
+        env_slice: @[u8],
+        separator: u8,
+        is_win: bool8,
+        start: u64,
+        destination: @mutable [u8]
+    ) -> u64
+        requires start <= env_slice.length
+        blocks?
+        terminates?
+        ensures result <= destination.length
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable hit_len: u64 = 0u64;
+        mutable next_start: u64 = env_slice.length;
+        mutable keep_going: bool8 = false;
+        match start < env_slice.length {
+            false -> {},
+            true -> {
+                let end: u64 = find_byte_from(env_slice, separator, start);
+                let segment: @[u8] = @env_slice[start..end];
+                hit_len = match segment.length > 0u64 {
+                    false -> 0u64,
+                    true -> blocks? probe_directory(segment, program, is_win, destination)
+                };
+                match hit_len == 0u64 && end < env_slice.length {
+                    true -> {
+                        next_start = end + 1u64;
+                        keep_going = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition keep_going && next_start <= env_slice.length {
+            true -> blocks? scan_path_segments(program, env_slice, separator, is_win, next_start, destination),
+            false -> min_u64(hit_len, destination.length)
+        }
+    }
+
+    machine probe_directory(
+        directory: @[u8],
+        program: @[u8],
+        is_win: bool8,
+        destination: @mutable [u8]
+    ) -> u64
+        blocks?
+        ensures result <= destination.length
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        let plain_len: u64 = join_path(directory, program, destination);
+        let result_value: u64 = match plain_len > 0u64 && blocks? is_regular_file(@destination[0u64..plain_len]) {
+            true -> plain_len,
+            false ->
+                match is_win && !ends_with(program, ".exe") && !ends_with(program, ".EXE") {
+                    false -> 0u64,
+                    true -> {
+                        mutable cursor: u64 = plain_len;
+                        let appended: bool8 = append_bytes(destination, @mutable cursor, ".exe");
+                        let exe_len: u64 = min_u64(cursor, destination.length);
+                        let result_value: u64 = match appended && exe_len > 0u64 && blocks? is_regular_file(@destination[0u64..exe_len]) {
+                            true -> exe_len,
+                            false -> 0u64
+                        };
+                        result_value
+                    }
+                }
+        };
+        result_value
+    }
+}
+
+public machine format_unique_dir(
+    parent: @[u8],
+    prefix: @[u8],
+    destination: @mutable [u8]
+) -> u64
+    ensures result <= destination.length
+    reaches |time_host|::TimeHost
+{
+    let ticks: u64 = |time_host|::TimeHost::monotonic_ticks();
+    mutable name_buf: [u8; 128];
+    mutable cursor: u64 = 0u64;
+    _ = append_bytes(@mutable name_buf[..], @mutable cursor, prefix);
+    _ = append_u64(@mutable name_buf[..], @mutable cursor, ticks);
+    let name_len: u64 = min_u64(cursor, 128u64);
+    join_path(parent, @name_buf[0u64..name_len], destination)
+}
+
+public machine run_inherited(
+    executable: @[u8],
+    arguments: @[@[u8]],
+    working_directory: @[u8]
+) -> u32
+    blocks?
+    reaches |launch_auth|::ProgramLaunch
+{
+    let empty_env_holder: [@[u8]; 1] = [""];
+    let stdio: |console_process|::StdioConfig = |console_process|::StdioConfig {
+        stdin: |console_process|::StreamMode::Null,
+        stdout: |console_process|::StreamMode::Inherit,
+        stderr: |console_process|::StreamMode::Inherit
+    };
+    let result_value: u32 = match blocks? |console_process|::ConsoleProcessService::spawn(
+            executable,
+            arguments,
+            working_directory,
+            @empty_env_holder[0u64..0u64],
+            stdio
+        ) {
+        |console_process|::SpawnOutcome::Error { kind as _ } -> 127u32,
+        |console_process|::SpawnOutcome::Ok { child as spawned } -> {
+            let |console_process|::SpawnedChild {
+                process as proc_handle,
+                stdin as stdin_pipe,
+                stdout as stdout_pipe,
+                stderr as stderr_pipe
+            } = move spawned;
+            _ = |console_process|::ConsoleProcessService::close_writer(move stdin_pipe);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stdout_pipe);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stderr_pipe);
+            let result_value: u32 = match blocks? |console_process|::ConsoleProcessService::wait(move proc_handle) {
+                |console_process|::WaitOutcome::Error { kind as _ } -> 1u32,
+                |console_process|::WaitOutcome::Ok { status } -> exit_status_code(status)
+            };
+            result_value
+        }
+    };
+    result_value
+}
+
+public machine run_captured(
+    executable: @[u8],
+    arguments: @[@[u8]],
+    working_directory: @[u8],
+    stdin_bytes: @[u8],
+    stdout_buf: @mutable [u8],
+    stderr_buf: @mutable [u8]
+) -> CapturedRun
+    blocks?
+    terminates?
+    reaches |launch_auth|::ProgramLaunch
+{
+    let empty_env_holder: [@[u8]; 1] = [""];
+    let stdio: |console_process|::StdioConfig = |console_process|::stdio_piped();
+    let result_value: CapturedRun = match blocks? |console_process|::ConsoleProcessService::spawn(
+            executable,
+            arguments,
+            working_directory,
+            @empty_env_holder[0u64..0u64],
+            stdio
+        ) {
+        |console_process|::SpawnOutcome::Error { kind as _ } -> CapturedRun {
+                spawned: false,
+                exit_code: 127u32,
+                stdout_len: 0u64,
+                stderr_len: 0u64
+            },
+        |console_process|::SpawnOutcome::Ok { child as spawned } -> {
+            let |console_process|::SpawnedChild {
+                process as proc_handle,
+                stdin as stdin_pipe,
+                stdout as stdout_pipe,
+                stderr as stderr_pipe
+            } = move spawned;
+            blocks? write_all_pipe(@stdin_pipe, stdin_bytes, 0u64);
+            _ = |console_process|::ConsoleProcessService::close_writer(move stdin_pipe);
+            let out_len: u64 = blocks? read_all_pipe(@stdout_pipe, stdout_buf, 0u64);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stdout_pipe);
+            let err_len: u64 = blocks? read_all_pipe(@stderr_pipe, stderr_buf, 0u64);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stderr_pipe);
+            let code: u32 = match blocks? |console_process|::ConsoleProcessService::wait(move proc_handle) {
+                |console_process|::WaitOutcome::Error { kind as _ } -> 1u32,
+                |console_process|::WaitOutcome::Ok { status } -> exit_status_code(status)
+            };
+            CapturedRun {
+                spawned: true,
+                exit_code: code,
+                stdout_len: out_len,
+                stderr_len: err_len
+            }
+        }
+    };
+    result_value
+
+    machine write_all_pipe(
+        pipe: @|console_process|::PipeWriter,
+        data: @[u8],
+        offset: u64
+    )
+        requires offset <= data.length
+        blocks?
+        terminates?
+        reaches none
+    {
+        mutable next_offset: u64 = offset;
+        mutable keep_going: bool8 = false;
+        match offset < data.length {
+            false -> {},
+            true ->
+                match blocks? |console_process|::ConsoleProcessService::write_pipe(pipe, @data[offset..data.length]) {
+                    |console_process|::PipeTransferOutcome::Ok { count } ->
+                        match count > 0u64 && count <= data.length - offset {
+                            true -> {
+                                next_offset = offset + count;
+                                keep_going = true;
+                            },
+                            false -> {}
+                        },
+                    |console_process|::PipeTransferOutcome::Error { kind as _ } -> {}
+                }
+        };
+        match keep_going && next_offset <= data.length {
+            true -> blocks? write_all_pipe(pipe, data, next_offset),
+            false -> {}
+        };
+    }
+
+    machine read_all_pipe(
+        pipe: @|console_process|::PipeReader,
+        buffer: @mutable [u8],
+        offset: u64
+    ) -> u64
+        requires offset <= buffer.length
+        blocks?
+        terminates?
+        ensures result <= buffer.length
+        reaches none
+    {
+        mutable next_offset: u64 = offset;
+        mutable keep_going: bool8 = false;
+        match offset < buffer.length {
+            false -> {},
+            true -> {
+                let remaining: u64 = buffer.length - offset;
+                let chunk: u64 = min_u64(remaining, 65536u64);
+                match blocks? |console_process|::ConsoleProcessService::read_pipe(pipe, @mutable buffer[offset..buffer.length], chunk) {
+                    |console_process|::PipeTransferOutcome::Ok { count } ->
+                        match count > 0u64 && count <= buffer.length - offset {
+                            true -> {
+                                next_offset = offset + count;
+                                keep_going = true;
+                            },
+                            false -> {}
+                        },
+                    |console_process|::PipeTransferOutcome::Error { kind as _ } -> {}
+                };
+            }
+        };
+        transition keep_going && next_offset <= buffer.length {
+            true -> blocks? read_all_pipe(pipe, buffer, next_offset),
+            false -> min_u64(offset, buffer.length)
+        }
+    }
+}
+
+public machine exit_status_code(
+    status: |console_process|::ExitStatus
+) -> u32
+    reaches none
+{
+    transition status {
+        |console_process|::ExitStatus::Exited { code } -> code,
+        |console_process|::ExitStatus::Signaled { signal } -> 128u32 +| signal,
+        |console_process|::ExitStatus::Unknown -> 1u32
+    }
+}
+
+public machine write_stdout_line(
+    text: @[u8]
+)
+    reaches |proc_auth|::StandardOutput
+{
+    |console|::Console::write_line(text);
+}
+
+public machine write_stderr_line(
+    text: @[u8]
+)
+    reaches |proc_auth|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(text);
+}

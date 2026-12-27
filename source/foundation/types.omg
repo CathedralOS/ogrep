@@ -1,0 +1,219 @@
+// Leaf POD contracts shared across `ogrep`. Every subsystem
+// (`matching/`, `traversal/`, `platform/`, `execution/`) and `application/`
+// imports downward from here so no subsystem ever has to import upward or
+// create a cycle just to share search options, result spans, error codes, or
+// run statistics.
+//
+// `report_occurrence` also lives here because both the fast line loops and the
+// detailed record engine must agree on ripgrep's empty-match suppression rule
+// (skip an empty match immediately after a nonempty one, and skip a trailing
+// empty match past the last byte of an unterminated record).
+
+public data OutputMode [copy] {
+    case Lines;
+    case CountLines;
+    case CountMatches;
+    case ListMatchingFiles;
+    case ListNonMatchingFiles;
+    case OnlyMatches;
+}
+
+public data ColorMode [copy] {
+    case Never;
+    case Always;
+    case Auto;
+}
+
+public data HeadingMode [copy] {
+    case Auto;
+    case Always;
+    case Never;
+}
+
+public data CaseMode [copy] {
+    case Sensitive;
+    case Insensitive;
+    case Smart;
+}
+
+public data CliAction [copy] {
+    case Search;
+    case Help;
+    case ListTypes;
+    case Version;
+    case Error;
+}
+
+public data SearchError [copy] {
+    case None;
+    case InvalidArgument;
+    case InvalidPattern;
+    case IoError;
+    case OutOfMemory;
+    case CapacityExceeded;
+}
+
+public data SearchResult [copy] {
+    case Match;
+    case NoMatch;
+    case Error(code: SearchError);
+}
+
+public data FindOffsetResult [copy] {
+    case NotFound;
+    case Found(offset: u64);
+}
+
+public data FindSpanResult [copy] {
+    case NotFound;
+    case Found(start: u64, end: u64);
+}
+
+public data MatchSpan [copy] {
+    start: u64; // Inclusive byte offset; invariant: start <= end.
+    end: u64; // Exclusive byte offset into the owning buffer or record slice.
+}
+
+// Like rg, suppress an empty match immediately after a nonempty one,
+// and a final empty match beyond the last byte of an unterminated record.
+// The first match has no predecessor (previous_end > content_length).
+public machine report_occurrence(
+    start: u64,
+    end: u64,
+    previous_end: u64,
+    content_length: u64
+) -> bool8
+    reaches none {
+    start < end || previous_end > content_length || (end > previous_end && end < content_length)
+}
+
+public data LineMatch [copy] {
+    line_number: u64; // 1-based physical record number.
+    line_start: u64; // Inclusive byte offset of the record start.
+    line_end: u64; // Exclusive byte offset of the record (before its delimiter).
+    match_start: u64; // Inclusive byte offset of the match within the buffer.
+    match_end: u64; // Exclusive byte offset of the match within the buffer.
+}
+
+public data FileSearchStats [copy] {
+    files_searched: u64; // Files opened and inspected (populated in detailed/stats/JSON runs).
+    files_matched: u64; // Files with at least one selected record.
+    lines_matched: u64; // Physical lines covered by selected records.
+    matches_found: u64; // Individual non-overlapping match occurrences reported.
+    bytes_searched: u64; // Total bytes scanned across searched files.
+    skipped_binary: u64; // Binary files skipped by NUL detection.
+}
+
+// Immutable per-run configuration copied by value into `ParallelShared` and
+// `ChunkShared` right after their cache-line-padded atomics. We place the
+// five `u64` fields on 8-byte boundaries across the three knob groups (9
+// matching bytes + 15 output bytes = 24 bytes between `max_matches` and
+// `context_before`) so the whole struct packs into 80 bytes with zero
+// internal padding.
+public data SearchConfig [copy] {
+    // Matching knobs
+    max_matches: u64; // Per-file match cap; ignored unless has_max_matches is true (0 is valid and stops immediately).
+    has_max_matches: bool8; // True when --max-matches was supplied.
+    literal_pattern: bool8; // Treat patterns as fixed strings instead of regexes (--literal).
+    case_mode: CaseMode; // Sensitive, Insensitive, or Smart (folded once pattern bytes are known).
+    invert_match: bool8; // Select non-matching records (--invert-match); disables prefiltered fast paths.
+    whole_word: bool8; // Require word boundaries on both sides; mutually exclusive with whole_line.
+    whole_line: bool8; // Require matches to span the full line; mutually exclusive with whole_word.
+    unicode: bool8; // Default true; false switches \w/\s/\d/\b, `.`, and case folding to ASCII bytes.
+    multiline: bool8; // Enable whole-buffer scanning across delimiters (--multiline; capped at 64 MiB).
+    dot_matches_newline: bool8; // Let `.` match LF and also enable whole-buffer multiline scanning.
+
+    // Output knobs
+    output_mode: OutputMode; // Primary record renderer (Lines, CountLines, CountMatches, file lists, OnlyMatches).
+    color_mode: ColorMode; // Never, Always, or Auto (resolved against stdout TTY once in application::run_search).
+    heading_mode: HeadingMode; // Auto (TTY), Always, or Never; suppressed by hide_paths or json_output.
+    show_line_numbers: bool8; // Explicit --show-line-numbers; mutually exclusive with hide_line_numbers.
+    hide_line_numbers: bool8; // Explicit --hide-line-numbers; overrides TTY default and --show-columns implication.
+    show_paths: bool8; // Explicit --show-paths; mutually exclusive with hide_paths.
+    hide_paths: bool8; // Explicit --hide-paths; suppresses paths even for directory or multi-file runs.
+    show_columns: bool8; // Print 1-based byte column of first match; implies line numbers unless hide_line_numbers.
+    show_byte_offset: bool8; // Print 0-based byte offset of each record (or each occurrence under --only-matches).
+    has_replace: bool8; // True when --replace TEMPLATE was supplied (empty template deletes matches).
+    json_output: bool8; // Emit ripgrep-compatible NDJSON events; disables ANSI color and headings.
+    show_stats: bool8; // Append aggregate totals after search output; routes through detailed record engine.
+    passthrough: bool8; // Print non-matching lines as context alongside matches.
+    quiet: bool8; // Suppress stdout and stop on the first match (suppresses I/O error exit code on match).
+    suppress_errors: bool8; // Silence stderr diagnostics; still sets exit code 2 on error unless quiet matched.
+    context_before: u64; // Lines of leading context per match (--context-before / --context).
+    context_after: u64; // Lines of trailing context per match (--context-after / --context).
+
+    // Traversal and input knobs
+    max_depth: u64; // Maximum directory descent depth; ignored unless has_max_depth is true.
+    threads: u64; // Requested worker count; 0 selects automatically per OS/core topology, 1 forces serial.
+    has_max_depth: bool8; // True when --max-depth was supplied (0 searches only explicit targets).
+    include_hidden: bool8; // Descend into dot-files and dot-directories (--include-hidden).
+    no_ignore: bool8; // Skip .gitignore, .ignore, and .rgignore rules (--no-ignore).
+    no_ignore_vcs: bool8; // Skip .gitignore rules only while keeping .ignore and .rgignore (--no-ignore-vcs).
+    follow_symlinks: bool8; // Traverse symbolic links; disables Windows relative NtOpenFile optimization.
+    sort_paths: bool8; // Sort walked file paths lexicographically; forces serial walk instead of parallel pool.
+    binary_as_text: bool8; // Search files containing NUL bytes and emit matches as text; mutually exclusive with binary_detect.
+    binary_detect: bool8; // Search binary files without skipping on initial 8 KiB NUL probe; mutually exclusive with binary_as_text.
+    null_delimited: bool8; // Use NUL (0x00) instead of LF (0x0A) as the record delimiter; also disables NUL binary skip.
+    list_files: bool8; // Enumerate searchable paths without compiling a pattern or reading file contents.
+    read_stdin: bool8; // Explicitly read standard input (--stdin); invalid alongside --list-files.
+}
+
+public machine default_search_config(
+) -> SearchConfig
+    reaches none {
+    SearchConfig {
+        max_matches: 0u64,
+        has_max_matches: false,
+        literal_pattern: false,
+        case_mode: CaseMode::Sensitive,
+        invert_match: false,
+        whole_word: false,
+        whole_line: false,
+        unicode: true,
+        multiline: false,
+        dot_matches_newline: false,
+        output_mode: OutputMode::Lines,
+        color_mode: ColorMode::Auto,
+        heading_mode: HeadingMode::Auto,
+        show_line_numbers: false,
+        hide_line_numbers: false,
+        show_paths: false,
+        hide_paths: false,
+        show_columns: false,
+        show_byte_offset: false,
+        has_replace: false,
+        json_output: false,
+        show_stats: false,
+        passthrough: false,
+        quiet: false,
+        suppress_errors: false,
+        context_before: 0u64,
+        context_after: 0u64,
+        max_depth: 0u64,
+        threads: 0u64,
+        has_max_depth: false,
+        include_hidden: false,
+        no_ignore: false,
+        no_ignore_vcs: false,
+        follow_symlinks: false,
+        sort_paths: false,
+        binary_as_text: false,
+        binary_detect: false,
+        null_delimited: false,
+        list_files: false,
+        read_stdin: false
+    }
+}
+
+public machine empty_stats(
+) -> FileSearchStats
+    reaches none {
+    FileSearchStats {
+        files_searched: 0u64,
+        files_matched: 0u64,
+        lines_matched: 0u64,
+        matches_found: 0u64,
+        bytes_searched: 0u64,
+        skipped_binary: 0u64
+    }
+}

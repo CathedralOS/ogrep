@@ -1,0 +1,10 @@
+target/
+/dist/
+.worktrees/
+*.exe
+*.obj
+*.pdb
+*.psi
+*.o
+__pycache__/
+*.pyc

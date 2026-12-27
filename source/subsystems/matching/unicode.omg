@@ -1,0 +1,782 @@
+// UTF-8 decoding, Unicode character classes (\w/\s/\d and whole-codepoint '.'),
+// 1-to-1 simple case folding, and SIMD pure-ASCII detection for regex.omg.
+// Scope boundary: decodes valid UTF-8 scalar values (rejecting overlong forms,
+// surrogates U+D800..U+DFFF, and values > U+10FFFF) and implements 1-to-1
+// simple case folding only — multi-codepoint folds (e.g. 'ß' <-> "SS") and
+// \p{...} general-category properties are out of scope. is_pure_ascii routes
+// slices under 256 bytes through baseline 16-byte SIMD so short lines avoid
+// serializing CPUID/XGETBV feature queries.
+
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x16.omg;
+use {hardware}/simd/u8x32.omg;
+use {hardware}/simd/mask.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+
+public data DecodedCodepoint [copy] {
+    codepoint: u32; // Decoded Unicode scalar value when valid; raw byte when invalid (0 at EOF/empty).
+    width: u64; // Bytes consumed: 1..=4 when valid, 1 on invalid byte so callers always advance, 0 at EOF.
+    valid: bool8; // False at EOF or on truncated, overlong, surrogate (U+D800..U+DFFF), or > U+10FFFF sequences.
+}
+
+machine is_pure_ascii_scalar(
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= bytes.length
+    reaches none
+    terminates by bytes.length - offset
+{
+    let four_ascii: bool8 = match bytes.length >= 4u64 && offset <= bytes.length - 4u64 {
+        true -> {
+            let combined: u8 = bytes[offset] | bytes[offset + 1u64] | bytes[offset + 2u64] | bytes[offset + 3u64];
+            (combined & 128u8) == 0u8
+        },
+        false -> false
+    };
+    transition {
+        bytes.length >= 4u64 && offset <= bytes.length - 4u64 && four_ascii -> is_pure_ascii_scalar(bytes, offset + 4u64),
+        bytes.length >= 4u64 && offset <= bytes.length - 4u64 -> false,
+        offset == bytes.length -> true,
+        (bytes[offset] & 128u8) != 0u8 -> false,
+        _ -> is_pure_ascii_scalar(bytes, offset + 1u64)
+    }
+}
+
+machine is_pure_ascii_16(
+    bytes: @[u8],
+    offset: u64,
+    max_ascii: @|simd|::Lanes<u8, 16>
+) -> bool8
+    requires offset <= bytes.length
+    reaches none
+    terminates by bytes.length - offset
+{
+    let block_ascii: bool8 = match {
+        bytes.length >= 64u64 && offset <= bytes.length - 64u64 -> {
+            let first: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+            let second: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset + 16u64);
+            let third: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset + 32u64);
+            let fourth: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset + 48u64);
+            let early: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@first, @second);
+            let late: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@third, @fourth);
+            let any: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@early, @late);
+            let non_ascii: |mask|::Mask<u8, 16> = |u8x16|::cmp_gt(@any, max_ascii);
+            |mask|::to_bitmask_u8x16(@non_ascii) == 0u64
+        },
+        bytes.length >= 16u64 && offset <= bytes.length - 16u64 -> {
+            let chunk: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+            let non_ascii: |mask|::Mask<u8, 16> = |u8x16|::cmp_gt(@chunk, max_ascii);
+            |mask|::to_bitmask_u8x16(@non_ascii) == 0u64
+        },
+        _ -> true
+    };
+    transition {
+        !block_ascii -> false,
+        bytes.length >= 64u64 && offset <= bytes.length - 64u64 -> is_pure_ascii_16(bytes, offset + 64u64, max_ascii),
+        bytes.length >= 16u64 && offset <= bytes.length - 16u64 -> is_pure_ascii_16(bytes, offset + 16u64, max_ascii),
+        _ -> is_pure_ascii_scalar(bytes, offset)
+    }
+}
+
+machine is_pure_ascii_16_from(
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= bytes.length
+    reaches none
+{
+    let max_ascii: |simd|::Lanes<u8, 16> = |u8x16|::splat(127u8);
+    is_pure_ascii_16(bytes, offset, @max_ascii)
+}
+
+// Scans 128 bytes per iteration by ORing four u8x32 loads and testing the
+// MSB bitmask in a single instruction (to_bitmask extracts bit 7 of each byte).
+public machine is_pure_ascii_avx2(
+    bytes: @[u8]
+) -> bool8
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    scan_ascii_32(bytes, 0u64)
+
+    machine scan_ascii_32(
+        bytes: @[u8],
+        offset: u64
+    ) -> bool8
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= bytes.length
+        reaches none
+        terminates by bytes.length - offset
+    {
+        let block_ascii: bool8 = match {
+            bytes.length >= 128u64 && offset <= bytes.length - 128u64 -> {
+                let first: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+                let second: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset + 32u64);
+                let third: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset + 64u64);
+                let fourth: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset + 96u64);
+                let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@first, @second);
+                let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@third, @fourth);
+                let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+                |u8x32|::to_bitmask(@any) == 0u32
+            },
+            bytes.length >= 32u64 && offset <= bytes.length - 32u64 -> {
+                let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+                |u8x32|::to_bitmask(@chunk) == 0u32
+            },
+            _ -> true
+        };
+        transition {
+            !block_ascii -> false,
+            bytes.length >= 128u64 && offset <= bytes.length - 128u64 -> scan_ascii_32(bytes, offset + 128u64),
+            bytes.length >= 32u64 && offset <= bytes.length - 32u64 -> scan_ascii_32(bytes, offset + 32u64),
+            bytes.length - offset >= 16u64 -> is_pure_ascii_16_from(bytes, offset),
+            _ -> is_pure_ascii_scalar(bytes, offset)
+        }
+    }
+}
+
+machine has_avx2_or_non_x86(
+) -> bool8
+    reaches none
+{
+    !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2)
+}
+
+public machine is_pure_ascii(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let result_value: bool8 = match {
+        bytes.length < 16u64 -> is_pure_ascii_scalar(bytes, 0u64),
+        // Short lines finish in a few baseline 16-byte vectors; skip runtime
+        // AVX2 CPUID/XGETBV serialization below 256 bytes.
+        bytes.length < 256u64 -> is_pure_ascii_16_from(bytes, 0u64),
+        !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2) -> is_pure_ascii_avx2(bytes),
+        has_avx2_or_non_x86() -> is_pure_ascii_16_from(bytes, 0u64),
+        _ -> is_pure_ascii_16_from(bytes, 0u64)
+    };
+    result_value
+}
+
+machine is_continuation(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte & 192u8) == 128u8
+}
+
+public machine decode_utf8(
+    bytes: @[u8],
+    offset: u64
+) -> DecodedCodepoint
+    reaches none
+{
+    let decoded_value: DecodedCodepoint = match offset >= bytes.length {
+        true -> DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false },
+        false -> {
+            let lead: u8 = bytes[offset];
+            match {
+                lead < 128u8 -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: true },
+                lead >= 194u8 && lead <= 223u8 && bytes.length >= 2u64 && offset <= bytes.length - 2u64 -> {
+                    let second: u8 = bytes[offset + 1u64];
+                    match is_continuation(second) {
+                        true -> {
+                            let codepoint: u32 = (((lead & 31u8) as u32) << 6u32) | ((second & 63u8) as u32);
+                            DecodedCodepoint { codepoint: codepoint, width: 2u64, valid: true }
+                        },
+                        false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
+                    }
+                },
+                lead >= 224u8 && lead <= 239u8 && bytes.length >= 3u64 && offset <= bytes.length - 3u64 -> {
+                    let second: u8 = bytes[offset + 1u64];
+                    let third: u8 = bytes[offset + 2u64];
+                    match is_continuation(second) && is_continuation(third) {
+                        true -> {
+                            let codepoint: u32 = (((lead & 15u8) as u32) << 12u32) | (((second & 63u8) as u32) << 6u32) | ((third & 63u8) as u32);
+                            let in_range: bool8 = codepoint >= 0x800u32 && (codepoint < 0xD800u32 || codepoint > 0xDFFFu32);
+                            match in_range {
+                                true -> DecodedCodepoint { codepoint: codepoint, width: 3u64, valid: true },
+                                false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
+                            }
+                        },
+                        false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
+                    }
+                },
+                lead >= 240u8 && lead <= 244u8 && bytes.length >= 4u64 && offset <= bytes.length - 4u64 -> {
+                    let second: u8 = bytes[offset + 1u64];
+                    let third: u8 = bytes[offset + 2u64];
+                    let fourth: u8 = bytes[offset + 3u64];
+                    match is_continuation(second) && is_continuation(third) && is_continuation(fourth) {
+                        true -> {
+                            let codepoint: u32 = (((lead & 7u8) as u32) << 18u32) | (((second & 63u8) as u32) << 12u32) | (((third & 63u8) as u32) << 6u32) | ((fourth & 63u8) as u32);
+                            let in_range: bool8 = codepoint >= 0x10000u32 && codepoint <= 0x10FFFFu32;
+                            match in_range {
+                                true -> DecodedCodepoint { codepoint: codepoint, width: 4u64, valid: true },
+                                false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
+                            }
+                        },
+                        false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
+                    }
+                },
+                _ -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
+            }
+        }
+    };
+    decoded_value
+}
+
+public machine decode_utf8_prev(
+    bytes: @[u8],
+    end: u64
+) -> DecodedCodepoint
+    reaches none
+{
+    let decoded_value: DecodedCodepoint = match end == 0u64 || end > bytes.length {
+        true -> DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false },
+        false -> {
+            let last: u8 = bytes[end - 1u64];
+            match {
+                last < 128u8 -> DecodedCodepoint { codepoint: last as u32, width: 1u64, valid: true },
+                !is_continuation(last) -> DecodedCodepoint { codepoint: last as u32, width: 1u64, valid: false },
+                _ -> try_back(bytes, end, last)
+            }
+        }
+    };
+    decoded_value
+
+    machine try_back(
+        bytes: @[u8],
+        end: u64,
+        last: u8
+    ) -> DecodedCodepoint
+        requires end >= 1u64 && end <= bytes.length
+        reaches none
+    {
+        let decoded_value: DecodedCodepoint = match end >= 2u64 {
+            true -> {
+                let two: DecodedCodepoint = decode_utf8(bytes, end - 2u64);
+                match two.valid && two.width == 2u64 {
+                    true -> two,
+                    false -> try_back_three(bytes, end, last)
+                }
+            },
+            false -> DecodedCodepoint { codepoint: last as u32, width: 1u64, valid: false }
+        };
+        decoded_value
+    }
+
+    machine try_back_three(
+        bytes: @[u8],
+        end: u64,
+        last: u8
+    ) -> DecodedCodepoint
+        requires end >= 2u64 && end <= bytes.length
+        reaches none
+    {
+        let decoded_value: DecodedCodepoint = match end >= 3u64 {
+            true -> {
+                let three: DecodedCodepoint = decode_utf8(bytes, end - 3u64);
+                match three.valid && three.width == 3u64 {
+                    true -> three,
+                    false -> try_back_four(bytes, end, last)
+                }
+            },
+            false -> DecodedCodepoint { codepoint: last as u32, width: 1u64, valid: false }
+        };
+        decoded_value
+    }
+
+    machine try_back_four(
+        bytes: @[u8],
+        end: u64,
+        last: u8
+    ) -> DecodedCodepoint
+        requires end >= 3u64 && end <= bytes.length
+        reaches none
+    {
+        let decoded_value: DecodedCodepoint = match end >= 4u64 {
+            true -> {
+                let four: DecodedCodepoint = decode_utf8(bytes, end - 4u64);
+                match four.valid && four.width == 4u64 {
+                    true -> four,
+                    false -> DecodedCodepoint { codepoint: last as u32, width: 1u64, valid: false }
+                }
+            },
+            false -> DecodedCodepoint { codepoint: last as u32, width: 1u64, valid: false }
+        };
+        decoded_value
+    }
+}
+
+public machine unicode_is_digit(
+    codepoint: u32
+) -> bool8
+    reaches none
+{
+    transition codepoint < 128u32 {
+        true -> codepoint >= 48u32 && codepoint <= 57u32,
+        false ->
+            (codepoint >= 0x0660u32 && codepoint <= 0x0669u32) || (codepoint >= 0x06F0u32 && codepoint <= 0x06F9u32) || (codepoint >= 0x07C0u32
+                && codepoint <= 0x07C9u32) || (codepoint >= 0x0966u32 && codepoint <= 0x096Fu32) || (codepoint >= 0x09E6u32 && codepoint <= 0x09EFu32)
+                || (codepoint >= 0x0A66u32 && codepoint <= 0x0A6Fu32) || (codepoint >= 0x0AE6u32 && codepoint <= 0x0AEFu32) || (codepoint >= 0x0B66u32
+                && codepoint <= 0x0B6Fu32) || (codepoint >= 0x0BE6u32 && codepoint <= 0x0BEFu32) || (codepoint >= 0x0C66u32 && codepoint <= 0x0C6Fu32)
+                || (codepoint >= 0x0CE6u32 && codepoint <= 0x0CEFu32) || (codepoint >= 0x0D66u32 && codepoint <= 0x0D6Fu32) || (codepoint >= 0x0E50u32
+                && codepoint <= 0x0E59u32) || (codepoint >= 0x0ED0u32 && codepoint <= 0x0ED9u32) || (codepoint >= 0x0F20u32 && codepoint <= 0x0F29u32)
+                || (codepoint >= 0x1040u32 && codepoint <= 0x1049u32) || (codepoint >= 0x17E0u32 && codepoint <= 0x17E9u32) || (codepoint >= 0x1810u32
+                && codepoint <= 0x1819u32) || (codepoint >= 0xFF10u32 && codepoint <= 0xFF19u32) || (codepoint >= 0x1D7CEu32 && codepoint <= 0x1D7FFu32)
+    }
+}
+
+public machine unicode_is_space(
+    codepoint: u32
+) -> bool8
+    reaches none
+{
+    transition codepoint < 128u32 {
+        true -> codepoint == 32u32 || (codepoint >= 9u32 && codepoint <= 13u32),
+        false ->
+            codepoint == 0x0085u32 || codepoint == 0x00A0u32 || codepoint == 0x1680u32 || (codepoint >= 0x2000u32 && codepoint <= 0x200Au32) || codepoint == 0x2028u32
+                || codepoint == 0x2029u32 || codepoint == 0x202Fu32 || codepoint == 0x205Fu32 || codepoint == 0x3000u32
+    }
+}
+
+public machine unicode_is_word(
+    codepoint: u32
+) -> bool8
+    reaches none
+{
+    let result_value: bool8 = match codepoint < 128u32 {
+        true -> {
+            let folded: u32 = codepoint | 32u32;
+            (folded >= 97u32 && folded <= 122u32) || (codepoint >= 48u32 && codepoint <= 57u32) || codepoint == 95u32
+        },
+        false -> unicode_is_digit(codepoint) || unicode_is_word_non_ascii(codepoint)
+    };
+    result_value
+
+    machine unicode_is_word_non_ascii(
+        codepoint: u32
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            codepoint <= 0x00FFu32 ->
+                codepoint == 0x00AAu32 || codepoint == 0x00B5u32 || codepoint == 0x00BAu32 || (codepoint >= 0x00C0u32 && codepoint <= 0x00D6u32)
+                    || (codepoint >= 0x00D8u32 && codepoint <= 0x00F6u32) || (codepoint >= 0x00F8u32 && codepoint <= 0x00FFu32),
+            codepoint <= 0x02FFu32 ->
+                (codepoint >= 0x0100u32 && codepoint <= 0x02C1u32) || (codepoint >= 0x02C6u32 && codepoint <= 0x02D1u32) || (codepoint >= 0x02E0u32
+                    && codepoint <= 0x02E4u32) || codepoint == 0x02ECu32 || codepoint == 0x02EEu32,
+            codepoint <= 0x036Fu32 -> true,
+            codepoint <= 0x03FFu32 ->
+                (codepoint >= 0x0370u32 && codepoint <= 0x0374u32) || codepoint == 0x0376u32 || codepoint == 0x0377u32 || (codepoint >= 0x037Au32
+                    && codepoint <= 0x037Du32) || codepoint == 0x037Fu32 || codepoint == 0x0386u32 || (codepoint >= 0x0388u32 && codepoint <= 0x038Au32)
+                    || codepoint == 0x038Cu32 || (codepoint >= 0x038Eu32 && codepoint <= 0x03A1u32) || (codepoint >= 0x03A3u32 && codepoint <= 0x03F5u32)
+                    || (codepoint >= 0x03F7u32 && codepoint <= 0x03FFu32),
+            codepoint <= 0x052Fu32 ->
+                (codepoint >= 0x0400u32 && codepoint <= 0x0481u32) || (codepoint >= 0x0483u32 && codepoint <= 0x0487u32) || (codepoint >= 0x048Au32
+                    && codepoint <= 0x052Fu32),
+            codepoint <= 0x058Fu32 ->
+                (codepoint >= 0x0531u32 && codepoint <= 0x0556u32) || codepoint == 0x0559u32 || (codepoint >= 0x0560u32 && codepoint <= 0x0588u32),
+            codepoint <= 0x05FFu32 ->
+                (codepoint >= 0x0591u32 && codepoint <= 0x05BDu32) || codepoint == 0x05BFu32 || codepoint == 0x05C1u32 || codepoint == 0x05C2u32
+                    || codepoint == 0x05C4u32 || codepoint == 0x05C5u32 || codepoint == 0x05C7u32 || (codepoint >= 0x05D0u32 && codepoint <= 0x05EAu32)
+                    || (codepoint >= 0x05EFu32 && codepoint <= 0x05F2u32),
+            codepoint <= 0x08FFu32 ->
+                (codepoint >= 0x0610u32 && codepoint <= 0x061Au32) || (codepoint >= 0x0620u32 && codepoint <= 0x065Fu32) || (codepoint >= 0x066Eu32
+                    && codepoint <= 0x06D3u32) || (codepoint >= 0x06D5u32 && codepoint <= 0x06DCu32) || (codepoint >= 0x06DFu32 && codepoint <= 0x06E8u32)
+                    || (codepoint >= 0x06EAu32 && codepoint <= 0x06FCu32) || codepoint == 0x06FFu32 || (codepoint >= 0x0750u32 && codepoint <= 0x077Fu32)
+                    || (codepoint >= 0x08A0u32 && codepoint <= 0x08FFu32),
+            codepoint <= 0x0EFFu32 ->
+                (codepoint >= 0x0900u32 && codepoint <= 0x0963u32) || (codepoint >= 0x0971u32 && codepoint <= 0x0983u32) || (codepoint >= 0x0985u32
+                    && codepoint <= 0x09E3u32) || (codepoint >= 0x09F0u32 && codepoint <= 0x09F1u32) || (codepoint >= 0x0E01u32 && codepoint <= 0x0E3Au32)
+                    || (codepoint >= 0x0E40u32 && codepoint <= 0x0E4Eu32),
+            codepoint <= 0x1FFFu32 ->
+                (codepoint >= 0x10A0u32 && codepoint <= 0x10FFu32) || (codepoint >= 0x1100u32 && codepoint <= 0x11FFu32) || (codepoint >= 0x1E00u32
+                    && codepoint <= 0x1EFFu32) || (codepoint >= 0x1F00u32 && codepoint <= 0x1FFFu32),
+            codepoint <= 0x2FFFu32 ->
+                codepoint == 0x200Cu32 || codepoint == 0x200Du32 || codepoint == 0x203Fu32 || codepoint == 0x2040u32 || codepoint == 0x2054u32
+                    || codepoint == 0x2102u32 || codepoint == 0x2107u32 || (codepoint >= 0x210Au32 && codepoint <= 0x2113u32) || codepoint == 0x2115u32
+                    || (codepoint >= 0x2119u32 && codepoint <= 0x211Du32) || codepoint == 0x2124u32 || codepoint == 0x2126u32 || codepoint == 0x2128u32
+                    || (codepoint >= 0x212Au32 && codepoint <= 0x212Du32) || (codepoint >= 0x212Fu32 && codepoint <= 0x2139u32) || (codepoint >= 0x213Cu32
+                    && codepoint <= 0x213Fu32) || (codepoint >= 0x2145u32 && codepoint <= 0x2149u32) || codepoint == 0x214Eu32 || (codepoint >= 0x2160u32
+                    && codepoint <= 0x2188u32),
+            codepoint <= 0x31FFu32 ->
+                (codepoint >= 0x3005u32 && codepoint <= 0x3007u32) || (codepoint >= 0x3021u32 && codepoint <= 0x302Fu32) || (codepoint >= 0x3031u32
+                    && codepoint <= 0x3035u32) || (codepoint >= 0x3038u32 && codepoint <= 0x303Cu32) || (codepoint >= 0x3041u32 && codepoint <= 0x3096u32)
+                    || (codepoint >= 0x3099u32 && codepoint <= 0x309Au32) || (codepoint >= 0x309Du32 && codepoint <= 0x309Fu32) || (codepoint >= 0x30A1u32
+                    && codepoint <= 0x30FAu32) || (codepoint >= 0x30FCu32 && codepoint <= 0x30FFu32) || (codepoint >= 0x3105u32 && codepoint <= 0x312Fu32)
+                    || (codepoint >= 0x3131u32 && codepoint <= 0x318Eu32) || (codepoint >= 0x31A0u32 && codepoint <= 0x31BFu32) || (codepoint >= 0x31F0u32
+                    && codepoint <= 0x31FFu32),
+            codepoint <= 0x9FFFu32 -> (codepoint >= 0x3400u32 && codepoint <= 0x4DBFu32) || (codepoint >= 0x4E00u32 && codepoint <= 0x9FFFu32),
+            codepoint <= 0xD7AFu32 -> (codepoint >= 0xAC00u32 && codepoint <= 0xD7A3u32),
+            _ ->
+                (codepoint >= 0xF900u32 && codepoint <= 0xFAFFu32) || codepoint == 0xFE33u32 || codepoint == 0xFE34u32 || (codepoint >= 0xFE4Du32
+                    && codepoint <= 0xFE4Fu32) || (codepoint >= 0xFF21u32 && codepoint <= 0xFF3Au32) || codepoint == 0xFF3Fu32 || (codepoint >= 0xFF41u32
+                    && codepoint <= 0xFF5Au32) || (codepoint >= 0xFF66u32 && codepoint <= 0xFFBEu32) || (codepoint >= 0xFFC2u32 && codepoint <= 0xFFC7u32)
+                    || (codepoint >= 0xFFCAu32 && codepoint <= 0xFFCFu32) || (codepoint >= 0xFFD2u32 && codepoint <= 0xFFD7u32) || (codepoint >= 0xFFDAu32
+                    && codepoint <= 0xFFDCu32) || (codepoint >= 0x20000u32 && codepoint <= 0x2EBE0u32) || (codepoint >= 0x30000u32 && codepoint <= 0x323AFu32)
+        }
+    }
+}
+
+public machine unicode_fold_simple(
+    codepoint: u32
+) -> u32
+    reaches none
+{
+    let folded_value: u32 = match {
+        codepoint < 128u32 ->
+            match codepoint >= 65u32 && codepoint <= 90u32 {
+                true -> codepoint + 32u32,
+                false -> codepoint
+            },
+        codepoint <= 0x00FFu32 ->
+            match {
+                codepoint == 0x00B5u32 -> 0x03BCu32,
+                (codepoint >= 0x00C0u32 && codepoint <= 0x00D6u32) || (codepoint >= 0x00D8u32 && codepoint <= 0x00DEu32) -> codepoint + 32u32,
+                _ -> codepoint
+            },
+        codepoint <= 0x017Fu32 ->
+            match {
+                codepoint == 0x0178u32 -> 0x00FFu32,
+                codepoint == 0x017Fu32 -> 115u32,
+                (codepoint >= 0x0100u32 && codepoint <= 0x012Fu32 && (codepoint & 1u32) == 0u32) || (codepoint >= 0x0132u32 && codepoint <= 0x0137u32 && (codepoint & 1u32) == 0u32) || (codepoint >= 0x0139u32 && codepoint <= 0x0148u32 && (codepoint & 1u32) == 1u32) || (codepoint >= 0x014Au32 && codepoint <= 0x0177u32 && (codepoint & 1u32) == 0u32) || (codepoint >= 0x0179u32 && codepoint <= 0x017Eu32 && (codepoint & 1u32) == 1u32) ->
+                    codepoint + 1u32,
+                _ -> codepoint
+            },
+        codepoint >= 0x0370u32 && codepoint <= 0x03FFu32 -> fold_greek(codepoint),
+        codepoint >= 0x0400u32 && codepoint <= 0x052Fu32 -> fold_cyrillic(codepoint),
+        codepoint >= 0x0531u32 && codepoint <= 0x0556u32 -> codepoint + 48u32,
+        codepoint == 0x1E9Eu32 -> 0x00DFu32,
+        codepoint == 0x2126u32 -> 0x03C9u32,
+        codepoint == 0x212Au32 -> 107u32,
+        codepoint == 0x212Bu32 -> 0x00E5u32,
+        codepoint >= 0xFF21u32 && codepoint <= 0xFF3Au32 -> codepoint + 32u32,
+        _ -> codepoint
+    };
+    folded_value
+
+    machine fold_greek(
+        codepoint: u32
+    ) -> u32
+        requires codepoint >= 0x0370u32 && codepoint <= 0x03FFu32
+        reaches none
+    {
+        transition {
+            codepoint >= 0x0391u32 && codepoint <= 0x03A1u32 -> codepoint + 32u32,
+            codepoint >= 0x03A3u32 && codepoint <= 0x03ABu32 -> codepoint + 32u32,
+            codepoint == 0x03C2u32 -> 0x03C3u32,
+            codepoint == 0x0386u32 -> 0x03ACu32,
+            codepoint >= 0x0388u32 && codepoint <= 0x038Au32 -> codepoint + 37u32,
+            codepoint == 0x038Cu32 -> 0x03CCu32,
+            codepoint >= 0x038Eu32 && codepoint <= 0x038Fu32 -> codepoint + 63u32,
+            (codepoint >= 0x0370u32 && codepoint <= 0x0373u32 && (codepoint & 1u32) == 0u32) || codepoint == 0x0376u32 || (codepoint >= 0x03D8u32 && codepoint <= 0x03EFu32 && (codepoint & 1u32) == 0u32) || codepoint == 0x03F7u32 || codepoint == 0x03FAu32 ->
+                codepoint + 1u32,
+            codepoint == 0x037Fu32 -> 0x03F3u32,
+            codepoint == 0x03CFu32 -> 0x03D7u32,
+            codepoint == 0x03D0u32 -> 0x03B2u32,
+            codepoint == 0x03D1u32 -> 0x03B8u32,
+            codepoint == 0x03D5u32 -> 0x03C6u32,
+            codepoint == 0x03D6u32 -> 0x03C0u32,
+            codepoint == 0x03F0u32 -> 0x03BAu32,
+            codepoint == 0x03F1u32 -> 0x03C1u32,
+            codepoint == 0x03F4u32 -> 0x03B8u32,
+            codepoint == 0x03F5u32 -> 0x03B5u32,
+            codepoint == 0x03F9u32 -> 0x03F2u32,
+            codepoint >= 0x03FDu32 && codepoint <= 0x03FFu32 -> codepoint - 130u32,
+            _ -> codepoint
+        }
+    }
+
+    machine fold_cyrillic(
+        codepoint: u32
+    ) -> u32
+        requires codepoint >= 0x0400u32 && codepoint <= 0x052Fu32
+        reaches none
+    {
+        transition {
+            codepoint >= 0x0410u32 && codepoint <= 0x042Fu32 -> codepoint + 32u32,
+            codepoint >= 0x0400u32 && codepoint <= 0x040Fu32 -> codepoint + 80u32,
+            codepoint == 0x04C0u32 -> 0x04CFu32,
+            (codepoint >= 0x0460u32 && codepoint <= 0x0481u32 && (codepoint & 1u32) == 0u32) || (codepoint >= 0x048Au32 && codepoint <= 0x04BFu32 && (codepoint & 1u32) == 0u32) || (codepoint >= 0x04C1u32 && codepoint <= 0x04CEu32 && (codepoint & 1u32) == 1u32) || (codepoint >= 0x04D0u32 && codepoint <= 0x052Fu32 && (codepoint & 1u32) == 0u32) ->
+                codepoint + 1u32,
+            _ -> codepoint
+        }
+    }
+}
+
+machine fold_ascii_byte(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition byte >= 65u8 && byte <= 90u8 {
+        true -> byte + 32u8,
+        false -> byte
+    }
+}
+
+machine equal_ascii_fold(
+    left: @[u8],
+    right: @[u8],
+    offset: u64
+) -> bool8
+    requires left.length == right.length && offset <= left.length
+    reaches none
+    terminates by left.length - offset
+{
+    let bytes_match: bool8 = match offset < left.length {
+        true -> fold_ascii_byte(left[offset]) == fold_ascii_byte(right[offset]),
+        false -> true
+    };
+    transition {
+        offset == left.length -> true,
+        !bytes_match -> false,
+        _ -> equal_ascii_fold(left, right, offset + 1u64)
+    }
+}
+
+machine equal_utf8_fold(
+    left: @[u8],
+    right: @[u8],
+    left_offset: u64,
+    right_offset: u64
+) -> bool8
+    requires left_offset <= left.length && right_offset <= right.length
+    reaches none
+    terminates by left.length - left_offset
+{
+    let both_have_bytes: bool8 = left_offset < left.length && right_offset < right.length;
+    let left_codepoint: DecodedCodepoint = match both_have_bytes {
+        true -> decode_utf8(left, left_offset),
+        false -> DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false }
+    };
+    let right_codepoint: DecodedCodepoint = match both_have_bytes {
+        true -> decode_utf8(right, right_offset),
+        false -> DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false }
+    };
+    let widths_valid: bool8 = both_have_bytes && left_codepoint.width > 0u64 && right_codepoint.width > 0u64 && left_codepoint.width <= left.length - left_offset
+        && right_codepoint.width <= right.length - right_offset;
+    let matched: bool8 = match widths_valid {
+        true ->
+            match left_codepoint.valid && right_codepoint.valid {
+                true -> unicode_fold_simple(left_codepoint.codepoint) == unicode_fold_simple(right_codepoint.codepoint),
+                false -> !left_codepoint.valid && !right_codepoint.valid && left_codepoint.codepoint == right_codepoint.codepoint
+            },
+        false -> false
+    };
+    transition {
+        left_offset == left.length && right_offset == right.length -> true,
+        left_offset == left.length || right_offset == right.length -> false,
+        matched && left_codepoint.width > 0u64 && right_codepoint.width > 0u64 && left_codepoint.width <= left.length - left_offset && right_codepoint.width <= right.length - right_offset ->
+            equal_utf8_fold(left, right, left_offset + left_codepoint.width, right_offset + right_codepoint.width),
+        _ -> false
+    }
+}
+
+public machine bytes_equal_unicode_fold(
+    left: @[u8],
+    right: @[u8]
+) -> bool8
+    reaches none
+{
+    let result_value: bool8 = match left.length == right.length {
+        true ->
+            match is_pure_ascii(left) && is_pure_ascii(right) {
+                true -> equal_ascii_fold(left, right, 0u64),
+                false -> equal_utf8_fold(left, right, 0u64, 0u64)
+            },
+        false -> equal_utf8_fold(left, right, 0u64, 0u64)
+    };
+    result_value
+}
+
+machine fail_unicode_trap()
+    crashes? Trap
+{
+    crash Trap;
+}
+
+machine check_unicode(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail_unicode_trap()
+    }
+}
+
+machine fill_ascii_buffer(
+    buffer: @mutable [u8],
+    offset: u64
+)
+    requires offset <= buffer.length
+    reaches none
+    terminates by buffer.length - offset
+{
+    match offset < buffer.length {
+        true -> {
+            buffer[offset] = (32u64 + (offset % 95u64)) as u8;
+        },
+        false -> {}
+    };
+    transition offset < buffer.length {
+        true -> fill_ascii_buffer(buffer, offset + 1u64),
+        false -> {}
+    }
+}
+
+public machine test_unicode()
+    terminates?
+    crashes? Trap
+{
+    // Pure-ASCII detection across empty, short, 32-byte, 128-byte, and tail offsets.
+    check_unicode(is_pure_ascii(""));
+    check_unicode(is_pure_ascii("hello world 0123456789"));
+    mutable buffer: [u8; 200];
+    fill_ascii_buffer(@mutable buffer[..], 0u64);
+    check_unicode(is_pure_ascii(@buffer[..]));
+
+    let wide_supported: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    match wide_supported {
+        true -> {
+            check_unicode(is_pure_ascii_avx2(""));
+            check_unicode(is_pure_ascii_avx2(@buffer[..]));
+        },
+        false -> {}
+    };
+
+    let probe_offsets: [u64; 9] = [
+        0u64, 15u64, 16u64, 31u64, 32u64, 127u64, 128u64, 160u64, 199u64
+    ];
+    test_non_ascii_offsets(@mutable buffer[..], @probe_offsets[..], 0u64);
+
+    // UTF-8 forward and backward decoding (1, 2, 3, 4 bytes).
+    let ascii_slice: @[u8] = "A";
+    let decoded_1: DecodedCodepoint = decode_utf8(ascii_slice, 0u64);
+    check_unicode(decoded_1.valid && decoded_1.width == 1u64 && decoded_1.codepoint == 65u32);
+    let prev_1: DecodedCodepoint = decode_utf8_prev(ascii_slice, 1u64);
+    check_unicode(prev_1.valid && prev_1.width == 1u64 && prev_1.codepoint == 65u32);
+
+    // 2-byte: é (U+00E9 = 0xC3 0xA9)
+    let two_bytes: [u8; 2] = [0xC3u8, 0xA9u8];
+    let decoded_2: DecodedCodepoint = decode_utf8(@two_bytes[..], 0u64);
+    check_unicode(decoded_2.valid && decoded_2.width == 2u64 && decoded_2.codepoint == 0x00E9u32);
+    let prev_2: DecodedCodepoint = decode_utf8_prev(@two_bytes[..], 2u64);
+    check_unicode(prev_2.valid && prev_2.width == 2u64 && prev_2.codepoint == 0x00E9u32);
+
+    // 3-byte: 中 (U+4E2D = 0xE4 0xB8 0xAD)
+    let three_bytes: [u8; 3] = [0xE4u8, 0xB8u8, 0xADu8];
+    let decoded_3: DecodedCodepoint = decode_utf8(@three_bytes[..], 0u64);
+    check_unicode(decoded_3.valid && decoded_3.width == 3u64 && decoded_3.codepoint == 0x4E2Du32);
+    let prev_3: DecodedCodepoint = decode_utf8_prev(@three_bytes[..], 3u64);
+    check_unicode(prev_3.valid && prev_3.width == 3u64 && prev_3.codepoint == 0x4E2Du32);
+
+    // 4-byte: 😀 (U+1F600 = 0xF0 0x9F 0x98 0x80)
+    let four_bytes: [u8; 4] = [0xF0u8, 0x9Fu8, 0x98u8, 0x80u8];
+    let decoded_4: DecodedCodepoint = decode_utf8(@four_bytes[..], 0u64);
+    check_unicode(decoded_4.valid && decoded_4.width == 4u64 && decoded_4.codepoint == 0x1F600u32);
+    let prev_4: DecodedCodepoint = decode_utf8_prev(@four_bytes[..], 4u64);
+    check_unicode(prev_4.valid && prev_4.width == 4u64 && prev_4.codepoint == 0x1F600u32);
+
+    // Invalid UTF-8: overlong 2-byte, overlong 3-byte, surrogate U+D800, > U+10FFFF, orphan continuation.
+    let overlong_2: [u8; 2] = [0xC0u8, 0xAFu8];
+    let bad_overlong_2: DecodedCodepoint = decode_utf8(@overlong_2[..], 0u64);
+    check_unicode(!bad_overlong_2.valid && bad_overlong_2.width == 1u64 && bad_overlong_2.codepoint == 0xC0u32);
+
+    let overlong_3: [u8; 3] = [0xE0u8, 0x80u8, 0xAFu8];
+    let bad_overlong_3: DecodedCodepoint = decode_utf8(@overlong_3[..], 0u64);
+    check_unicode(!bad_overlong_3.valid && bad_overlong_3.width == 1u64);
+
+    let surrogate: [u8; 3] = [0xEDu8, 0xA0u8, 0x80u8];
+    let bad_surrogate: DecodedCodepoint = decode_utf8(@surrogate[..], 0u64);
+    check_unicode(!bad_surrogate.valid && bad_surrogate.width == 1u64);
+    let bad_surrogate_prev: DecodedCodepoint = decode_utf8_prev(@surrogate[..], 3u64);
+    check_unicode(!bad_surrogate_prev.valid && bad_surrogate_prev.width == 1u64);
+
+    let above_max: [u8; 4] = [0xF4u8, 0x90u8, 0x80u8, 0x80u8];
+    let bad_above: DecodedCodepoint = decode_utf8(@above_max[..], 0u64);
+    check_unicode(!bad_above.valid && bad_above.width == 1u64);
+
+    let orphan: [u8; 1] = [0x80u8];
+    let bad_orphan: DecodedCodepoint = decode_utf8(@orphan[..], 0u64);
+    check_unicode(!bad_orphan.valid && bad_orphan.width == 1u64 && bad_orphan.codepoint == 0x80u32);
+
+    // Unicode word classification.
+    check_unicode(unicode_is_word(65u32) && unicode_is_word(95u32) && unicode_is_word(57u32));
+    check_unicode(!unicode_is_word(32u32) && !unicode_is_word(33u32));
+    check_unicode(unicode_is_word(0x00E9u32)); // é
+    check_unicode(unicode_is_word(0x0416u32)); // Ж
+    check_unicode(unicode_is_word(0x03A9u32)); // Ω
+    check_unicode(unicode_is_word(0x4E2Du32)); // 中
+    check_unicode(unicode_is_word(0x3042u32)); // あ
+    check_unicode(!unicode_is_word(0x00D7u32)); // ×
+    check_unicode(!unicode_is_word(0x00F7u32)); // ÷
+
+    // Unicode whitespace & digits.
+    check_unicode(unicode_is_space(32u32) && unicode_is_space(9u32) && unicode_is_space(10u32));
+    check_unicode(unicode_is_space(0x00A0u32) && unicode_is_space(0x2003u32) && unicode_is_space(0x3000u32));
+    check_unicode(!unicode_is_space(65u32) && !unicode_is_space(0x00E9u32));
+    check_unicode(unicode_is_digit(48u32) && unicode_is_digit(0x0665u32) && unicode_is_digit(0xFF17u32));
+    check_unicode(!unicode_is_digit(65u32));
+
+    // Unicode simple case folding.
+    check_unicode(unicode_fold_simple(0x00C9u32) == 0x00E9u32); // É -> é
+    check_unicode(unicode_fold_simple(0x0416u32) == 0x0436u32); // Ж -> ж
+    check_unicode(unicode_fold_simple(0x03A9u32) == 0x03C9u32); // Ω -> ω
+    check_unicode(unicode_fold_simple(0x03A3u32) == 0x03C3u32); // Σ -> σ
+    check_unicode(unicode_fold_simple(0x03C2u32) == 0x03C3u32); // ς -> σ
+    check_unicode(unicode_fold_simple(0x212Au32) == 107u32); // K -> k
+    check_unicode(unicode_fold_simple(0x212Bu32) == 0x00E5u32); // Å -> å
+
+    // Unicode folded byte slice equality (including cross-width Kelvin <-> k).
+    check_unicode(bytes_equal_unicode_fold("Hello", "hello"));
+    check_unicode(bytes_equal_unicode_fold("caf\xC3\xA9", "CAF\xC3\x89"));
+    check_unicode(bytes_equal_unicode_fold("\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82", "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82"));
+    check_unicode(bytes_equal_unicode_fold("\xE2\x84\xAA", "k"));
+    check_unicode(!bytes_equal_unicode_fold("caf\xC3\xA9", "cafe"));
+
+    machine test_non_ascii_offsets(
+        buffer: @mutable [u8],
+        offsets: @[u64],
+        index: u64
+    )
+        requires index <= offsets.length
+        terminates by offsets.length - index
+        crashes? Trap
+    {
+        match index < offsets.length {
+            true -> {
+                let target_offset: u64 = offsets[index];
+                match target_offset < buffer.length {
+                    true -> {
+                        let saved: u8 = buffer[target_offset];
+                        buffer[target_offset] = 0x80u8;
+                        check_unicode(!is_pure_ascii(@buffer[..]));
+                        match !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2) {
+                            true -> {
+                                check_unicode(!is_pure_ascii_avx2(@buffer[..]));
+                            },
+                            false -> {}
+                        };
+                        buffer[target_offset] = saved;
+                        check_unicode(is_pure_ascii(@buffer[..]));
+                    },
+                    false -> {
+                        crash Trap;
+                    }
+                };
+            },
+            false -> {}
+        };
+        transition index < offsets.length {
+            true -> test_non_ascii_offsets(buffer, offsets, index + 1u64),
+            false -> {}
+        }
+    }
+}

@@ -1,0 +1,1414 @@
+// Buffered stdout/stderr formatter for `application/`: renders plain lines,
+// ANSI highlights, counts, paths, replacements, NDJSON events, and stats summaries.
+
+use source/foundation/types.omg;
+use source/subsystems/matching/regex.omg;
+use {system}/filesystem/filesystem.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+
+public machine write_version()
+    reaches |proc_auth|::StandardOutput
+{
+    |console|::Console::write_line("ogrep 0.1.0");
+}
+
+public machine write_error_line(
+    message: @[u8]
+)
+    reaches |proc_auth|::StandardError
+{
+    |stderr|::ErrorConsole::write("ogrep: ");
+    |stderr|::ErrorConsole::write_line(message);
+}
+
+public machine flush_buffer(
+    writer_pos: @mutable u64,
+    buffer: @mutable [u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let buffer_position: u64 = $writer_pos;
+    let result_value: bool8 = match {
+        buffer_position > buffer.length -> false,
+        buffer_position == 0u64 -> true,
+        _ -> {
+            match |console|::Console::write_stdout_bytes(@buffer[0u64..buffer_position]) {
+                |filesystem|::IoResult::Ok { count } -> {
+                    $writer_pos = 0u64;
+                    count == buffer_position
+                },
+                |filesystem|::IoResult::Error { kind } -> false
+            }
+        }
+    };
+    result_value
+}
+
+public data OutputWriter [copy] {
+    // Buffer state (paired with the caller's backing byte slice)
+    buffer_pos: u64; // Next free byte in backing buffer; invariant: buffer_pos <= buffer_cap <= buffer.length.
+    buffer_cap: u64; // Active buffer limit; 0 causes every non-empty append to fail closed.
+
+    // Formatting configuration (set once in new_writer)
+    use_color: bool8; // Emit ANSI SGR escapes around paths, line numbers, and matches.
+    show_filename: bool8; // Prefix each record with path + separator (disabled in heading mode).
+    show_line_number: bool8; // Prefix each record with 1-based line number + separator.
+    null_data: bool8; // Terminate records with NUL (0x00) instead of LF (0x0A).
+
+    // Run bookkeeping
+    had_output: bool8; // Set on the first buffered or direct write; triggers blank lines between headings.
+}
+
+public machine new_writer(
+    buffer_cap: u64,
+    use_color: bool8,
+    show_filename: bool8,
+    show_line_number: bool8,
+    null_data: bool8
+) -> OutputWriter
+    reaches none
+{
+    OutputWriter {
+        buffer_pos: 0u64,
+        buffer_cap: buffer_cap,
+        use_color: use_color,
+        show_filename: show_filename,
+        show_line_number: show_line_number,
+        null_data: null_data,
+        had_output: false
+    }
+}
+
+public machine resolve_use_color(
+    color_mode: |types|::ColorMode,
+    is_tty: bool8
+) -> bool8
+    reaches none
+{
+    transition color_mode {
+        |types|::ColorMode::Always -> true,
+        |types|::ColorMode::Never -> false,
+        |types|::ColorMode::Auto -> is_tty
+    }
+}
+
+// Quiet searches that found a match should pass false for had_error.
+public machine exit_code_for_result(
+    had_match: bool8,
+    had_error: bool8
+) -> i32
+    reaches none
+{
+    transition {
+        had_error -> 2,
+        had_match -> 0,
+        _ -> 1
+    }
+}
+
+// A failed write is terminal. A single oversized field bypasses the buffer
+// after draining earlier fields, even when the caller uses a tiny buffer.
+public machine append_bytes(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    bytes: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let buffer_position: u64 = writer.buffer_pos;
+    let buffer_capacity: u64 = writer.buffer_cap;
+    let result_value: bool8 = match {
+        buffer_capacity > buffer.length || buffer_position > buffer_capacity -> false,
+        bytes.length == 0u64 -> true,
+        buffer_capacity == 0u64 -> false,
+        bytes.length <= buffer_capacity - buffer_position -> store(writer, buffer, bytes, buffer_position),
+        !flush_buffer(@mutable writer.buffer_pos, buffer) -> false,
+        bytes.length <= buffer_capacity -> store(writer, buffer, bytes, 0u64),
+        _ -> {
+            match |console|::Console::write_stdout_bytes(bytes) {
+                |filesystem|::IoResult::Ok { count } -> {
+                    writer.had_output = true;
+                    count == bytes.length
+                },
+                |filesystem|::IoResult::Error { kind } -> false
+            }
+        }
+    };
+    result_value
+
+    machine store(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        bytes: @[u8],
+        buffer_position: u64
+    ) -> bool8
+        reaches none
+    {
+        let stored: bool8 = match buffer_position <= buffer.length && bytes.length <= buffer.length - buffer_position && |slice|::copy_bytes_range(
+                bytes,
+                buffer,
+                0u64,
+                buffer_position,
+                bytes.length
+            ) {
+            true -> {
+                writer.buffer_pos = buffer_position + bytes.length;
+                writer.had_output = true;
+                true
+            },
+            false -> false
+        };
+        stored
+    }
+}
+
+public machine append_byte(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    byte: u8
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let buffer_position: u64 = writer.buffer_pos;
+    let result_value: bool8 = match buffer_position < writer.buffer_cap && writer.buffer_cap <= buffer.length {
+        true -> {
+            buffer[buffer_position] = byte;
+            writer.buffer_pos = buffer_position + 1u64;
+            writer.had_output = true;
+            true
+        },
+        false -> {
+            let single: [u8; 1] = [byte];
+            append_bytes(writer, buffer, @single[..])
+        }
+    };
+    result_value
+}
+
+public machine append_u64_decimal(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    value: u64
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    mutable digits: [u8; 20];
+    let start: u64 = encode(@mutable digits[..], 20u64, value);
+    transition start <= 20u64 {
+        true -> append_bytes(writer, buffer, @digits[start..20u64]),
+        false -> false
+    }
+
+    machine encode(
+        digits: @mutable [u8],
+        end: u64,
+        value: u64
+    ) -> u64
+        requires end > 0u64, end <= digits.length
+        terminates by end
+        reaches none
+    {
+        let index: u64 = end - 1u64;
+        digits[index] = (48u64 + value % 10u64) as u8;
+        transition value >= 10u64 && index > 0u64 {
+            true -> encode(digits, index, value / 10u64),
+            false -> index
+        }
+    }
+}
+
+machine style(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    code: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    !writer.use_color || append_bytes(writer, buffer, code)
+}
+
+machine styled(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    code: @[u8],
+    text: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    style(writer, buffer, code) && append_bytes(writer, buffer, text) && style(writer, buffer, "\x1b[0m")
+}
+
+machine path_prefix(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    separator: u8
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    !writer.show_filename || (styled(writer, buffer, "\x1b[35m", path) && append_byte(writer, buffer, separator))
+}
+
+machine prefix(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    line_number: u64,
+    separator: u8
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let result_value: bool8 = match {
+        !path_prefix(writer, buffer, path, separator) -> false,
+        !writer.show_line_number -> true,
+        _ ->
+            style(writer, buffer, "\x1b[32m") && append_u64_decimal(writer, buffer, line_number) && style(writer, buffer, "\x1b[0m") && append_byte(
+                writer,
+                buffer,
+                separator
+            )
+    };
+    result_value
+}
+
+machine end_record(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    transition writer.null_data {
+        true -> append_byte(writer, buffer, 0u8),
+        false -> append_byte(writer, buffer, 10u8)
+    }
+}
+
+// Accept raw records or lines with the delimiter already removed.
+// Match ripgrep's default behavior: preserve trailing CR unless null_data.
+machine content_length(
+    line: @[u8],
+    null_data: bool8
+) -> u64
+    reaches none
+{
+    let length: u64 = line.length;
+    transition {
+        length == 0u64 -> 0u64,
+        null_data && line[length - 1u64] == 0u8 -> length - 1u64,
+        null_data -> length,
+        line[length - 1u64] == 10u8 -> length - 1u64,
+        _ -> length
+    }
+}
+
+// Highlight offsets are half-open and relative to line. An empty span
+// suppresses highlighting (for example on inverted matches).
+public machine format_match_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    line_number: u64,
+    line: @[u8],
+    highlight: |types|::MatchSpan
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let length: u64 = content_length(line, writer.null_data);
+    let start: u64 = highlight.start;
+    let end: u64 = highlight.end;
+    let buffer_position: u64 = writer.buffer_pos;
+    let newline: u64 = buffer_position +| length;
+    let result_value: bool8 = match {
+        length > line.length -> false,
+        // A strict bound reserves the LF and rejects a saturated sum.
+        // Leave flushes and oversized records to the general writer below.
+        !writer.use_color && !writer.show_filename && !writer.show_line_number && !writer.null_data && newline < writer.buffer_cap && writer.buffer_cap <= buffer.length -> {
+            match |slice|::copy_bytes_range(line, buffer, 0u64, buffer_position, length) {
+                true -> {
+                    buffer[newline] = 10u8;
+                    writer.buffer_pos = newline +% 1u64;
+                    writer.had_output = true;
+                    true
+                },
+                false -> false
+            }
+        },
+        !writer.use_color && !writer.show_line_number && !writer.null_data && writer.show_filename ->
+            format_fast_path_line(writer, buffer, path, @line[0u64..length]),
+        !writer.use_color && writer.show_line_number && !writer.null_data && !writer.show_filename ->
+            format_fast_numbered_line(writer, buffer, line_number, @line[0u64..length]),
+        !prefix(writer, buffer, path, line_number, 58u8) -> false,
+        writer.use_color && start < end && end <= length ->
+            append_bytes(writer, buffer, @line[0u64..start]) && styled(writer, buffer, "\x1b[1;31m", @line[start..end]) && append_bytes(
+                writer,
+                buffer,
+                @line[end..length]
+            ) && end_record(writer, buffer),
+        _ -> append_bytes(writer, buffer, @line[0u64..length]) && end_record(writer, buffer)
+    };
+    result_value
+
+    machine format_fast_numbered_line(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        line_number: u64,
+        text: @[u8]
+    ) -> bool8
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable digits: [u8; 20];
+        let digit_start: u64 = encode_u64_digits(@mutable digits[..], 20u64, line_number);
+        let digit_length: u64 = 20u64 -| digit_start;
+        let text_length: u64 = text.length;
+        let needed: u64 = digit_length +| text_length +| 2u64;
+        let buffer_capacity: u64 = writer.buffer_cap;
+        let fast_written: bool8 = match {
+            digit_start > 20u64 || buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 18446744073709551593u64 -> false,
+            needed <= buffer_capacity - writer.buffer_pos ->
+                write_numbered_contiguous(writer, buffer, @digits[digit_start..20u64], text, writer.buffer_pos, needed),
+            needed <= buffer_capacity -> {
+                match flush_buffer(@mutable writer.buffer_pos, buffer) {
+                    true -> write_numbered_contiguous(writer, buffer, @digits[digit_start..20u64], text, 0u64, needed),
+                    false -> false
+                }
+            },
+            _ ->
+                append_bytes(writer, buffer, @digits[digit_start..20u64]) && append_byte(writer, buffer, 58u8) && append_bytes(writer, buffer, text)
+                    && append_byte(writer, buffer, 10u8)
+        };
+        fast_written
+
+        machine encode_u64_digits(
+            digits: @mutable [u8],
+            end: u64,
+            value: u64
+        ) -> u64
+            requires end > 0u64, end <= digits.length
+            terminates by end
+            reaches none
+        {
+            let index: u64 = end - 1u64;
+            digits[index] = (48u64 + value % 10u64) as u8;
+            transition value >= 10u64 && index > 0u64 {
+                true -> encode_u64_digits(digits, index, value / 10u64),
+                false -> index
+            }
+        }
+
+        machine write_numbered_contiguous(
+            writer: @mutable OutputWriter,
+            buffer: @mutable [u8],
+            digit_bytes: @[u8],
+            text: @[u8],
+            buffer_position: u64,
+            needed: u64
+        ) -> bool8
+            reaches none
+        {
+            let digit_length: u64 = digit_bytes.length;
+            let text_length: u64 = text.length;
+            let written: bool8 = match buffer_position <= buffer.length && needed <= buffer.length - buffer_position && digit_length +| text_length +| 2u64 == needed
+                    && digit_length < needed && text_length <= needed -| digit_length -| 2u64 {
+                false -> false,
+                true -> {
+                    let colon_position: u64 = buffer_position +| digit_length;
+                    let text_position: u64 = colon_position +| 1u64;
+                    let newline_position: u64 = text_position +| text_length;
+                    match colon_position < buffer.length && text_position <= buffer.length && newline_position < buffer.length && |slice|::copy_bytes_range(
+                            digit_bytes,
+                            buffer,
+                            0u64,
+                            buffer_position,
+                            digit_length
+                        ) && |slice|::copy_bytes_range(text, buffer, 0u64, text_position, text_length) {
+                        false -> false,
+                        true -> {
+                            buffer[colon_position] = 58u8;
+                            buffer[newline_position] = 10u8;
+                            writer.buffer_pos = buffer_position +| needed;
+                            writer.had_output = true;
+                            true
+                        }
+                    }
+                }
+            };
+            written
+        }
+    }
+
+    machine format_fast_path_line(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        path: @[u8],
+        text: @[u8]
+    ) -> bool8
+        reaches |proc_auth|::StandardOutput
+    {
+        let buffer_capacity: u64 = writer.buffer_cap;
+        let path_length: u64 = path.length;
+        let text_length: u64 = text.length;
+        let needed: u64 = path_length +| text_length +| 2u64;
+        let fast_written: bool8 = match {
+            buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 18446744073709551613u64 || path_length > 18446744073709551613u64 - text_length ->
+                false,
+            needed <= buffer_capacity - writer.buffer_pos -> write_contiguous(writer, buffer, path, text, writer.buffer_pos, needed),
+            needed <= buffer_capacity -> {
+                match flush_buffer(@mutable writer.buffer_pos, buffer) {
+                    true -> write_contiguous(writer, buffer, path, text, 0u64, needed),
+                    false -> false
+                }
+            },
+            _ ->
+                append_bytes(writer, buffer, path) && append_byte(writer, buffer, 58u8) && append_bytes(writer, buffer, text) && append_byte(
+                    writer,
+                    buffer,
+                    10u8
+                )
+        };
+        fast_written
+    }
+
+    machine write_contiguous(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        path: @[u8],
+        text: @[u8],
+        buffer_position: u64,
+        needed: u64
+    ) -> bool8
+        reaches none
+    {
+        let path_length: u64 = path.length;
+        let text_length: u64 = text.length;
+        let written: bool8 = match buffer_position <= buffer.length && needed <= buffer.length - buffer_position && path_length +| text_length +| 2u64 == needed
+                && path_length < needed && text_length <= needed -| path_length -| 2u64 {
+            false -> false,
+            true -> {
+                let colon_position: u64 = buffer_position +| path_length;
+                let text_position: u64 = colon_position +| 1u64;
+                let newline_position: u64 = text_position +| text_length;
+                match colon_position < buffer.length && text_position <= buffer.length && newline_position < buffer.length && |slice|::copy_bytes_range(
+                        path,
+                        buffer,
+                        0u64,
+                        buffer_position,
+                        path_length
+                    ) && |slice|::copy_bytes_range(text, buffer, 0u64, text_position, text_length) {
+                    false -> false,
+                    true -> {
+                        buffer[colon_position] = 58u8;
+                        buffer[newline_position] = 10u8;
+                        writer.buffer_pos = buffer_position +| needed;
+                        writer.had_output = true;
+                        true
+                    }
+                }
+            }
+        };
+        written
+    }
+}
+
+public machine format_context_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    line_number: u64,
+    line: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let length: u64 = content_length(line, writer.null_data);
+    length <= line.length && prefix(writer, buffer, path, line_number, 45u8) && append_bytes(writer, buffer, @line[0u64..length]) && end_record(writer, buffer)
+}
+
+public machine format_context_separator(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    append_bytes(writer, buffer, "--\n")
+}
+
+public machine format_only_matching(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    line_number: u64,
+    matched: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    prefix(writer, buffer, path, line_number, 58u8) && styled(writer, buffer, "\x1b[1;31m", matched) && end_record(writer, buffer)
+}
+
+public machine format_count_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    count: u64
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    path_prefix(writer, buffer, path, 58u8) && append_u64_decimal(writer, buffer, count) && end_record(writer, buffer)
+}
+
+public machine format_filename_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    styled(writer, buffer, "\x1b[35m", path) && append_byte(writer, buffer, 10u8)
+}
+
+public machine format_heading_path(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    separate: bool8
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    (!separate || append_byte(writer, buffer, 10)) && format_filename_line(writer, buffer, path)
+}
+
+public data LinePrefix [copy] {
+    line_number: u64;
+    column: u64;
+    offset: u64;
+    show_column: bool8;
+    show_offset: bool8;
+    context: bool8;
+    only_matches: bool8;
+}
+
+machine extended_prefix(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    fields: LinePrefix
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let separator: u8 = match fields.context {
+        true -> 45,
+        false -> 58
+    };
+    prefix(writer, buffer, path, fields.line_number, separator) && (fields.context || !fields.show_column || (append_u64_decimal(writer, buffer, fields.column)
+        && append_byte(writer, buffer, separator))) && (!fields.show_offset || (append_u64_decimal(writer, buffer, fields.offset) && append_byte(
+        writer,
+        buffer,
+        separator
+    )))
+}
+
+public machine format_match_line_extended(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    fields: LinePrefix,
+    line: @[u8],
+    spans: @[|types|::MatchSpan]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    format_block_line(writer, buffer, path, fields, line, spans, 0)
+}
+
+// Each span is relative to the full block. Clip it to this row without
+// allocating separate span lists for individual lines of a large match.
+public machine format_block_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    fields: LinePrefix,
+    line: @[u8],
+    spans: @[|types|::MatchSpan],
+    relative_start: u64
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    extended_prefix(writer, buffer, path, fields) && highlights(writer, buffer, line, spans, relative_start, 0, 0) && end_record(writer, buffer)
+
+    machine highlights(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        line: @[u8],
+        spans: @[|types|::MatchSpan],
+        relative_start: u64,
+        index: u64,
+        cursor: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let has_span: bool8 = cursor <= line.length && writer.use_color && index < spans.length && spans[index].start -| relative_start < line.length;
+        let start: u64 = match cursor <= line.length && writer.use_color && index < spans.length && spans[index].start -| relative_start < line.length {
+            true -> spans[index].start -| relative_start,
+            false -> 0u64
+        };
+        let limit: u64 = match cursor <= line.length && writer.use_color && index < spans.length && spans[index].start -| relative_start < line.length {
+            true -> spans[index].end -| relative_start,
+            false -> 0u64
+        };
+        let end: u64 = match limit <= line.length {
+            true -> limit,
+            false -> line.length
+        };
+        let chunk_written: bool8 = match has_span && cursor <= start && start < end && end <= line.length {
+            false -> true,
+            true -> append_bytes(writer, buffer, @line[cursor..start]) && styled(writer, buffer, "\x1b[1;31m", @line[start..end])
+        };
+        transition {
+            cursor > line.length -> false,
+            !writer.use_color || index >= spans.length || spans[index].start -| relative_start >= line.length ->
+                append_bytes(writer, buffer, @line[cursor..line.length]),
+            start > end || end > line.length || start < cursor -> false,
+            start == end -> highlights(writer, buffer, line, spans, relative_start, index + 1, cursor),
+            !chunk_written -> false,
+            _ -> highlights(writer, buffer, line, spans, relative_start, index + 1, end)
+        }
+    }
+}
+
+// Expanded matches can span multiple lines. Delay a continuation prefix
+// until the next byte arrives so a final LF never produces a phantom row.
+data ReplacementState {
+    fields: LinePrefix;
+    next_offset: u64;
+    pending_prefix: bool8;
+}
+
+machine replacement_fragment(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    state: @mutable ReplacementState,
+    bytes: @[u8],
+    highlight: bool8,
+    start: u64
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let prefix_ok: bool8 = match start < bytes.length {
+        false -> true,
+        true -> !state.pending_prefix || extended_prefix(writer, buffer, path, state.fields)
+    };
+    let delimiter: u8 = match writer.null_data {
+        true -> 0,
+        false -> 10
+    };
+    let end: u64 = match start < bytes.length && prefix_ok {
+        false -> start,
+        true -> find_end(bytes, delimiter, start)
+    };
+    let fragment_written: bool8 = match start < bytes.length && prefix_ok && end >= start && end <= bytes.length {
+        false -> false,
+        true ->
+            match {
+                end > start && highlight && !styled(writer, buffer, "\x1b[1;31m", @bytes[start..end]) -> false,
+                !highlight && !append_bytes(writer, buffer, @bytes[start..end]) -> false,
+                end == bytes.length -> {
+                    state.next_offset = state.next_offset +| (end - start);
+                    state.pending_prefix = false;
+                    true
+                },
+                !end_record(writer, buffer) -> false,
+                _ -> {
+                    state.next_offset = state.next_offset +| (end - start) +| 1;
+                    state.fields.line_number = state.fields.line_number +| 1;
+                    match !state.fields.only_matches {
+                        true -> {
+                            state.fields.offset = state.next_offset;
+                        },
+                        false -> {}
+                    };
+                    state.pending_prefix = true;
+                    true
+                }
+            }
+    };
+    transition {
+        start >= bytes.length -> true,
+        !prefix_ok || end < start || end > bytes.length || !fragment_written -> false,
+        end == bytes.length -> true,
+        _ -> replacement_fragment(writer, buffer, path, state, bytes, highlight, end + 1)
+    }
+
+    machine find_end(
+        bytes: @[u8],
+        delimiter: u8,
+        index: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        transition index < bytes.length && bytes[index] != delimiter {
+            true -> find_end(bytes, delimiter, index + 1),
+            false -> (index)
+        }
+    }
+}
+
+machine append_replacement(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    state: @mutable ReplacementState,
+    template: @[u8],
+    matched: @[u8]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    // expand_replacement fills the destination on overflow. Never publish
+    // that ambiguous prefix. Stream whole tokens instead for large matches.
+    mutable expanded: [u8; 1024];
+    let count: u64 = |regex|::expand_replacement(template, matched, @mutable expanded[..]);
+    transition count < 1024 {
+        true -> replacement_fragment(writer, buffer, path, state, @expanded[0..count], true, 0),
+        false -> stream(writer, buffer, path, state, template, matched, 0)
+    }
+
+    machine stream(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        path: @[u8],
+        state: @mutable ReplacementState,
+        template: @[u8],
+        matched: @[u8],
+        index: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let width: u64 = match index < template.length {
+            false -> 0u64,
+            true -> |regex|::replacement_width(template, index)
+        };
+        let escaped: bool8 = index < template.length && template[index] == 36 && index + 1 < template.length && template[index + 1] == 36;
+        let end: u64 = match index < template.length {
+            false -> index,
+            true -> literal_end(template, index + 1)
+        };
+        let chunk_written: bool8 = match index < template.length {
+            false -> false,
+            true ->
+                match {
+                    width > 0 -> replacement_fragment(writer, buffer, path, state, matched, true, 0),
+                    index > end || end > template.length -> false,
+                    _ -> replacement_fragment(writer, buffer, path, state, @template[index..end], true, 0)
+                }
+        };
+        transition {
+            index >= template.length -> true,
+            !chunk_written -> false,
+            width > 0 -> stream(writer, buffer, path, state, template, matched, index +| width),
+            index > end || end > template.length -> false,
+            escaped -> stream(writer, buffer, path, state, template, matched, end +| 1),
+            _ -> stream(writer, buffer, path, state, template, matched, end)
+        }
+
+        machine literal_end(
+            template: @[u8],
+            index: u64
+        ) -> u64
+            terminates?
+            reaches none
+        {
+            transition index < template.length && template[index] != 36 {
+                true -> literal_end(template, index + 1),
+                false -> (index)
+            }
+        }
+    }
+}
+
+public machine format_replaced_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    fields: LinePrefix,
+    line: @[u8],
+    spans: @[|types|::MatchSpan],
+    template: @[u8]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    mutable state: ReplacementState = ReplacementState {
+        fields: fields,
+        next_offset: fields.offset,
+        pending_prefix: false
+    };
+    let delimiter: u8 = match writer.null_data {
+        true -> 0,
+        false -> 10
+    };
+    let includes_delimiter: bool8 = line.length > 0 && line[line.length - 1] == delimiter;
+    extended_prefix(writer, buffer, path, fields) && visit(writer, buffer, path, @mutable state, line, spans, template, 0, 0) && ((state.pending_prefix
+        && (includes_delimiter || fields.only_matches)) || end_record(writer, buffer))
+
+    machine visit(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        path: @[u8],
+        state: @mutable ReplacementState,
+        line: @[u8],
+        spans: @[|types|::MatchSpan],
+        template: @[u8],
+        index: u64,
+        cursor: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let start: u64 = match cursor <= line.length && index < spans.length {
+            true -> spans[index].start,
+            false -> 0u64
+        };
+        let end: u64 = match cursor <= line.length && index < spans.length {
+            true -> spans[index].end,
+            false -> 0u64
+        };
+        let step_written: bool8 = match cursor <= line.length && index < spans.length && cursor <= start && start <= line.length && start <= end
+                && end <= line.length {
+            false -> false,
+            true ->
+                replacement_fragment(writer, buffer, path, state, @line[cursor..start], false, 0) && append_replacement(
+                    writer,
+                    buffer,
+                    path,
+                    state,
+                    template,
+                    @line[start..end]
+                )
+        };
+        transition {
+            cursor > line.length -> false,
+            index >= spans.length -> replacement_fragment(writer, buffer, path, state, line, false, cursor),
+            !step_written -> false,
+            _ -> visit(writer, buffer, path, state, line, spans, template, index + 1, end)
+        }
+    }
+}
+
+// JSON strings preserve valid UTF-8 and replace malformed bytes. In
+// particular, an escaped submatch may bisect a multibyte scalar in a line.
+machine utf8_width(
+    bytes: @[u8],
+    index: u64
+) -> u64
+    reaches none
+{
+    let width_value: u64 = match index >= bytes.length {
+        true -> 0,
+        false -> {
+            let first: u8 = bytes[index];
+            match {
+                first < 128 -> 1,
+                first < 194 || first > 244 -> 0,
+                _ -> {
+                    let second: u8 = octet(bytes, index + 1);
+                    match {
+                        !continuation(second) -> 0,
+                        first < 224 -> 2,
+                        // Reject overlong encodings and UTF-16 surrogates.
+                        first == 224 && second < 160 || first == 237 && second >= 160 -> 0,
+                        !continuation(octet(bytes, index +| 2)) -> 0,
+                        first < 240 -> 3,
+                        // The largest scalar is U+10FFFF.
+                        first == 240 && second < 144 || first == 244 && second >= 144 -> 0,
+                        !continuation(octet(bytes, index +| 3)) -> 0,
+                        _ -> 4
+                    }
+                }
+            }
+        }
+    };
+    width_value
+
+    // NUL cannot be a continuation byte, including on truncated input.
+    machine octet(
+        bytes: @[u8],
+        index: u64
+    ) -> u8
+        reaches none
+    {
+        transition index < bytes.length {
+            true -> (bytes[index]),
+            false -> 0
+        }
+    }
+
+    machine continuation(
+        byte: u8
+    ) -> bool8
+        reaches none
+    {
+        byte >= 128 && byte < 192
+    }
+}
+
+machine json_escape_byte(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    byte: u8
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let result_value: bool8 = match byte {
+        34 -> append_bytes(writer, buffer, "\\\""),
+        92 -> append_bytes(writer, buffer, "\\\\"),
+        10 -> append_bytes(writer, buffer, "\\n"),
+        13 -> append_bytes(writer, buffer, "\\r"),
+        9 -> append_bytes(writer, buffer, "\\t"),
+        8 -> append_bytes(writer, buffer, "\\b"),
+        12 -> append_bytes(writer, buffer, "\\f"),
+        _ ->
+            match byte < 32 {
+                true ->
+                    append_bytes(writer, buffer, "\\u00") && append_byte(writer, buffer, hex_digit(byte >> 4)) && append_byte(
+                        writer,
+                        buffer,
+                        hex_digit(byte & 15)
+                    ),
+                false -> append_bytes(writer, buffer, "\\ufffd")
+            }
+    };
+    result_value
+
+    machine hex_digit(
+        value: u8
+    ) -> u8
+        reaches none
+    {
+        transition value < 10 {
+            true -> 48 + value,
+            false -> 55 + (value & 15)
+        }
+    }
+}
+
+// Append bytes between quotes, copying unescaped runs in a single write.
+public machine append_json_escaped_bytes(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    bytes: @[u8]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    append_run(writer, buffer, bytes, 0, 0)
+
+    machine append_run(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        bytes: @[u8],
+        start: u64,
+        index: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let byte: u8 = match start <= index && index < bytes.length {
+            true -> bytes[index],
+            false -> 0u8
+        };
+        let width: u64 = match start <= index && index < bytes.length {
+            false -> 0u64,
+            true ->
+                match {
+                    byte < 32 || byte == 34 || byte == 92 -> 0,
+                    byte < 128 -> 1,
+                    _ -> utf8_width(bytes, index)
+                }
+        };
+        let escaped_written: bool8 = match start <= index && index < bytes.length && width == 0 {
+            false -> true,
+            true -> append_bytes(writer, buffer, @bytes[start..index]) && json_escape_byte(writer, buffer, byte)
+        };
+        transition {
+            index > bytes.length || start > index -> false,
+            index == bytes.length -> append_bytes(writer, buffer, @bytes[start..index]),
+            width > 0 -> append_run(writer, buffer, bytes, start, index +| width),
+            !escaped_written -> false,
+            _ -> append_run(writer, buffer, bytes, index + 1, index + 1)
+        }
+    }
+}
+
+machine json_text(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    bytes: @[u8]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    append_bytes(writer, buffer, "{\"text\":\"") && append_json_escaped_bytes(writer, buffer, bytes) && append_bytes(writer, buffer, "\"}")
+}
+
+machine json_header(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    event: @[u8]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    append_bytes(writer, buffer, "{\"type\":\"") && append_bytes(writer, buffer, event) && append_bytes(writer, buffer, "\",\"data\":{\"path\":")
+        && json_text(writer, buffer, path)
+}
+
+public machine format_json_begin(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    json_header(writer, buffer, path, "begin") && append_bytes(writer, buffer, "}}\n")
+}
+
+machine json_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    event: @[u8],
+    line_number: u64,
+    offset: u64,
+    raw_line: @[u8]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    json_header(writer, buffer, path, event) && append_bytes(writer, buffer, ",\"lines\":") && json_text(writer, buffer, raw_line) && append_bytes(
+        writer,
+        buffer,
+        ",\"line_number\":"
+    ) && append_u64_decimal(writer, buffer, line_number) && append_bytes(writer, buffer, ",\"absolute_offset\":") && append_u64_decimal(writer, buffer, offset)
+        && append_bytes(writer, buffer, ",\"submatches\":[")
+}
+
+public machine format_json_context(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    line_number: u64,
+    offset: u64,
+    raw_line: @[u8]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    json_line(writer, buffer, path, "context", line_number, offset, raw_line) && append_bytes(writer, buffer, "]}}\n")
+}
+
+public machine format_json_match(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    line_number: u64,
+    offset: u64,
+    raw_line: @[u8],
+    spans: @[|types|::MatchSpan]
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    json_line(writer, buffer, path, "match", line_number, offset, raw_line) && submatches(writer, buffer, raw_line, spans, 0, 0) && append_bytes(
+        writer,
+        buffer,
+        "]}}\n"
+    )
+
+    machine submatches(
+        writer: @mutable OutputWriter,
+        buffer: @mutable [u8],
+        raw_line: @[u8],
+        spans: @[|types|::MatchSpan],
+        index: u64,
+        previous_end: u64
+    ) -> bool8
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let start: u64 = match index < spans.length {
+            true -> spans[index].start,
+            false -> 0u64
+        };
+        let end: u64 = match index < spans.length {
+            true -> spans[index].end,
+            false -> 0u64
+        };
+        let item_written: bool8 = match index < spans.length && start >= previous_end && start <= end && end <= raw_line.length {
+            false -> false,
+            true ->
+                (index == 0 || append_byte(writer, buffer, 44)) && append_bytes(writer, buffer, "{\"match\":") && json_text(
+                    writer,
+                    buffer,
+                    @raw_line[start..end]
+                ) && append_bytes(writer, buffer, ",\"start\":") && append_u64_decimal(writer, buffer, start) && append_bytes(writer, buffer, ",\"end\":")
+                    && append_u64_decimal(writer, buffer, end) && append_byte(writer, buffer, 125)
+        };
+        transition {
+            index >= spans.length -> true,
+            !item_written -> false,
+            _ -> submatches(writer, buffer, raw_line, spans, index + 1, end)
+        }
+    }
+}
+
+machine json_stats(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    stats: @|types|::FileSearchStats
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    append_bytes(writer, buffer, "\"bytes_searched\":") && append_u64_decimal(writer, buffer, stats.bytes_searched) && append_bytes(
+        writer,
+        buffer,
+        ",\"matched_lines\":"
+    ) && append_u64_decimal(writer, buffer, stats.lines_matched) && append_bytes(writer, buffer, ",\"matches\":") && append_u64_decimal(
+        writer,
+        buffer,
+        stats.matches_found
+    ) && append_bytes(writer, buffer, "}}}\n")
+}
+
+public machine format_json_end(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    stats: @|types|::FileSearchStats
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    json_header(writer, buffer, path, "end") && append_bytes(writer, buffer, ",\"stats\":{") && json_stats(writer, buffer, stats)
+}
+
+public machine format_json_summary(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    stats: @|types|::FileSearchStats
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    append_bytes(writer, buffer, "{\"type\":\"summary\",\"data\":{\"stats\":{\"searches\":") && append_u64_decimal(writer, buffer, stats.files_searched)
+        && append_bytes(writer, buffer, ",\"searches_with_match\":") && append_u64_decimal(writer, buffer, stats.files_matched) && append_byte(
+        writer,
+        buffer,
+        44
+    ) && json_stats(writer, buffer, stats)
+}
+
+public machine format_stats_summary(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    stats: @|types|::FileSearchStats
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    append_byte(writer, buffer, 10) && append_u64_decimal(writer, buffer, stats.matches_found) && append_bytes(writer, buffer, " matches\n") && append_u64_decimal(
+        writer,
+        buffer,
+        stats.lines_matched
+    ) && append_bytes(writer, buffer, " matched lines\n") && append_u64_decimal(writer, buffer, stats.files_matched) && append_bytes(
+        writer,
+        buffer,
+        " files contained matches\n"
+    ) && append_u64_decimal(writer, buffer, stats.files_searched) && append_bytes(writer, buffer, " files searched\n") && append_u64_decimal(
+        writer,
+        buffer,
+        stats.bytes_searched
+    ) && append_bytes(writer, buffer, " bytes searched\n")
+}
+
+machine check_output(
+    condition: bool8
+)
+    crashes? Trap
+{
+    match condition {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+machine expect_bytes(
+    writer: @OutputWriter,
+    buffer: @[u8],
+    expected: @[u8]
+)
+    crashes? Trap
+{
+    let buffer_position: u64 = writer.buffer_pos;
+    check_output(writer.had_output && buffer_position <= buffer.length && |slice|::bytes_equal(@buffer[0u64..buffer_position], expected));
+}
+
+machine test_extended_output()
+    terminates?
+    crashes? Trap
+{
+    mutable writer: OutputWriter = new_writer(1024, false, true, true, false);
+    mutable buffer: [u8; 1024];
+    let fields: LinePrefix = LinePrefix {
+        line_number: 7,
+        column: 2,
+        offset: 14,
+        show_column: true,
+        show_offset: true,
+        context: false,
+        only_matches: false
+    };
+    let spans: [|types|::MatchSpan; 2] = [
+        |types|::MatchSpan { start: 1, end: 3 },
+        |types|::MatchSpan { start: 4, end: 6 }
+    ];
+    check_output(format_match_line_extended(@mutable writer, @mutable buffer[..], "p", fields, "axy.xy", @spans[..]));
+    check_output(format_replaced_line(@mutable writer, @mutable buffer[..], "p", fields, "axy.xy", @spans[..], "<$0:${0}:$&:$$>"));
+    expect_bytes(@writer, @buffer[..], "p:7:2:14:axy.xy\np:7:2:14:a<xy:xy:xy:$>.<xy:xy:xy:$>\n");
+
+    writer.buffer_pos = 0;
+    let block: [|types|::MatchSpan; 1] = [|types|::MatchSpan { start: 1, end: 4 }];
+    check_output(format_replaced_line(@mutable writer, @mutable buffer[..], "p", fields, "ax.yz", @block[..], "X\nY"));
+    expect_bytes(@writer, @buffer[..], "p:7:2:14:aX\np:8:2:17:Yz\n");
+    writer = new_writer(1024, false, false, false, false);
+    check_output(format_heading_path(@mutable writer, @mutable buffer[..], "first", false));
+    check_output(format_heading_path(@mutable writer, @mutable buffer[..], "second", true));
+    expect_bytes(@writer, @buffer[..], "first\n\nsecond\n");
+
+    writer.buffer_pos = 0;
+    check_output(append_json_escaped_bytes(@mutable writer, @mutable buffer[..], "\"\\\n\r\t\x08\x0c\0\x1f"));
+    let octets: [u8; 8] = [226, 130, 172, 255, 237, 160, 128, 194];
+    check_output(append_json_escaped_bytes(@mutable writer, @mutable buffer[..], @octets[..]));
+    expect_bytes(@writer, @buffer[..], "\\\"\\\\\\n\\r\\t\\b\\f\\u0000\\u001F\xe2\x82\xac\\ufffd\\ufffd\\ufffd\\ufffd\\ufffd");
+
+    writer.buffer_pos = 0;
+    check_output(format_json_begin(@mutable writer, @mutable buffer[..], "p\\q"));
+    expect_bytes(@writer, @buffer[..], "{\"type\":\"begin\",\"data\":{\"path\":{\"text\":\"p\\\\q\"}}}\n");
+    writer.buffer_pos = 0;
+    check_output(format_json_match(@mutable writer, @mutable buffer[..], "p", 7, 14, "axy.xy\n", @spans[..]));
+    expect_bytes(
+        @writer,
+        @buffer[..],
+        "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"p\"},\"lines\":{\"text\":\"axy.xy\\n\"},\"line_number\":7,\"absolute_offset\":14,\"submatches\":[{\"match\":{\"text\":\"xy\"},\"start\":1,\"end\":3},{\"match\":{\"text\":\"xy\"},\"start\":4,\"end\":6}]}}\n"
+    );
+    writer.buffer_pos = 0;
+    check_output(format_json_context(@mutable writer, @mutable buffer[..], "p", 8, 21, "end"));
+    expect_bytes(
+        @writer,
+        @buffer[..],
+        "{\"type\":\"context\",\"data\":{\"path\":{\"text\":\"p\"},\"lines\":{\"text\":\"end\"},\"line_number\":8,\"absolute_offset\":21,\"submatches\":[]}}\n"
+    );
+
+    let stats: |types|::FileSearchStats = |types|::FileSearchStats {
+        files_searched: 3,
+        files_matched: 1,
+        lines_matched: 2,
+        matches_found: 4,
+        bytes_searched: 70,
+        skipped_binary: 0
+    };
+    writer.buffer_pos = 0;
+    check_output(format_json_end(@mutable writer, @mutable buffer[..], "p", @stats));
+    expect_bytes(
+        @writer,
+        @buffer[..],
+        "{\"type\":\"end\",\"data\":{\"path\":{\"text\":\"p\"},\"stats\":{\"bytes_searched\":70,\"matched_lines\":2,\"matches\":4}}}\n"
+    );
+    writer.buffer_pos = 0;
+    check_output(format_json_summary(@mutable writer, @mutable buffer[..], @stats));
+    expect_bytes(
+        @writer,
+        @buffer[..],
+        "{\"type\":\"summary\",\"data\":{\"stats\":{\"searches\":3,\"searches_with_match\":1,\"bytes_searched\":70,\"matched_lines\":2,\"matches\":4}}}\n"
+    );
+    writer.buffer_pos = 0;
+    check_output(format_stats_summary(@mutable writer, @mutable buffer[..], @stats));
+    expect_bytes(@writer, @buffer[..], "\n4 matches\n2 matched lines\n1 files contained matches\n3 files searched\n70 bytes searched\n");
+}
+
+public machine test_output()
+    terminates?
+    crashes? Trap
+{
+    mutable writer: OutputWriter = new_writer(128u64, false, false, false, false);
+    mutable buffer: [u8; 128];
+    check_output(!writer.had_output && flush_buffer(@mutable writer.buffer_pos, @mutable buffer[..]));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 0u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 1u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 42u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 1234567890u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 18446744073709551615u64));
+    expect_bytes(@writer, @buffer[..], "0142123456789018446744073709551615");
+
+    let span: |types|::MatchSpan = |types|::MatchSpan { start: 1u64, end: 4u64 };
+    writer.buffer_pos = 0u64;
+    check_output(format_match_line(@mutable writer, @mutable buffer[..], "abc", 42u64, "xyzw\r\n", span));
+    check_output(format_count_line(@mutable writer, @mutable buffer[..], "abc", 17u64));
+    check_output(format_filename_line(@mutable writer, @mutable buffer[..], "abc"));
+    expect_bytes(@writer, @buffer[..], "xyzw\r\n17\nabc\n");
+
+    writer = new_writer(128u64, false, true, true, false);
+    check_output(format_match_line(@mutable writer, @mutable buffer[..], "abc", 42u64, "xyzw\r", span));
+    check_output(format_context_line(@mutable writer, @mutable buffer[..], "abc", 43u64, "rest\r\n"));
+    check_output(format_context_separator(@mutable writer, @mutable buffer[..]));
+    check_output(format_only_matching(@mutable writer, @mutable buffer[..], "abc", 51u64, "yzw"));
+    check_output(format_count_line(@mutable writer, @mutable buffer[..], "abc", 2u64));
+    expect_bytes(@writer, @buffer[..], "abc:42:xyzw\r\nabc-43-rest\r\n--\nabc:51:yzw\nabc:2\n");
+
+    writer = new_writer(128u64, true, true, true, false);
+    check_output(format_match_line(@mutable writer, @mutable buffer[..], "p", 7u64, "abcde\n", span));
+    check_output(format_context_line(@mutable writer, @mutable buffer[..], "p", 8u64, ""));
+    expect_bytes(@writer, @buffer[..], "\x1b[35mp\x1b[0m:\x1b[32m7\x1b[0m:a\x1b[1;31mbcd\x1b[0me\n\x1b[35mp\x1b[0m-\x1b[32m8\x1b[0m-\n");
+
+    writer = new_writer(128u64, false, false, true, true);
+    check_output(format_match_line(@mutable writer, @mutable buffer[..], "p", 2u64, "abc\r\n\0", span));
+    check_output(format_context_line(@mutable writer, @mutable buffer[..], "p", 3u64, "next"));
+    expect_bytes(@writer, @buffer[..], "2:abc\r\n\03-next\0");
+    writer.buffer_pos = 0u64;
+    check_output(format_count_line(@mutable writer, @mutable buffer[..], "p", 2u64));
+    expect_bytes(@writer, @buffer[..], "2\0");
+
+    writer = new_writer(4u64, false, false, false, false);
+    check_output(format_match_line(@mutable writer, @mutable buffer[..], "p", 1u64, "", span));
+    check_output(format_match_line(@mutable writer, @mutable buffer[..], "p", 2u64, "ab", span));
+    expect_bytes(@writer, @buffer[..], "\nab\n");
+
+    writer = new_writer(3u64, false, false, false, false);
+    check_output(append_bytes(@mutable writer, @mutable buffer[..3u64], "ab"));
+    check_output(append_byte(@mutable writer, @mutable buffer[..3u64], 99u8));
+    expect_bytes(@writer, @buffer[..], "abc");
+    check_output(!append_byte(@mutable writer, @mutable buffer[..2u64], 99u8));
+    check_output(!flush_buffer(@mutable writer.buffer_pos, @mutable buffer[..2u64]));
+    check_output(writer.buffer_pos == 3u64);
+    check_output(append_byte(@mutable writer, @mutable buffer[..3u64], 100u8));
+    expect_bytes(@writer, @buffer[..], "d");
+    check_output(append_bytes(@mutable writer, @mutable buffer[..3u64], "oversized"));
+    check_output(writer.buffer_pos == 0u64 && writer.had_output);
+    writer = new_writer(0u64, false, false, false, false);
+    check_output(!append_bytes(@mutable writer, @mutable buffer[..], "x"));
+    check_output(!writer.had_output && writer.buffer_pos == 0u64);
+    check_output(resolve_use_color(|types|::ColorMode::Always, false) && !resolve_use_color(|types|::ColorMode::Never, true));
+    check_output(resolve_use_color(|types|::ColorMode::Auto, true) && !resolve_use_color(|types|::ColorMode::Auto, false));
+    check_output(exit_code_for_result(true, false) == 0 && exit_code_for_result(false, false) == 1);
+    check_output(exit_code_for_result(true, true) == 2 && exit_code_for_result(false, true) == 2);
+    test_extended_output();
+}

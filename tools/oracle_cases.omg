@@ -1,0 +1,3430 @@
+// Complete 238-case differential test catalog for `ogrep-tools oracle`.
+// Organized by feature tier: literals & flags, regex engine, multi-pattern &
+// pattern files, directory traversal & ignore precedence, columns/offsets/
+// headings/replace/passthrough, multiline/JSON/stats, Slim Teddy & Unicode,
+// and short-flag / capacity rejections.
+
+use oracle_runner.omg as runner;
+use oracle_canonical.omg as canon;
+use support.omg;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+
+public machine run_all_cases(
+    paths: @|runner|::OraclePaths,
+    counters: @mutable |runner|::OracleCounters,
+    buffers: @mutable |runner|::OracleBuffers
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    blocks? run_core_and_regex_cases(paths, counters, buffers);
+    blocks? run_multi_and_pattern_file_cases(paths, counters, buffers);
+    blocks? run_tree_and_link_cases(paths, counters, buffers);
+    blocks? run_power_and_multiline_cases(paths, counters, buffers);
+    blocks? run_json_stats_teddy_unicode_cases(paths, counters, buffers);
+    blocks? run_rejection_cases(paths, counters, buffers);
+}
+
+machine run_core_and_regex_cases(
+    paths: @|runner|::OraclePaths,
+    counters: @mutable |runner|::OracleCounters,
+    buffers: @mutable |runner|::OracleBuffers
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    let basic: u64 = |runner|::FIXTURE_BASIC;
+    let plain: u64 = |canon|::CANON_PLAIN;
+    let dir_c: u64 = |canon|::CANON_DIR;
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "literal",
+        basic,
+        @["-F", "file.txt", "words.txt"][..],
+        @["--literal", "file.txt", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "literal punctuation",
+        basic,
+        @["-F", "a+b [ok]", "words.txt"][..],
+        @["--literal", "a+b [ok]", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi word",
+        basic,
+        @["-F", "alpha beta", "words.txt"][..],
+        @["--literal", "alpha beta", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "ignore case",
+        basic,
+        @["-i", "needle", "cases.txt"][..],
+        @["--ignore-case", "needle", "cases.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "smart case lowercase",
+        basic,
+        @["-S", "needle", "cases.txt"][..],
+        @["--smart-case", "needle", "cases.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "smart case uppercase",
+        basic,
+        @["-S", "Needle", "cases.txt"][..],
+        @["--smart-case", "Needle", "cases.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "case sensitive",
+        basic,
+        @["-s", "needle", "cases.txt"][..],
+        @["--case-sensitive", "needle", "cases.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+
+    // Regex engine suite (19 cases)
+    blocks? |runner|::check_str_case(paths, counters, buffers, "regex dot", basic, @["c.t", "words.txt"][..], @["c.t", "words.txt"][..], 0u32, "", plain, false);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex star",
+        basic,
+        @["co*l", "words.txt"][..],
+        @["co*l", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex plus",
+        basic,
+        @["co+l", "words.txt"][..],
+        @["co+l", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex optional",
+        basic,
+        @["colou?r", "words.txt"][..],
+        @["colou?r", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex alternation",
+        basic,
+        @["dog|coat", "words.txt"][..],
+        @["dog|coat", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex group",
+        basic,
+        @["(cat|dog) dog", "words.txt"][..],
+        @["(cat|dog) dog", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex range",
+        basic,
+        @["[a-z]+[0-9]+", "words.txt"][..],
+        @["[a-z]+[0-9]+", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex negative class",
+        basic,
+        @["^[^0-9]+$", "words.txt"][..],
+        @["^[^0-9]+$", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex digits",
+        basic,
+        @["\\d+", "words.txt"][..],
+        @["\\d+", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex word chars",
+        basic,
+        @["\\w+_\\w+", "words.txt"][..],
+        @["\\w+_\\w+", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex space",
+        basic,
+        @["alpha\\s+beta", "words.txt"][..],
+        @["alpha\\s+beta", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex start",
+        basic,
+        @["^alpha", "words.txt"][..],
+        @["^alpha", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex end",
+        basic,
+        @["beta$", "words.txt"][..],
+        @["beta$", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex blank line",
+        basic,
+        @["^$", "words.txt"][..],
+        @["^$", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex boundary",
+        basic,
+        @["\\bcat\\b", "words.txt"][..],
+        @["\\bcat\\b", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex repeat",
+        basic,
+        @["^\\d{2,4}$|[0-9]{2,4};", "words.txt"][..],
+        @["^\\d{2,4}$|[0-9]{2,4};", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex escaped dot",
+        basic,
+        @["file\\.txt", "words.txt"][..],
+        @["file\\.txt", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex escaped plus",
+        basic,
+        @["a\\+b", "words.txt"][..],
+        @["a\\+b", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "regex escaped brackets",
+        basic,
+        @["\\[ok\\]", "words.txt"][..],
+        @["\\[ok\\]", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+
+    // Output & match modifiers
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "invert match",
+        basic,
+        @["-v", "yes", "alternating.txt"][..],
+        @["--invert-match", "yes", "alternating.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "show line numbers",
+        basic,
+        @["-n", "needle", "lines.txt"][..],
+        @["--show-line-numbers", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "hide line numbers",
+        basic,
+        @["-n", "-N", "needle", "lines.txt"][..],
+        @[
+            "--show-line-numbers",
+            "--hide-line-numbers",
+            "needle",
+            "lines.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "show paths",
+        basic,
+        @["-H", "needle", "lines.txt"][..],
+        @["--show-paths", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "hide paths",
+        basic,
+        @["-H", "-I", "needle", "lines.txt"][..],
+        @["--show-paths", "--hide-paths", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "count lines",
+        basic,
+        @["-c", "needle", "lines.txt"][..],
+        @["--count-lines", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "count matches",
+        basic,
+        @["--count-matches", "needle", "lines.txt"][..],
+        @["--count-matches", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "list matching files",
+        basic,
+        @["-l", "needle", "."][..],
+        @["--list-matching-files", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "list non-matching files",
+        basic,
+        @["--files-without-match", "needle", "."][..],
+        @["--list-non-matching-files", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "only matches",
+        basic,
+        @["-o", "needle", "lines.txt"][..],
+        @["--only-matches", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "only regex matches",
+        basic,
+        @["-o", "\\d+", "words.txt"][..],
+        @["--only-matches", "\\d+", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(paths, counters, buffers, "list files", basic, @["--files", "."][..], @["--list-files", "."][..], 0u32, "", dir_c, false);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "quiet hit",
+        basic,
+        @["-q", "needle", "."][..],
+        @["--quiet", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "quiet miss",
+        basic,
+        @["-q", "absent", "lines.txt"][..],
+        @["--quiet", "absent", "lines.txt"][..],
+        1u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "whole word",
+        basic,
+        @["-w", "needle", "cases.txt"][..],
+        @["--whole-word", "needle", "cases.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "whole line",
+        basic,
+        @["-x", "needle", "cases.txt"][..],
+        @["--whole-line", "needle", "cases.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "context after",
+        basic,
+        @["-A", "2", "needle", "lines.txt"][..],
+        @["--context-after", "2", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "context before",
+        basic,
+        @["-B", "2", "needle", "lines.txt"][..],
+        @["--context-before", "2", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "context both",
+        basic,
+        @["-n", "-C", "1", "needle", "lines.txt"][..],
+        @["--show-line-numbers", "--context", "1", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "max matches",
+        basic,
+        @["-m", "2", "needle", "lines.txt"][..],
+        @["--max-matches", "2", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "single file",
+        basic,
+        @["needle", "lines.txt"][..],
+        @["needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(paths, counters, buffers, "recursive directory", basic, @["needle", "."][..], @["needle", "."][..], 0u32, "", dir_c, false);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "recursive count lines",
+        basic,
+        @["-c", "needle", "."][..],
+        @["--count-lines", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "include hidden",
+        basic,
+        @["--hidden", "needle", "."][..],
+        @["--include-hidden", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "no ignore",
+        basic,
+        @["--no-ignore", "needle", "."][..],
+        @["--no-ignore", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "hidden and no ignore",
+        basic,
+        @["--hidden", "--no-ignore", "needle", "."][..],
+        @["--include-hidden", "--no-ignore", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "max depth 1",
+        basic,
+        @["--max-depth", "1", "needle", "."][..],
+        @["--max-depth", "1", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "binary skipped",
+        basic,
+        @["binary_hit", "binary"][..],
+        @["binary_hit", "binary"][..],
+        1u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "binary as text dir",
+        basic,
+        @["-a", "binary_hit", "binary"][..],
+        @["--binary-as-text", "binary_hit", "binary"][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "binary as text file",
+        basic,
+        @["--text", "binary_hit", "binary/blob.bin"][..],
+        @["--binary-as-text", "binary_hit", "binary/blob.bin"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "CRLF",
+        basic,
+        @["-n", "needle", "windows.txt"][..],
+        @["--show-line-numbers", "needle", "windows.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "no final newline",
+        basic,
+        @["needle", "no newline.txt"][..],
+        @["needle", "no newline.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "long line",
+        basic,
+        @["needle", "long.txt"][..],
+        @["needle", "long.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(paths, counters, buffers, "empty file", basic, @["^$", "empty.txt"][..], @["^$", "empty.txt"][..], 1u32, "", plain, false);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "stdin implicit",
+        basic,
+        @["-n", "needle"][..],
+        @["--show-line-numbers", "needle"][..],
+        0u32,
+        "no\nneedle\nneedle",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "stdin explicit",
+        basic,
+        @["-F", "a+b", "-"][..],
+        @["--literal", "a+b", "--stdin"][..],
+        0u32,
+        "a+b\nab\n",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "invalid regex",
+        basic,
+        @["[invalid", "lines.txt"][..],
+        @["[invalid", "lines.txt"][..],
+        2u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "unknown flag",
+        basic,
+        @["--no-such-option", "needle", "lines.txt"][..],
+        @["--no-such-option", "needle", "lines.txt"][..],
+        2u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "no match",
+        basic,
+        @["absent", "lines.txt"][..],
+        @["absent", "lines.txt"][..],
+        1u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "version",
+        basic,
+        @["--version"][..],
+        @["--version"][..],
+        0u32,
+        "",
+        |canon|::CANON_VERSION,
+        false
+    );
+}
+
+machine run_multi_and_pattern_file_cases(
+    paths: @|runner|::OraclePaths,
+    counters: @mutable |runner|::OracleCounters,
+    buffers: @mutable |runner|::OracleBuffers
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    let basic: u64 = |runner|::FIXTURE_BASIC;
+    let tree: u64 = |runner|::FIXTURE_TREE;
+    let large: u64 = |runner|::FIXTURE_LARGE;
+    let plain: u64 = |canon|::CANON_PLAIN;
+    let dir_c: u64 = |canon|::CANON_DIR;
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "explicit pattern",
+        basic,
+        @["-e", "needle", "lines.txt"][..],
+        @["--pattern", "needle", "lines.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi literal",
+        basic,
+        @["-F", "-o", "-e", "alpha", "-e", "a+b", "words.txt"][..],
+        @[
+            "--literal",
+            "--only-matches",
+            "--pattern=alpha",
+            "--pattern",
+            "a+b",
+            "words.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi regex",
+        basic,
+        @["-e", "^co[a-z]+$", "-e", "^\\d+$", "words.txt"][..],
+        @["--pattern", "^co[a-z]+$", "--pattern", "^\\d+$", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi ignore case",
+        basic,
+        @["-i", "-e", "ALPHA", "-e", "COAT", "words.txt"][..],
+        @[
+            "--ignore-case",
+            "--pattern=ALPHA",
+            "--pattern=COAT",
+            "words.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi smart lowercase",
+        basic,
+        @["-S", "-e", "alpha", "-e", "coat", "words.txt"][..],
+        @[
+            "--smart-case",
+            "--pattern=alpha",
+            "--pattern=coat",
+            "words.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi smart uppercase",
+        basic,
+        @["-S", "-e", "needle", "-e", "Needle", "cases.txt"][..],
+        @[
+            "--smart-case",
+            "--pattern=needle",
+            "--pattern=Needle",
+            "cases.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi whole word",
+        basic,
+        @["-w", "-e", "needle", "-e", "Needle", "cases.txt"][..],
+        @[
+            "--whole-word",
+            "--pattern=needle",
+            "--pattern=Needle",
+            "cases.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi whole line",
+        basic,
+        @["-x", "-F", "-e", "needle", "-e", "(needle)", "cases.txt"][..],
+        @[
+            "--whole-line",
+            "--literal",
+            "--pattern=needle",
+            "--pattern=(needle)",
+            "cases.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi stdin",
+        basic,
+        @["-e", "^start", "-e", "end$"][..],
+        @["--pattern=^start", "--pattern=end$"][..],
+        0u32,
+        "start here\nmiddle\nthe end\n",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi CRLF anchor",
+        basic,
+        @["-e", "first$", "-e", "CRLF$", "windows.txt"][..],
+        @["--pattern=first$", "--pattern=CRLF$", "windows.txt"][..],
+        1u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi blank only matches",
+        basic,
+        @["-o", "-e", "alpha", "-e", ""][..],
+        @["--only-matches", "--pattern=alpha", "--pattern="][..],
+        0u32,
+        "alpha!\r\nalpha!",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi blank count",
+        basic,
+        @["--count-matches", "-e", "alpha", "-e", ""][..],
+        @["--count-matches", "--pattern=alpha", "--pattern="][..],
+        0u32,
+        "alpha!\r\nalpha!",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi invalid regex",
+        basic,
+        @["-e", "needle", "-e", "[", "cases.txt"][..],
+        @["--pattern=needle", "--pattern=[", "cases.txt"][..],
+        2u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi directory",
+        tree,
+        @["-e", "main", "-e", "^needle test", "."][..],
+        @["--pattern=main", "--pattern=^needle test", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi stream",
+        large,
+        @["-j", "1", "-n", "-e", "^alpha", "-e", "omega$", "large.txt"][..],
+        @[
+            "--threads",
+            "1",
+            "--show-line-numbers",
+            "--pattern=^alpha",
+            "--pattern=omega$",
+            "large.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multi chunk",
+        large,
+        @["-j", "4", "-n", "-e", "^alpha", "-e", "omega$", "large.txt"][..],
+        @[
+            "--threads",
+            "4",
+            "--show-line-numbers",
+            "--pattern=^alpha",
+            "--pattern=omega$",
+            "large.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file single literal",
+        basic,
+        @["-F", "-f", ".patterns/literal", "words.txt"][..],
+        @[
+            "--literal",
+            "--pattern-file",
+            ".patterns/literal",
+            "words.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file CRLF",
+        basic,
+        @["-f", ".patterns/crlf", "words.txt"][..],
+        @["--pattern-file=.patterns/crlf", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file blank line",
+        basic,
+        @["-f", ".patterns/blank", "words.txt"][..],
+        @["--pattern-file", ".patterns/blank", "words.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file empty",
+        basic,
+        @["-f", ".patterns/empty", "words.txt"][..],
+        @["--pattern-file", ".patterns/empty", "words.txt"][..],
+        1u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file mixed sources",
+        basic,
+        @[
+            "-F",
+            "-e",
+            "alpha",
+            "-f",
+            ".patterns/empty",
+            "-f",
+            ".patterns/literal",
+            "words.txt"
+        ][..],
+        @[
+            "--literal",
+            "--pattern=alpha",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file",
+            ".patterns/literal",
+            "words.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file smart case",
+        basic,
+        @["-S", "-e", "needle", "-f", ".patterns/upper", "cases.txt"][..],
+        @[
+            "--smart-case",
+            "--pattern=needle",
+            "--pattern-file=.patterns/upper",
+            "cases.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file first",
+        basic,
+        @["-o", "-f", ".patterns/prefix", "-e", "needle", "cases.txt"][..],
+        @[
+            "--only-matches",
+            "--pattern-file=.patterns/prefix",
+            "--pattern=needle",
+            "cases.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file last",
+        basic,
+        @["-o", "-e", "needle", "-f", ".patterns/prefix", "cases.txt"][..],
+        @[
+            "--only-matches",
+            "--pattern=needle",
+            "--pattern-file=.patterns/prefix",
+            "cases.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "pattern file missing",
+        basic,
+        @["-e", "needle", "-f", "missing", "cases.txt"][..],
+        @["--pattern=needle", "--pattern-file", "missing", "cases.txt"][..],
+        2u32,
+        "",
+        plain,
+        false
+    );
+}
+
+machine run_tree_and_link_cases(
+    paths: @|runner|::OraclePaths,
+    counters: @mutable |runner|::OracleCounters,
+    buffers: @mutable |runner|::OracleBuffers
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    let basic: u64 = |runner|::FIXTURE_BASIC;
+    let tree: u64 = |runner|::FIXTURE_TREE;
+    let links: u64 = |runner|::FIXTURE_LINKS;
+    let loop_f: u64 = |runner|::FIXTURE_LOOP;
+    let plain: u64 = |canon|::CANON_PLAIN;
+    let dir_c: u64 = |canon|::CANON_DIR;
+    let dir_s: u64 = |canon|::CANON_DIR_SORTED;
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "glob include",
+        tree,
+        @["-g", "*.rs", "needle", "."][..],
+        @["--glob", "*.rs", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "glob overrides ignore",
+        tree,
+        @["-g", "*.log", "needle", "."][..],
+        @["--glob=*.log", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "sorted glob overrides ignore",
+        tree,
+        @["--sort", "path", "-g", "*.log", "needle", "."][..],
+        @["--sort-paths", "--glob=*.log", "needle", "."][..],
+        0u32,
+        "",
+        dir_s,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "glob exclude",
+        tree,
+        @["-g", "!*.rs", "needle", "."][..],
+        @["--exclude-glob", "*.rs", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "glob case insensitive",
+        tree,
+        @["--iglob", "*.py", "needle", "."][..],
+        @["--glob-case-insensitive=*.py", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "glob case negative",
+        tree,
+        @["--iglob", "!*.py", "needle", "."][..],
+        @["--glob-case-insensitive", "!*.py", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "glob directory prune",
+        tree,
+        @["-g", "!archive", "needle", "."][..],
+        @["--exclude-glob=archive", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "glob path precedence",
+        tree,
+        @[
+            "-g",
+            "*.rs",
+            "-g",
+            "!test.rs",
+            "-g",
+            "src/test.rs",
+            "needle",
+            "."
+        ][..],
+        @[
+            "--glob=*.rs",
+            "--glob=!test.rs",
+            "--glob=src/test.rs",
+            "needle",
+            "."
+        ][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "glob no ignore parallel",
+        tree,
+        @[
+            "--no-ignore",
+            "-g",
+            "src/**/*.rs",
+            "-g",
+            "!old.rs",
+            "needle",
+            "."
+        ][..],
+        @[
+            "--threads=4",
+            "--no-ignore",
+            "--glob",
+            "src/**/*.rs",
+            "--exclude-glob=old.rs",
+            "needle",
+            "."
+        ][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "type include",
+        tree,
+        @["-t", "rust", "-t", "python", "needle", "."][..],
+        @["--type", "rust", "--type=python", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "type exclude",
+        tree,
+        @["-T", "rust", "needle", "."][..],
+        @["--exclude-type=rust", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "type no ignore parallel",
+        tree,
+        @["--no-ignore", "-t", "rust", "-g", "!test.rs", "needle", "."][..],
+        @[
+            "--threads=4",
+            "--no-ignore",
+            "--type=rust",
+            "--glob=!test.rs",
+            "needle",
+            "."
+        ][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "explicit file bypass filters",
+        basic,
+        @["-t", "rust", "-g", "!*.txt", "needle", "cases.txt"][..],
+        @["--type=rust", "--exclude-glob=*.txt", "needle", "cases.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "list types",
+        basic,
+        @["--type-list"][..],
+        @["--list-types"][..],
+        0u32,
+        "",
+        |canon|::CANON_TYPES,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "unknown type",
+        basic,
+        @["-t", "not-a-language", "needle", "."][..],
+        @["--type=not-a-language", "needle", "."][..],
+        2u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "unknown excluded type",
+        basic,
+        @["-T", "not-a-language", "needle", "."][..],
+        @["--exclude-type", "not-a-language", "needle", "."][..],
+        2u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "ignore and rgignore precedence",
+        tree,
+        @["needle", "."][..],
+        @["needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "no ignore vcs",
+        tree,
+        @["--no-ignore-vcs", "needle", "."][..],
+        @["--no-ignore-vcs", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "no ignore all files",
+        tree,
+        @["--no-ignore", "needle", "."][..],
+        @["--no-ignore", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "sort paths",
+        tree,
+        @["--sort", "path", "needle", "."][..],
+        @["--sort-paths", "needle", "."][..],
+        0u32,
+        "",
+        dir_s,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "sort paths filtered",
+        tree,
+        @[
+            "--sort",
+            "path",
+            "-t",
+            "rust",
+            "-g",
+            "!test.rs",
+            "needle",
+            "."
+        ][..],
+        @[
+            "--sort-paths",
+            "--type=rust",
+            "--exclude-glob=test.rs",
+            "needle",
+            "."
+        ][..],
+        0u32,
+        "",
+        dir_s,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "sort file list",
+        tree,
+        @["--sort", "path", "--files", "."][..],
+        @["--sort-paths", "--list-files", "."][..],
+        0u32,
+        "",
+        dir_s,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "follow external links",
+        links,
+        @["--follow", "needle", "."][..],
+        @["--follow-symlinks", "needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "skip links by default",
+        links,
+        @["needle", "."][..],
+        @["needle", "."][..],
+        1u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "follow loop",
+        loop_f,
+        @["--follow", "needle", "."][..],
+        @["--follow-symlinks", "needle", "."][..],
+        2u32,
+        "",
+        dir_c,
+        false
+    );
+}
+
+machine run_power_and_multiline_cases(
+    paths: @|runner|::OraclePaths,
+    counters: @mutable |runner|::OracleCounters,
+    buffers: @mutable |runner|::OracleBuffers
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    let basic: u64 = |runner|::FIXTURE_BASIC;
+    let power: u64 = |runner|::FIXTURE_POWER;
+    let large: u64 = |runner|::FIXTURE_LARGE;
+    let plain: u64 = |canon|::CANON_PLAIN;
+    let dir_c: u64 = |canon|::CANON_DIR;
+    let dir_s: u64 = |canon|::CANON_DIR_SORTED;
+    let dir_h: u64 = |canon|::CANON_DIR_HEADING;
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "columns UTF-8 CRLF",
+        power,
+        @["--column", "alpha", "columns.txt"][..],
+        @["--show-columns", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "columns directory",
+        power,
+        @["--column", "alpha", "."][..],
+        @["--show-columns", "alpha", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "columns without numbers",
+        power,
+        @["--column", "-N", "alpha", "columns.txt"][..],
+        @[
+            "--show-columns",
+            "--hide-line-numbers",
+            "alpha",
+            "columns.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "columns only matches",
+        power,
+        @["--column", "-o", "alpha", "columns.txt"][..],
+        @["--show-columns", "--only-matches", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "byte offsets",
+        power,
+        @["--byte-offset", "alpha", "columns.txt"][..],
+        @["--show-byte-offset", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "byte offsets only matches",
+        power,
+        @["--byte-offset", "-o", "alpha", "columns.txt"][..],
+        @["--show-byte-offset", "--only-matches", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "columns and byte offsets",
+        power,
+        @[
+            "-H",
+            "--column",
+            "--byte-offset",
+            "-o",
+            "alpha",
+            "columns.txt"
+        ][..],
+        @[
+            "--show-paths",
+            "--show-columns",
+            "--show-byte-offset",
+            "--only-matches",
+            "alpha",
+            "columns.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "byte offsets after read",
+        large,
+        @["--byte-offset", "-n", "omega", "large.txt"][..],
+        @[
+            "--show-byte-offset",
+            "--show-line-numbers",
+            "omega",
+            "large.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "heading multiple paths",
+        power,
+        @[
+            "--heading",
+            "-j1",
+            "alpha",
+            "blocks.txt",
+            "miss.txt",
+            "columns.txt"
+        ][..],
+        @[
+            "--heading",
+            "--threads=1",
+            "alpha",
+            "blocks.txt",
+            "miss.txt",
+            "columns.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "heading directory",
+        power,
+        @["--heading", "--sort", "path", "-n", "alpha", "."][..],
+        @[
+            "--heading",
+            "--sort-paths",
+            "--show-line-numbers",
+            "alpha",
+            "."
+        ][..],
+        0u32,
+        "",
+        dir_h,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "no heading directory",
+        power,
+        @["--no-heading", "--sort", "path", "alpha", "."][..],
+        @["--no-heading", "--sort-paths", "alpha", "."][..],
+        0u32,
+        "",
+        dir_s,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "last heading wins",
+        power,
+        @["--heading", "--no-heading", "--sort", "path", "alpha", "."][..],
+        @["--heading", "--no-heading", "--sort-paths", "alpha", "."][..],
+        0u32,
+        "",
+        dir_s,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "heading only matches",
+        power,
+        @["--heading", "--sort", "path", "-o", "alpha", "."][..],
+        @["--heading", "--sort-paths", "--only-matches", "alpha", "."][..],
+        0u32,
+        "",
+        dir_h,
+        false
+    );
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "replace plain repeated",
+        power,
+        @["--replace", "found", "alpha", "columns.txt"][..],
+        @["--replace", "found", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "replace whole",
+        power,
+        @["--replace", "[$0]", "alpha", "columns.txt"][..],
+        @["--replace", "[$0]", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "replace braces",
+        power,
+        @["--replace", "<${0}>", "alpha", "columns.txt"][..],
+        @["--replace", "<${0}>", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "replace dollars",
+        power,
+        @["--replace", "$$", "alpha", "columns.txt"][..],
+        @["--replace", "$$", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "replace delete",
+        power,
+        @["--replace", "", "alpha", "columns.txt"][..],
+        @["--replace", "", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "replace ampersand",
+        power,
+        @["--replace", "[$0]", "alpha", "columns.txt"][..],
+        @["--replace=[$&]", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "replace only matches",
+        power,
+        @["-o", "--replace", "<$0>", "alpha", "columns.txt"][..],
+        @["--only-matches", "--replace=<$0>", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "replace regex",
+        power,
+        @["--replace", "[$0]", "al[a-z]+", "columns.txt"][..],
+        @["--replace", "[$0]", "al[a-z]+", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "passthrough literal",
+        power,
+        @["--passthru", "-F", "alpha", "columns.txt"][..],
+        @["--passthrough", "--literal", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "passthrough regex",
+        power,
+        @["--passthru", "-n", "^beta.*", "blocks.txt"][..],
+        @[
+            "--passthrough",
+            "--show-line-numbers",
+            "^beta.*",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "passthrough miss",
+        power,
+        @["--passthru", "absent", "columns.txt"][..],
+        @["--passthrough", "absent", "columns.txt"][..],
+        1u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "passthrough color",
+        power,
+        @["--passthru", "--color=always", "alpha", "columns.txt"][..],
+        @["--passthrough", "--color=always", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        |canon|::CANON_COLOR,
+        false
+    );
+
+    // Multiline suite
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline line break",
+        power,
+        @["--multiline", "alpha\\nbeta", "blocks.txt"][..],
+        @["--multiline", "alpha\\nbeta", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline anchors",
+        power,
+        @["--multiline", "-n", "^beta$", "blocks.txt"][..],
+        @["--multiline", "--show-line-numbers", "^beta$", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline ends with LF",
+        power,
+        @["--multiline", "-n", "alpha\\n", "blocks.txt"][..],
+        @["--multiline", "--show-line-numbers", "alpha\\n", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline lazy span",
+        power,
+        @["--multiline", "start[\\s\\S]*?end", "blocks.txt"][..],
+        @["--multiline", "start[\\s\\S]*?end", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline count lines",
+        power,
+        @["--multiline", "-c", "alpha\\nbeta", "blocks.txt"][..],
+        @["--multiline", "--count-lines", "alpha\\nbeta", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline count matches",
+        power,
+        @["--multiline", "--count-matches", "alpha\\nbeta", "blocks.txt"][..],
+        @["--multiline", "--count-matches", "alpha\\nbeta", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline zero width",
+        power,
+        @["--multiline", "--count-matches", "^", "blocks.txt"][..],
+        @["--multiline", "--count-matches", "^", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline empty only matches",
+        power,
+        @["--multiline", "-n", "-o", "^", "blocks.txt"][..],
+        @[
+            "--multiline",
+            "--show-line-numbers",
+            "--only-matches",
+            "^",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline delimiter only",
+        power,
+        @["--multiline", "-o", "\\n", "blocks.txt"][..],
+        @["--multiline", "--only-matches", "\\n", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline leading LF",
+        power,
+        @["--multiline", "-n", "-o", "\\nbeta", "blocks.txt"][..],
+        @[
+            "--multiline",
+            "--show-line-numbers",
+            "--only-matches",
+            "\\nbeta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline span context",
+        power,
+        @["--multiline", "-n", "-C1", "alpha\\nbeta", "blocks.txt"][..],
+        @[
+            "--multiline",
+            "--show-line-numbers",
+            "--context=1",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline adjacent replace",
+        basic,
+        @["-U", "-n", "-r", "x", "alpha\\nbeta"][..],
+        @[
+            "--multiline",
+            "--show-line-numbers",
+            "--replace",
+            "x",
+            "alpha\\nbeta"
+        ][..],
+        0u32,
+        "zero\nalpha\nbeta beta\nalpha\nbeta\nend\n",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline multiple on line",
+        basic,
+        @["-U", "-c", "alpha\\nbeta|beta"][..],
+        @["--multiline", "--count-lines", "alpha\\nbeta|beta"][..],
+        0u32,
+        "alpha\nbeta beta\n",
+        plain,
+        false
+    );
+
+    mutable dense4098: [u8; 4098];
+    mutable cur4098: u64 = 0u64;
+    _ = |support|::append_repeated_byte(@mutable dense4098[..], @mutable cur4098, 97u8, 4097u64);
+    _ = |support|::append_byte(@mutable dense4098[..], @mutable cur4098, 10u8);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline dense record",
+        basic,
+        @["-U", "--count-matches", "a"][..],
+        @["--multiline", "--count-matches", "a"][..],
+        0u32,
+        @dense4098[..],
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "dense replace",
+        basic,
+        @["-r", "[$0]", "a"][..],
+        @["--replace", "[$0]", "a"][..],
+        0u32,
+        @dense4098[0u64..1026u64],
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "long replacement",
+        basic,
+        @["-r", "[$0]$$", "a+"][..],
+        @["--replace", "[$0]$$", "a+"][..],
+        0u32,
+        @dense4098[..],
+        plain,
+        false
+    );
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline only matches",
+        power,
+        @["--multiline", "-o", "-n", "alpha\\nbeta", "blocks.txt"][..],
+        @[
+            "--multiline",
+            "--only-matches",
+            "--show-line-numbers",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline only match offsets",
+        power,
+        @[
+            "--multiline",
+            "-o",
+            "--column",
+            "--byte-offset",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        @[
+            "--multiline",
+            "--only-matches",
+            "--show-columns",
+            "--show-byte-offset",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline columns offsets",
+        power,
+        @[
+            "--multiline",
+            "--column",
+            "--byte-offset",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        @[
+            "--multiline",
+            "--show-columns",
+            "--show-byte-offset",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline invert",
+        power,
+        @["--multiline", "-v", "-n", "alpha\\nbeta", "blocks.txt"][..],
+        @[
+            "--multiline",
+            "--invert-match",
+            "--show-line-numbers",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline maximum",
+        power,
+        @["--multiline", "-m", "1", "alpha\\nbeta", "blocks.txt"][..],
+        @[
+            "--multiline",
+            "--max-matches",
+            "1",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline matching files",
+        power,
+        @["--multiline", "-l", "alpha\\nbeta", "blocks.txt"][..],
+        @[
+            "--multiline",
+            "--list-matching-files",
+            "alpha\\nbeta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline nonmatching files",
+        power,
+        @[
+            "--multiline",
+            "--files-without-match",
+            "alpha\\nabsent",
+            "blocks.txt"
+        ][..],
+        @[
+            "--multiline",
+            "--list-non-matching-files",
+            "alpha\\nabsent",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline quiet",
+        power,
+        @["--multiline", "-q", "alpha\\nbeta", "blocks.txt"][..],
+        @["--multiline", "--quiet", "alpha\\nbeta", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline replace",
+        power,
+        @["--multiline", "--replace", "!", "alpha\\nbeta", "blocks.txt"][..],
+        @["--multiline", "--replace", "!", "alpha\\nbeta", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline plain dot",
+        power,
+        @["--multiline", "alpha.beta", "blocks.txt"][..],
+        @["--multiline", "alpha.beta", "blocks.txt"][..],
+        1u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline dotall alpha.beta",
+        power,
+        @[
+            "--multiline",
+            "--multiline-dotall",
+            "alpha.beta",
+            "blocks.txt"
+        ][..],
+        @[
+            "--multiline",
+            "--dot-matches-newline",
+            "alpha.beta",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline dotall zero.*three",
+        power,
+        @[
+            "--multiline",
+            "--multiline-dotall",
+            "zero.*three",
+            "blocks.txt"
+        ][..],
+        @[
+            "--multiline",
+            "--dot-matches-newline",
+            "zero.*three",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "standalone dotall",
+        power,
+        @[
+            "--multiline",
+            "--multiline-dotall",
+            "alpha.beta",
+            "blocks.txt"
+        ][..],
+        @["--dot-matches-newline", "alpha.beta", "blocks.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline multiple patterns",
+        power,
+        @[
+            "--multiline",
+            "--multiline-dotall",
+            "-e",
+            "alpha.beta",
+            "-e",
+            "^middle$",
+            "blocks.txt"
+        ][..],
+        @[
+            "--multiline",
+            "--dot-matches-newline",
+            "--pattern=alpha.beta",
+            "--pattern=^middle$",
+            "blocks.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline stdin",
+        basic,
+        @["--multiline", "alpha\\nbeta"][..],
+        @["--multiline", "alpha\\nbeta"][..],
+        0u32,
+        "zero\nalpha\nbeta",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline large boundary",
+        large,
+        @["--multiline", "-o", "omega\\nxxx", "large.txt"][..],
+        @["--multiline", "--only-matches", "omega\\nxxx", "large.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject oversized multiline",
+        large,
+        @[""][0u64..0u64],
+        @[
+            "--multiline",
+            "--binary-as-text",
+            "--quiet",
+            "alpha",
+            "over-limit.txt"
+        ][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+}
+
+machine run_json_stats_teddy_unicode_cases(
+    paths: @|runner|::OraclePaths,
+    counters: @mutable |runner|::OracleCounters,
+    buffers: @mutable |runner|::OracleBuffers
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    let basic: u64 = |runner|::FIXTURE_BASIC;
+    let power: u64 = |runner|::FIXTURE_POWER;
+    let w2: u64 = |runner|::FIXTURE_W2;
+    let large: u64 = |runner|::FIXTURE_LARGE;
+    let plain: u64 = |canon|::CANON_PLAIN;
+    let dir_c: u64 = |canon|::CANON_DIR;
+    let dir_s: u64 = |canon|::CANON_DIR_SORTED;
+    let json_c: u64 = |canon|::CANON_JSON;
+    let stats_c: u64 = |canon|::CANON_STATS;
+    let stats_dir: u64 = |canon|::CANON_STATS_DIR;
+
+    // JSON & Stats
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "json submatches",
+        power,
+        @["--json", "alpha", "columns.txt"][..],
+        @["--json", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        json_c,
+        false
+    );
+    mutable dense258: [u8; 258];
+    mutable cur258: u64 = 0u64;
+    _ = |support|::append_repeated_byte(@mutable dense258[..], @mutable cur258, 97u8, 257u64);
+    _ = |support|::append_byte(@mutable dense258[..], @mutable cur258, 10u8);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "json dense record",
+        basic,
+        @["--json", "a"][..],
+        @["--json", "a"][..],
+        0u32,
+        @dense258[..],
+        json_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "json escapes",
+        power,
+        @["--json", "alpha", "escaping.txt"][..],
+        @["--json", "alpha", "escaping.txt"][..],
+        0u32,
+        "",
+        json_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "json context",
+        power,
+        @["--json", "-C", "1", "beta", "blocks.txt"][..],
+        @["--json", "--context=1", "beta", "blocks.txt"][..],
+        0u32,
+        "",
+        json_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "json directory",
+        power,
+        @["--json", "--sort", "path", "alpha", "."][..],
+        @["--json", "--sort-paths", "alpha", "."][..],
+        0u32,
+        "",
+        json_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "json no matches",
+        power,
+        @["--json", "absent", "columns.txt"][..],
+        @["--json", "absent", "columns.txt"][..],
+        1u32,
+        "",
+        json_c,
+        false
+    );
+
+    mutable invalid_utf8: [u8; 8];
+    mutable ucur: u64 = 0u64;
+    _ = |support|::append_bytes(@mutable invalid_utf8[..], @mutable ucur, "alpha ");
+    _ = |support|::append_byte(@mutable invalid_utf8[..], @mutable ucur, 255u8);
+    _ = |support|::append_byte(@mutable invalid_utf8[..], @mutable ucur, 10u8);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "json invalid UTF-8",
+        basic,
+        @["--json", "alpha"][..],
+        @["--json", "alpha"][..],
+        0u32,
+        @invalid_utf8[..],
+        |canon|::CANON_JSON_INVALID_UTF8,
+        false
+    );
+
+    mutable nul_stdin: [u8; 12];
+    mutable ncur: u64 = 0u64;
+    _ = |support|::append_bytes(@mutable nul_stdin[..], @mutable ncur, "alpha");
+    _ = |support|::append_byte(@mutable nul_stdin[..], @mutable ncur, 0u8);
+    _ = |support|::append_bytes(@mutable nul_stdin[..], @mutable ncur, "alpha\n");
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "json embedded NUL",
+        basic,
+        @["--json", "--text", "alpha"][..],
+        @["--json", "--binary-as-text", "alpha"][..],
+        0u32,
+        @nul_stdin[..],
+        json_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline json",
+        power,
+        @["--multiline", "--json", "alpha\\nbeta", "blocks.txt"][..],
+        @["--multiline", "--json", "alpha\\nbeta", "blocks.txt"][..],
+        0u32,
+        "",
+        json_c,
+        false
+    );
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "stats occurrences",
+        power,
+        @["--stats", "alpha", "columns.txt"][..],
+        @["--stats", "alpha", "columns.txt"][..],
+        0u32,
+        "",
+        stats_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "stats directory",
+        power,
+        @["--stats", "--sort", "path", "alpha", "."][..],
+        @["--stats", "--sort-paths", "alpha", "."][..],
+        0u32,
+        "",
+        stats_dir,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "stats no matches",
+        power,
+        @["--stats", "absent", "columns.txt"][..],
+        @["--stats", "absent", "columns.txt"][..],
+        1u32,
+        "",
+        stats_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "multiline stats",
+        power,
+        @["--multiline", "--stats", "alpha\\nbeta", "blocks.txt"][..],
+        @["--multiline", "--stats", "alpha\\nbeta", "blocks.txt"][..],
+        0u32,
+        "",
+        stats_c,
+        false
+    );
+
+    // Slim Teddy multi-literal & prefixed regex alternation
+    let t4: str = "TransitionError|BoundarySettlement|VirtualMemoryHost|FilesystemContentRead";
+    let t8: str = "u8x16|u8x32|u8x64|AtomicU64|PageBuffer|MatchSpan|RegexProgram|LiteralSearcher";
+    blocks? |runner|::check_str_case(paths, counters, buffers, "teddy 4-way plain", w2, @[t4, "teddy.txt"][..], @[t4, "teddy.txt"][..], 0u32, "", plain, false);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy 4-way ignore-case",
+        w2,
+        @["-i", t4, "teddy.txt"][..],
+        @["--ignore-case", t4, "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy 4-way count-lines",
+        w2,
+        @["-c", t4, "teddy.txt"][..],
+        @["--count-lines", t4, "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy 4-way count-matches",
+        w2,
+        @["--count-matches", t4, "teddy.txt"][..],
+        @["--count-matches", t4, "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy 4-way only-matches",
+        w2,
+        @["-o", t4, "teddy.txt"][..],
+        @["--only-matches", t4, "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy 4-way line-numbers",
+        w2,
+        @["-n", t4, "teddy.txt"][..],
+        @["--show-line-numbers", t4, "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy 4-way whole-word",
+        w2,
+        @["-w", t4, "teddy.txt"][..],
+        @["--whole-word", t4, "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(paths, counters, buffers, "teddy 8-way plain", w2, @[t8, "teddy.txt"][..], @[t8, "teddy.txt"][..], 0u32, "", plain, false);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy 8-way only-matches",
+        w2,
+        @["-o", t8, "teddy.txt"][..],
+        @["--only-matches", t8, "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy prefixed regex",
+        w2,
+        @["foo[0-9]+|bar[a-z]+", "teddy.txt"][..],
+        @["foo[0-9]+|bar[a-z]+", "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy prefixed only-matches",
+        w2,
+        @["-o", "foo[0-9]+|bar[a-z]+", "teddy.txt"][..],
+        @["--only-matches", "foo[0-9]+|bar[a-z]+", "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy prefixed count-lines",
+        w2,
+        @["-c", "foo[0-9]+|bar[a-z]+", "teddy.txt"][..],
+        @["--count-lines", "foo[0-9]+|bar[a-z]+", "teddy.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy directory parallel",
+        w2,
+        @["TransitionError|PageBuffer|exclude_needle", "."][..],
+        @["TransitionError|PageBuffer|exclude_needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy large 1T",
+        large,
+        @["-j1", "-n", "alpha|omega", "large.txt"][..],
+        @[
+            "--threads=1",
+            "--show-line-numbers",
+            "alpha|omega",
+            "large.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy large MT",
+        large,
+        @["-j4", "-n", "alpha|omega", "large.txt"][..],
+        @[
+            "--threads=4",
+            "--show-line-numbers",
+            "alpha|omega",
+            "large.txt"
+        ][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "teddy large MT count-matches",
+        large,
+        @["-j4", "--count-matches", "alpha|omega", "large.txt"][..],
+        @["--threads=4", "--count-matches", "alpha|omega", "large.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+
+    // UTF-8 Unicode regex & literal cases
+    mutable cafe_ci: [u8; 9];
+    mutable ccur: u64 = 0u64;
+    _ = |support|::append_bytes(@mutable cafe_ci[..], @mutable ccur, "(?i)caf");
+    _ = |support|::append_byte(@mutable cafe_ci[..], @mutable ccur, 195u8);
+    _ = |support|::append_byte(@mutable cafe_ci[..], @mutable ccur, 169u8);
+    let cafe_lit: @[u8] = @cafe_ci[4u64..9u64];
+
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "unicode word plus",
+        w2,
+        @["-o", "\\w+", "unicode.txt"][..],
+        @["--only-matches", "\\w+", "unicode.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "no-unicode word plus",
+        w2,
+        @["-o", "(?-u)\\w+", "unicode.txt"][..],
+        @["--only-matches", "--no-unicode", "\\w+", "unicode.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    let cafe_ci_args: [@[u8]; 2] = [@cafe_ci[..], "unicode.txt"];
+    let cafe_rg_args: [@[u8]; 4] = ["-F", "-i", cafe_lit, "unicode.txt"];
+    let cafe_og_args: [@[u8]; 4] = ["--literal", "--ignore-case", cafe_lit, "unicode.txt"];
+    blocks? |runner|::check_case(paths, counters, buffers, "unicode inline ci cafe", w2, @cafe_ci_args[..], @cafe_ci_args[..], 0u32, "", plain, false);
+    blocks? |runner|::check_case(paths, counters, buffers, "unicode literal ci cafe", w2, @cafe_rg_args[..], @cafe_og_args[..], 0u32, "", plain, false);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "unicode literal whole-word",
+        w2,
+        @["-F", "-w", "foo", "unicode.txt"][..],
+        @["--literal", "--whole-word", "foo", "unicode.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "unicode dot CJK",
+        w2,
+        @["^.$", "unicode.txt"][..],
+        @["--unicode", "^.$", "unicode.txt"][..],
+        0u32,
+        "",
+        plain,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "no-unicode dot CJK miss",
+        w2,
+        @["(?-u)^.$", "unicode.txt"][..],
+        @["--no-unicode", "^.$", "unicode.txt"][..],
+        1u32,
+        "",
+        plain,
+        false
+    );
+
+    // .git/info/exclude + .gitignore negation
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "git info exclude parallel",
+        w2,
+        @["exclude_needle", "."][..],
+        @["exclude_needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "git info exclude sorted",
+        w2,
+        @["--sort", "path", "exclude_needle", "."][..],
+        @["--sort-paths", "exclude_needle", "."][..],
+        0u32,
+        "",
+        dir_s,
+        false
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "git info exclude no-ignore-vcs",
+        w2,
+        @["--no-ignore-vcs", "exclude_needle", "."][..],
+        @["--no-ignore-vcs", "exclude_needle", "."][..],
+        0u32,
+        "",
+        dir_c,
+        false
+    );
+}
+
+machine run_rejection_cases(
+    paths: @|runner|::OraclePaths,
+    counters: @mutable |runner|::OracleCounters,
+    buffers: @mutable |runner|::OracleBuffers
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch
+{
+    let basic: u64 = |runner|::FIXTURE_BASIC;
+    let plain: u64 = |canon|::CANON_PLAIN;
+    let none: [str; 1] = [""];
+    let no_rg: @[str] = @none[0u64..0u64];
+
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -i", basic, no_rg, @["-i", "needle", "cases.txt"][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -l", basic, no_rg, @["-l", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -c", basic, no_rg, @["-c", "needle", "lines.txt"][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -o", basic, no_rg, @["-o", "needle", "lines.txt"][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -F", basic, no_rg, @["-F", "needle", "lines.txt"][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -u", basic, no_rg, @["-u", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -f", basic, no_rg, @["-f", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -g", basic, no_rg, @["-g", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -t", basic, no_rg, @["-t", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -T", basic, no_rg, @["-T", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -L", basic, no_rg, @["-L", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -r", basic, no_rg, @["-r", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -U", basic, no_rg, @["-U", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -b", basic, no_rg, @["-b", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject short -p", basic, no_rg, @["-p", "needle", "."][..], 2u32, "", plain, true);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject missing replacement",
+        basic,
+        no_rg,
+        @["needle", "lines.txt", "--replace"][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject boolean value",
+        basic,
+        no_rg,
+        @["--json=1", "needle", "lines.txt"][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject oversized pattern file",
+        basic,
+        no_rg,
+        @["--literal", "--pattern-file=.patterns/oversized", "words.txt"][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject too many file patterns",
+        basic,
+        no_rg,
+        @["--pattern-file=.patterns/too-many", "words.txt"][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject pattern file overflow",
+        basic,
+        no_rg,
+        @[
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "--pattern-file=.patterns/empty",
+            "words.txt"
+        ][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject glob overflow",
+        basic,
+        no_rg,
+        @[
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "--glob=*",
+            "needle",
+            "."
+        ][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject type overflow",
+        basic,
+        no_rg,
+        @[
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "--type=rust",
+            "needle",
+            "."
+        ][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+    blocks? |runner|::check_str_case(paths, counters, buffers, "reject bare dash", basic, no_rg, @["--literal", "a+b", "-"][..], 2u32, "a+b\n", plain, true);
+    blocks? |runner|::check_str_case(
+        paths,
+        counters,
+        buffers,
+        "reject legacy --fixed-strings",
+        basic,
+        no_rg,
+        @["--fixed-strings", "needle", "lines.txt"][..],
+        2u32,
+        "",
+        plain,
+        true
+    );
+}

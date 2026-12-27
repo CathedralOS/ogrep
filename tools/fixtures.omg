@@ -1,0 +1,597 @@
+// Pure-Omega fixture tree generators for `ogrep-tools oracle`.
+// Builds the `basic`, `tree`, `power`, `w2`, `large`, `links`, and `loop`
+// test directories inside an isolated scratch directory using only safe
+// `{system}/filesystem` operations.
+
+use support.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+public machine build_basic_fixture(
+    root: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery + |vm|::OsPageMemory
+{
+    let part1: bool8 = blocks? |support|::write_file_at(root, ".git/metadata", "needle inside git\n") && blocks? |support|::write_file_at(
+        root,
+        ".hidden",
+        "needle hidden\n"
+    ) && blocks? |support|::write_file_at(root, ".private/note", "needle private\n") && blocks? |support|::write_file_at(
+        root,
+        ".gitignore",
+        "*.log\nbuild/\n!important.log\n**/generated/*.txt\n"
+    ) && blocks? |support|::write_file_at(root, "debug.log", "needle ignored\n") && blocks? |support|::write_file_at(root, "important.log", "needle kept\n")
+        && blocks? |support|::write_file_at(root, "build/output.txt", "needle build\n") && blocks? |support|::write_file_at(
+        root,
+        "generated/root.txt",
+        "needle generated\n"
+    ) && blocks? |support|::write_file_at(root, "sub/.gitignore", "*.tmp\r\n/local.txt\r\n!keep.tmp\r\n") && blocks? |support|::write_file_at(
+        root,
+        "sub/local.txt",
+        "needle local\n"
+    ) && blocks? |support|::write_file_at(root, "sub/ignored.tmp", "needle tmp\n") && blocks? |support|::write_file_at(root, "sub/keep.tmp", "needle keep\n")
+        && blocks? |support|::write_file_at(root, "sub/deep/local.txt", "needle deep\nnext\nneedle again\n") && blocks? |support|::write_file_at(
+        root,
+        "sub/deep/ignored.tmp",
+        "needle nested tmp\n"
+    ) && blocks? |support|::write_file_at(root, "sub/generated/code.txt", "needle nested generated\n") && blocks? |support|::write_file_at(
+        root,
+        "sub/generated/code.md",
+        "needle generated markdown\n"
+    ) && blocks? |support|::write_file_at(root, "sibling/visible.tmp", "needle sibling\n") && blocks? |support|::write_file_at(
+        root,
+        "sibling/local.txt",
+        "needle sibling local\n"
+    );
+
+    let part2: bool8 = part1 && blocks? |support|::write_file_at(
+        root,
+        "lines.txt",
+        "zero\none\nneedle needle needle\nthree\nfour\nfive\nsix\nseven\nneedle\nafter\nneedle last\nend\n"
+    ) && blocks? |support|::write_file_at(root, "cases.txt", "needle\nNeedle\nNEEDLE\nneedles\nhayneedle\nneedle_1\n(needle)\n") && blocks? |support|::write_file_at(
+        root,
+        "words.txt",
+        "alpha beta\nalpha\tbeta\nAlpha42\nbeta_07 = 1234;\ncat dog\ncot\ncoat\ncolor\ncolour\ncool\ncl\nccc\n\n7\n12345\nfile.txt fileXtxt a+b [ok] (test) * ?.!\npath\\needle\\file\n"
+    ) && blocks? |support|::write_file_at(root, "alternating.txt", "yes\nno\nyes\nno\nyes\nno\n") && blocks? |support|::write_file_at(
+        root,
+        "windows.txt",
+        "first\r\nneedle CRLF\r\nlast\r\n"
+    ) && blocks? |support|::write_file_at(root, "no newline.txt", "start\nno final needle") && blocks? |support|::write_file_at(root, "empty.txt", "")
+        && blocks? |support|::write_file_at(root, ".patterns/literal", "a+b") && blocks? |support|::write_file_at(
+        root,
+        ".patterns/crlf",
+        "^alpha\r\n^coat$\r\n"
+    ) && blocks? |support|::write_file_at(root, ".patterns/blank", "^alpha\n\n^coat$\n") && blocks? |support|::write_file_at(root, ".patterns/empty", "")
+        && blocks? |support|::write_file_at(root, ".patterns/upper", "Needle\n") && blocks? |support|::write_file_at(root, ".patterns/prefix", "nee\n");
+
+    let result_value: bool8 = match part2 {
+        false -> false,
+        true ->
+            blocks? write_binary_blob(root) && blocks? write_long_line_file(root) && blocks? write_too_many_patterns(root) && blocks? write_oversized_pattern_file(root)
+    };
+    result_value
+
+    machine write_binary_blob(
+        root: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable blob: [u8; 64];
+        mutable cursor: u64 = 0u64;
+        _ = |support|::append_byte(@mutable blob[..], @mutable cursor, 0u8);
+        _ = |support|::append_byte(@mutable blob[..], @mutable cursor, 1u8);
+        _ = |support|::append_bytes(@mutable blob[..], @mutable cursor, "binary_hit");
+        _ = |support|::append_byte(@mutable blob[..], @mutable cursor, 0u8);
+        _ = |support|::append_bytes(@mutable blob[..], @mutable cursor, "\nsecond binary_hit\n");
+        let total: u64 = |support|::min_u64(cursor, 64u64);
+        blocks? |support|::write_file_at(root, "binary/blob.bin", @blob[0u64..total])
+    }
+
+    machine write_long_line_file(
+        root: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery + |vm|::OsPageMemory
+    {
+        let result_value: bool8 = match |pages|::allocate_bytes(8192u64) {
+            |pages|::ZeroedAllocation::Failed -> false,
+            |pages|::ZeroedAllocation::Ready { storage as page_buf } -> {
+                mutable storage: |pages|::PageBuffer<u8> = move page_buf;
+                mutable cursor: u64 = 0u64;
+                let slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable storage);
+                _ = |support|::append_repeated_byte(slice, @mutable cursor, 120u8, 4097u64);
+                _ = |support|::append_bytes(slice, @mutable cursor, "needle");
+                _ = |support|::append_repeated_byte(slice, @mutable cursor, 121u8, 1536u64);
+                _ = |support|::append_byte(slice, @mutable cursor, 10u8);
+                let total: u64 = |support|::min_u64(cursor, slice.length);
+                let written: bool8 = blocks? |support|::write_file_at(root, "long.txt", @slice[0u64..total]);
+                |pages|::release_plain::<u8>(move storage);
+                written
+            }
+        };
+        result_value
+    }
+
+    machine write_too_many_patterns(
+        root: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable buf: [u8; 514];
+        fill_pairs(@mutable buf[..], 0u64);
+        blocks? |support|::write_file_at(root, ".patterns/too-many", @buf[..])
+
+        machine fill_pairs(
+            buf: @mutable [u8],
+            index: u64
+        )
+            requires buf.length == 514u64 && index <= 257u64
+            reaches none
+            terminates by 257u64 - index
+        {
+            match index < 257u64 {
+                false -> {},
+                true -> {
+                    buf[index * 2u64] = 120u8;
+                    buf[index * 2u64 + 1u64] = 10u8;
+                    fill_pairs(buf, index + 1u64)
+                }
+            };
+        }
+    }
+
+    machine write_oversized_pattern_file(
+        root: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery + |vm|::OsPageMemory
+    {
+        let result_value: bool8 = match |pages|::allocate_bytes(1052672u64) {
+            |pages|::ZeroedAllocation::Failed -> false,
+            |pages|::ZeroedAllocation::Ready { storage as page_buf } -> {
+                mutable storage: |pages|::PageBuffer<u8> = move page_buf;
+                mutable cursor: u64 = 0u64;
+                let slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable storage);
+                let ok: bool8 = |support|::append_repeated_byte(slice, @mutable cursor, 120u8, 1048577u64);
+                let total: u64 = |support|::min_u64(cursor, slice.length);
+                let written: bool8 = ok && blocks? |support|::write_file_at(root, ".patterns/oversized", @slice[0u64..total]);
+                |pages|::release_plain::<u8>(move storage);
+                written
+            }
+        };
+        result_value
+    }
+}
+
+public machine build_tree_fixture(
+    root: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    blocks? |support|::write_file_at(root, ".git/HEAD", "") && blocks? |support|::write_file_at(root, ".gitignore", "*.log\n") && blocks? |support|::write_file_at(
+        root,
+        ".ignore",
+        "!restored.log\n*.tmp\n"
+    ) && blocks? |support|::write_file_at(root, ".rgignore", "!restored.tmp\nrg-only.dat\n") && blocks? |support|::write_file_at(
+        root,
+        "vcs.log",
+        "needle vcs\n"
+    ) && blocks? |support|::write_file_at(root, "restored.log", "needle ignore override\n") && blocks? |support|::write_file_at(
+        root,
+        "ignored.tmp",
+        "needle ignore\n"
+    ) && blocks? |support|::write_file_at(root, "restored.tmp", "needle rgignore override\n") && blocks? |support|::write_file_at(
+        root,
+        "rg-only.dat",
+        "needle rgignore\n"
+    ) && blocks? |support|::write_file_at(root, "zeta.rs", "needle rust\n") && blocks? |support|::write_file_at(root, "docs/entry.md", "needle markdown\n")
+        && blocks? |support|::write_file_at(root, "docs/ignored.log", "needle inherited ignore\n") && blocks? |support|::write_file_at(
+        root,
+        "docs/.hidden.log",
+        "needle hidden override\n"
+    ) && blocks? |support|::write_file_at(root, "helpers/test.rs", "needle helper\n") && blocks? |support|::write_file_at(
+        root,
+        "src/.ignore",
+        "local.dat\nother.dat\n"
+    ) && blocks? |support|::write_file_at(root, "src/.rgignore", "!other.dat\n") && blocks? |support|::write_file_at(
+        root,
+        "src/local.dat",
+        "needle local ignore\n"
+    ) && blocks? |support|::write_file_at(root, "src/other.dat", "needle local override\n") && blocks? |support|::write_file_at(
+        root,
+        "src/archive/old.rs",
+        "needle old\n"
+    ) && blocks? |support|::write_file_at(root, "src/main.rs", "needle main\nneedle second\n") && blocks? |support|::write_file_at(
+        root,
+        "src/test.rs",
+        "needle test\n"
+    ) && blocks? |support|::write_file_at(root, "src/script.py", "needle python\n") && blocks? |support|::write_file_at(root, "alpha.PY", "needle uppercase\n")
+        && blocks? |support|::write_file_at(root, "local.dat", "needle outside\n")
+}
+
+public machine build_power_fixture(
+    root: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable cols: [u8; 64];
+    mutable cols_cursor: u64 = 0u64;
+    _ = |support|::append_bytes(@mutable cols[..], @mutable cols_cursor, "first\r\n");
+    _ = |support|::append_byte(@mutable cols[..], @mutable cols_cursor, 195u8);
+    _ = |support|::append_byte(@mutable cols[..], @mutable cols_cursor, 169u8);
+    _ = |support|::append_bytes(@mutable cols[..], @mutable cols_cursor, " alpha alpha\r\nlast alpha");
+
+    mutable esc: [u8; 64];
+    mutable esc_cursor: u64 = 0u64;
+    _ = |support|::append_bytes(@mutable esc[..], @mutable esc_cursor, "quote \" slash \\ tab\talpha");
+    _ = |support|::append_byte(@mutable esc[..], @mutable esc_cursor, 8u8);
+    _ = |support|::append_byte(@mutable esc[..], @mutable esc_cursor, 12u8);
+    _ = |support|::append_byte(@mutable esc[..], @mutable esc_cursor, 1u8);
+    _ = |support|::append_byte(@mutable esc[..], @mutable esc_cursor, 31u8);
+    _ = |support|::append_bytes(@mutable esc[..], @mutable esc_cursor, "\r\n");
+
+    blocks? |support|::write_file_at(root, "blocks.txt", "zero\nprefix alpha\nbeta suffix\nthree\nalpha\nbeta\nstart one\nmiddle\nend\nstart two\nend")
+        && blocks? |support|::write_file_at(root, "columns.txt", @cols[0u64..|support|::min_u64(cols_cursor, 64u64)]) && blocks? |support|::write_file_at(
+        root,
+        "miss.txt",
+        "contains no hits\n"
+    ) && blocks? |support|::write_file_at(root, "escaping.txt", @esc[0u64..|support|::min_u64(esc_cursor, 64u64)])
+}
+
+public machine build_w2_fixture(
+    root: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    // Exact UTF-8 bytes for:
+    //   "café Привет\nCAFÉ привет\n中\nfooé foo! éfoo\nplain ascii\n"
+    mutable uni: [u8; 128];
+    mutable cur: u64 = 0u64;
+    _ = |support|::append_bytes(@mutable uni[..], @mutable cur, "caf");
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 195u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 169u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 32u8);
+    // Привет
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 208u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 159u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 209u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 128u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 208u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 184u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 208u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 178u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 208u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 181u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 209u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 130u8);
+    _ = |support|::append_bytes(@mutable uni[..], @mutable cur, "\nCAF");
+    // É
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 195u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 137u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 32u8);
+    // привет
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 208u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 191u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 209u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 128u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 208u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 184u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 208u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 178u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 208u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 181u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 209u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 130u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 10u8);
+    // 中 (E4 B8 AD)
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 228u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 184u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 173u8);
+    _ = |support|::append_bytes(@mutable uni[..], @mutable cur, "\nfoo");
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 195u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 169u8);
+    _ = |support|::append_bytes(@mutable uni[..], @mutable cur, " foo! ");
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 195u8);
+    _ = |support|::append_byte(@mutable uni[..], @mutable cur, 169u8);
+    _ = |support|::append_bytes(@mutable uni[..], @mutable cur, "foo\nplain ascii\n");
+
+    blocks? |support|::write_file_at(root, ".git/HEAD", "ref: refs/heads/main\n") && blocks? |support|::write_file_at(
+        root,
+        ".git/info/exclude",
+        "*.excl\nsecret/\n"
+    ) && blocks? |support|::write_file_at(root, ".gitignore", "!keep.excl\n") && blocks? |support|::write_file_at(
+        root,
+        "dropped.excl",
+        "exclude_needle dropped\n"
+    ) && blocks? |support|::write_file_at(root, "keep.excl", "exclude_needle kept\n") && blocks? |support|::write_file_at(
+        root,
+        "secret/hidden.txt",
+        "exclude_needle secret\n"
+    ) && blocks? |support|::write_file_at(root, "visible.txt", "exclude_needle visible\n") && blocks? |support|::write_file_at(
+        root,
+        "teddy.txt",
+        "line one TransitionError here\nplain text no match\nBoundarySettlement and VirtualMemoryHost on same line\nmixed case virtualmemoryhost and FILESYSTEMCONTENTREAD\nword check: TransitionErrorX TransitionError _BoundarySettlement\nu8x16 u8x32 u8x64 AtomicU64\nPageBuffer MatchSpan RegexProgram LiteralSearcher\nprefixed foo123 bar_abc fooX bar99 baz123\noverlap ab abc a\n"
+    ) && blocks? |support|::write_file_at(root, "unicode.txt", @uni[0u64..|support|::min_u64(cur, 128u64)])
+}
+
+public machine build_large_fixture(
+    root: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery + |vm|::OsPageMemory
+{
+    let result_value: bool8 = match blocks? |support|::ensure_dir_all(root) {
+        false -> false,
+        true -> blocks? write_large_txt(root) && blocks? write_over_limit_txt(root)
+    };
+    result_value
+
+    machine write_large_txt(
+        root: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |vm|::OsPageMemory
+    {
+        mutable file_path: [u8; 1024];
+        let path_len: u64 = |support|::join_path(root, "large.txt", @mutable file_path[..]);
+        let path_slice: @[u8] = @file_path[0u64..path_len];
+        let result_value: bool8 = match path_len > 0u64 && |byte_obs|::no_nul(path_slice) {
+            false -> false,
+            true ->
+                match |pages|::allocate_bytes(1048576u64) {
+                    |pages|::ZeroedAllocation::Failed -> false,
+                    |pages|::ZeroedAllocation::Ready { storage as page_buf } -> {
+                        mutable storage: |pages|::PageBuffer<u8> = move page_buf;
+                        let block_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable storage);
+                        let ok: bool8 = match block_slice.length >= 1048576u64 {
+                            false -> false,
+                            true -> {
+                                fill_filler_block(block_slice, 0u64);
+                                blocks? stream_large_file(path_slice, @block_slice[0u64..1048576u64])
+                            }
+                        };
+                        |pages|::release_plain::<u8>(move storage);
+                        ok
+                    }
+                }
+        };
+        result_value
+    }
+
+    machine fill_filler_block(
+        block: @mutable [u8],
+        line_index: u64
+    )
+        requires block.length >= 1048576u64 && line_index <= 1024u64
+        reaches none
+        terminates by 1024u64 - line_index
+    {
+        match line_index < 1024u64 {
+            false -> {},
+            true -> {
+                let base: u64 = line_index * 1024u64;
+                mutable cur: u64 = base;
+                _ = |support|::append_repeated_byte(block, @mutable cur, 120u8, 1023u64);
+                _ = |support|::append_byte(block, @mutable cur, 10u8);
+                fill_filler_block(block, line_index + 1u64)
+            }
+        };
+    }
+
+    machine stream_large_file(
+        path_slice: @[u8],
+        one_mib_filler: @[u8]
+    ) -> bool8
+        requires one_mib_filler.length == 1048576u64 && |byte_obs|::no_nul(path_slice)
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let result_value: bool8 = match blocks? |fs|::Filesystem::create(path_slice as + |fs_paths|::Path) {
+            |fs|::OpenResult::Error { kind as _ } -> false,
+            |fs|::OpenResult::Ok { file } -> {
+                mutable boundary_line: [u8; 1024];
+                mutable bcur: u64 = 0u64;
+                _ = |support|::append_repeated_byte(@mutable boundary_line[..], @mutable bcur, 120u8, 1015u64);
+                _ = |support|::append_bytes(@mutable boundary_line[..], @mutable bcur, "omega\n");
+                let b_len: u64 = |support|::min_u64(bcur, 1024u64);
+
+                let head_ok: bool8 = blocks? write_fully(file, "alpha\n") && blocks? write_fully(file, @one_mib_filler[0u64..1047552u64]) && blocks? write_fully(
+                    file,
+                    @boundary_line[0u64..b_len]
+                );
+                let body_ok: bool8 = head_ok && blocks? write_blocks(file, one_mib_filler, 19u64);
+                let tail_ok: bool8 = body_ok && blocks? write_fully(file, "alpha final\nlast omega\n");
+                _ = blocks? |fs|::Filesystem::close(file);
+                tail_ok
+            }
+        };
+        result_value
+    }
+
+    machine write_blocks(
+        file: |fs|::File,
+        block: @[u8],
+        remaining: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let more: bool8 = remaining > 0u64;
+        let wrote_ok: bool8 = match more {
+            false -> true,
+            true -> blocks? write_fully(file, block)
+        };
+        transition {
+            !more -> true,
+            !wrote_ok -> false,
+            _ -> blocks? write_blocks(file, block, remaining - 1u64)
+        }
+    }
+
+    machine write_fully(
+        file: |fs|::File,
+        bytes: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        blocks? step(file, bytes, 0u64)
+
+        machine step(
+            file: |fs|::File,
+            bytes: @[u8],
+            offset: u64
+        ) -> bool8
+            requires offset <= bytes.length
+            blocks?
+            terminates?
+            reaches |fs_auth|::FilesystemContentWrite
+        {
+            mutable next_offset: u64 = offset;
+            mutable keep_going: bool8 = false;
+            mutable done_ok: bool8 = true;
+            match offset < bytes.length {
+                false -> {},
+                true ->
+                    match blocks? |fs|::Filesystem::write(file, @bytes[offset..bytes.length]) {
+                        |fs|::IoResult::Ok { count } ->
+                            match count > 0u64 && count <= bytes.length - offset {
+                                true -> {
+                                    next_offset = offset + count;
+                                    keep_going = true;
+                                },
+                                false -> {
+                                    done_ok = false;
+                                }
+                            },
+                        |fs|::IoResult::Error { kind as _ } -> {
+                            done_ok = false;
+                        }
+                    }
+            };
+            transition keep_going && next_offset <= bytes.length {
+                true -> blocks? step(file, bytes, next_offset),
+                false -> done_ok
+            }
+        }
+    }
+
+    machine write_over_limit_txt(
+        root: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable file_path: [u8; 1024];
+        let path_len: u64 = |support|::join_path(root, "over-limit.txt", @mutable file_path[..]);
+        let path_slice: @[u8] = @file_path[0u64..path_len];
+        let result_value: bool8 = match path_len > 0u64 && |byte_obs|::no_nul(path_slice) {
+            false -> false,
+            true ->
+                match blocks? |fs|::Filesystem::create(path_slice as + |fs_paths|::Path) {
+                    |fs|::OpenResult::Error { kind as _ } -> false,
+                    |fs|::OpenResult::Ok { file } -> {
+                        let wrote: bool8 = blocks? write_fully(file, "alpha\n");
+                        let sized: bool8 = match blocks? |fs|::Filesystem::set_len(file, 67108865i64) {
+                            |fs|::UnitResult::Ok -> true,
+                            |fs|::UnitResult::Error { kind as _ } -> false
+                        };
+                        _ = blocks? |fs|::Filesystem::close(file);
+                        wrote && sized
+                    }
+                }
+        };
+        result_value
+    }
+}
+
+public machine try_build_links_fixture(
+    fixtures_root: @[u8],
+    name: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable dir_path: [u8; 1024];
+    let dir_len: u64 = |support|::join_path(fixtures_root, name, @mutable dir_path[..]);
+    let dir_slice: @[u8] = @dir_path[0u64..dir_len];
+    let result_value: bool8 = match blocks? |support|::ensure_dir_all(dir_slice) {
+        false -> false,
+        true ->
+            match |support|::bytes_equal(name, "loop") {
+                true -> {
+                    let wrote: bool8 = blocks? |support|::write_file_at(dir_slice, "visible.txt", "needle visible\n");
+                    mutable link_path: [u8; 1024];
+                    let link_len: u64 = |support|::join_path(dir_slice, "linked-dir", @mutable link_path[..]);
+                    let link_slice: @[u8] = @link_path[0u64..link_len];
+                    wrote && |byte_obs|::no_nul(dir_slice) && |byte_obs|::no_nul(link_slice) && match blocks? |fs|::Filesystem::symlink(
+                            dir_slice as + |fs_paths|::Path,
+                            link_slice as + |fs_paths|::Path
+                        ) {
+                        |fs|::UnitResult::Ok -> true,
+                        |fs|::UnitResult::Error { kind as _ } -> false
+                    }
+                },
+                false -> {
+                    mutable targets_dir: [u8; 1024];
+                    let targets_len: u64 = |support|::join_path(fixtures_root, "links-targets", @mutable targets_dir[..]);
+                    let targets_slice: @[u8] = @targets_dir[0u64..targets_len];
+                    let wrote_dir: bool8 = blocks? |support|::write_file_at(targets_slice, "nested.txt", "needle dir\n");
+                    let wrote_file: bool8 = blocks? |support|::write_file_at(fixtures_root, "target.txt", "needle file\n");
+
+                    mutable target_file: [u8; 1024];
+                    let tf_len: u64 = |support|::join_path(fixtures_root, "target.txt", @mutable target_file[..]);
+                    mutable link_file: [u8; 1024];
+                    let lf_len: u64 = |support|::join_path(dir_slice, "linked-file", @mutable link_file[..]);
+                    mutable link_dir: [u8; 1024];
+                    let ld_len: u64 = |support|::join_path(dir_slice, "linked-dir", @mutable link_dir[..]);
+
+                    let tf_slice: @[u8] = @target_file[0u64..tf_len];
+                    let lf_slice: @[u8] = @link_file[0u64..lf_len];
+                    let ld_slice: @[u8] = @link_dir[0u64..ld_len];
+
+                    let file_link_ok: bool8 = wrote_dir && wrote_file && |byte_obs|::no_nul(tf_slice) && |byte_obs|::no_nul(lf_slice) && match blocks? |fs|::Filesystem::symlink(
+                            tf_slice as + |fs_paths|::Path,
+                            lf_slice as + |fs_paths|::Path
+                        ) {
+                        |fs|::UnitResult::Ok -> true,
+                        |fs|::UnitResult::Error { kind as _ } -> false
+                    };
+                    let dir_link_ok: bool8 = file_link_ok && |byte_obs|::no_nul(targets_slice) && |byte_obs|::no_nul(ld_slice) && match blocks? |fs|::Filesystem::symlink(
+                            targets_slice as + |fs_paths|::Path,
+                            ld_slice as + |fs_paths|::Path
+                        ) {
+                        |fs|::UnitResult::Ok -> true,
+                        |fs|::UnitResult::Error { kind as _ } -> false
+                    };
+                    dir_link_ok
+                }
+            }
+    };
+    result_value
+}

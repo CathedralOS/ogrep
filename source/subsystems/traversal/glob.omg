@@ -1,0 +1,1070 @@
+// Path glob matching (`*`, `?`, `**`, `[...]`, `{a,b}` with `\` byte escaping
+// and `/` or `\` separator normalization) plus the 39 built-in file types and
+// 13 aliases powering `--glob`, `--iglob`, `-t`, and `-T` for `traversal/`.
+// Unit tests live in `test_glob()` below, registered under `test_glob_suite` in
+// `source/tests.omg`.
+
+use {omega}/language/core/collections/slice.omg;
+
+// Candidates use either path separator. In patterns a backslash quotes the
+// following byte, including a metacharacter inside a bracket expression.
+machine path_byte(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition byte == 92 {
+        true -> 47,
+        false -> byte
+    }
+}
+
+machine in_range(
+    byte: u8,
+    lower: u8,
+    upper: u8,
+    case_insensitive: bool8
+) -> bool8
+    reaches none
+{
+    let alternate: u8 = byte ^ 32;
+    let folded: u8 = byte | 32;
+    (lower <= byte && byte <= upper) || (case_insensitive && folded >= 97 && folded <= 122 && lower <= alternate && alternate <= upper)
+}
+
+data Atom [copy] {
+    next: u64;
+    accepts: bool8;
+}
+
+machine class_body(
+    pattern: @[u8],
+    cursor: u64,
+    byte: u8,
+    case_insensitive: bool8,
+    inverted: bool8,
+    first: bool8,
+    found: bool8
+) -> Atom
+    terminates?
+    reaches none
+{
+    let can_read: bool8 = cursor < pattern.length && (first || pattern[cursor] != 93);
+    let start: u64 = match cursor < pattern.length {
+        true ->
+            match pattern[cursor] == 92 {
+                true -> cursor + 1,
+                false -> cursor
+            },
+        false -> cursor
+    };
+    let is_range: bool8 = can_read && start < pattern.length && start + 1 < pattern.length && pattern[start + 1] == 45 && start + 2 < pattern.length
+        && pattern[start + 2] != 93;
+    let range_end: u64 = match is_range && start + 2 < pattern.length {
+        true ->
+            match pattern[start + 2] == 92 {
+                true -> start + 3,
+                false -> start + 2
+            },
+        false -> start
+    };
+    let range_found: bool8 = match is_range && start < pattern.length && range_end < pattern.length {
+        true -> found || (byte != 47 && in_range(byte, pattern[start], pattern[range_end], case_insensitive)),
+        false -> found
+    };
+    let single_found: bool8 = match can_read && !is_range && start < pattern.length {
+        true -> found || in_range(byte, pattern[start], pattern[start], case_insensitive),
+        false -> found
+    };
+    transition {
+        cursor >= pattern.length -> Atom { next: 0, accepts: false },
+        !first && pattern[cursor] == 93 -> Atom {
+                next: cursor + 1,
+                accepts: found != inverted && !(inverted && byte == 47)
+            },
+        start >= pattern.length -> Atom { next: 0, accepts: false },
+        is_range && (range_end >= pattern.length || range_end <= cursor) -> Atom { next: 0, accepts: false },
+        is_range -> class_body(pattern, range_end + 1, byte, case_insensitive, inverted, false, range_found),
+        _ -> class_body(pattern, start + 1, byte, case_insensitive, inverted, false, single_found)
+    }
+}
+
+machine match_atom(
+    pattern: @[u8],
+    cursor: u64,
+    byte: u8,
+    case_insensitive: bool8
+) -> Atom
+    terminates?
+    reaches none
+{
+    let result_value: Atom = match {
+        cursor >= pattern.length -> Atom { next: 0, accepts: false },
+        pattern[cursor] == 63 -> Atom { next: cursor + 1, accepts: byte != 47 },
+        pattern[cursor] == 91 -> {
+            let start: u64 = cursor + 1;
+            match start < pattern.length && (pattern[start] == 33 || pattern[start] == 94) {
+                true -> class_body(pattern, start + 1, byte, case_insensitive, true, true, false),
+                false -> class_body(pattern, start, byte, case_insensitive, false, true, false)
+            }
+        },
+        _ -> {
+            let literal: u64 = match pattern[cursor] == 92 {
+                true -> cursor + 1,
+                false -> cursor
+            };
+            match literal < pattern.length {
+                true -> Atom {
+                        next: literal + 1,
+                        accepts: in_range(byte, pattern[literal], pattern[literal], case_insensitive)
+                    },
+                false -> Atom { next: 0, accepts: false }
+            }
+        }
+    };
+    result_value
+}
+
+// A complete **/ component can consume zero directories. An embedded **,
+// as in prefix**/name, still requires the following slash.
+machine directory_star(
+    pattern: @[u8],
+    cursor: u64,
+    in_group: bool8
+) -> bool8
+    reaches none
+{
+    cursor < pattern.length && cursor + 1 < pattern.length && cursor + 2 < pattern.length && pattern[cursor + 2] == 47 && (cursor == 0 || pattern[cursor - 1] == 47
+        || (in_group && (pattern[cursor - 1] == 123 || pattern[cursor - 1] == 44)))
+}
+
+machine next_separator(
+    candidate: @[u8],
+    position: u64
+) -> u64
+    terminates?
+    reaches none
+{
+    let is_separator: bool8 = position < candidate.length && path_byte(candidate[position]) == 47;
+    transition {
+        position >= candidate.length || is_separator -> position,
+        _ -> next_separator(candidate, position + 1)
+    }
+}
+
+// Keep the last '*' in this component and the last '**' across components.
+// Both retry positions only advance. The bounded state machine below also
+// handles ambiguous component boundaries, as in *[a/]* against a/.
+machine match_path(
+    pattern: @[u8],
+    candidate: @[u8],
+    case_insensitive: bool8,
+    cursor: u64,
+    position: u64,
+    star: u64,
+    retry: u64,
+    globstar: u64,
+    restart: u64,
+    directory_only: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let at_end: bool8 = cursor == pattern.length && position == candidate.length;
+    let use_alternatives: bool8 = !at_end && cursor < pattern.length && (pattern[cursor] == 123 || (star > 0 && pattern[cursor] == 91 && match_atom(
+        pattern,
+        cursor,
+        47,
+        false
+    ).accepts));
+    let is_star: bool8 = !at_end && !use_alternatives && cursor < pattern.length && pattern[cursor] == 42;
+    let after: u64 = match cursor < pattern.length {
+        true -> cursor + 1,
+        false -> cursor
+    };
+    let is_dir_star: bool8 = is_star && after < pattern.length && pattern[after] == 42 && after + 1 < pattern.length && directory_star(pattern, cursor, false);
+    let atom: Atom = match !at_end && !use_alternatives && !is_star && position < candidate.length {
+        true -> match_atom(pattern, cursor, path_byte(candidate[position]), case_insensitive),
+        false -> Atom { next: 0, accepts: false }
+    };
+    let can_retry_star: bool8 = !at_end && !use_alternatives && !is_star && !(atom.accepts && position < candidate.length) && star > 0 && retry < candidate.length
+        && path_byte(candidate[retry]) != 47;
+    let boundary: u64 = match !at_end && !use_alternatives && !is_star && !(atom.accepts && position < candidate.length) && !can_retry_star && globstar > 0
+            && restart < candidate.length {
+        true ->
+            match directory_only {
+                true -> next_separator(candidate, restart),
+                false -> restart
+            },
+        false -> candidate.length
+    };
+    transition {
+        cursor == pattern.length && position == candidate.length -> true,
+        use_alternatives -> match_alternatives(pattern, candidate, case_insensitive),
+        cursor < pattern.length && pattern[cursor] == 42 && (after >= pattern.length || pattern[after] != 42) ->
+            match_path(pattern, candidate, case_insensitive, after, position, after, position, globstar, restart, directory_only),
+        cursor < pattern.length && pattern[cursor] == 42 && after + 1 < pattern.length && is_dir_star ->
+            match_path(pattern, candidate, case_insensitive, after + 2, position, 0, 0, after + 2, position, true),
+        cursor < pattern.length && pattern[cursor] == 42 && after < pattern.length ->
+            match_path(pattern, candidate, case_insensitive, after + 1, position, 0, 0, after + 1, position, false),
+        atom.accepts && position < candidate.length ->
+            match_path(pattern, candidate, case_insensitive, atom.next, position + 1, star, retry, globstar, restart, directory_only),
+        can_retry_star && retry < candidate.length ->
+            match_path(pattern, candidate, case_insensitive, star, retry + 1, star, retry + 1, globstar, restart, directory_only),
+        globstar > 0 && restart < candidate.length && boundary < candidate.length ->
+            match_path(pattern, candidate, case_insensitive, globstar, boundary + 1, 0, 0, globstar, boundary + 1, directory_only),
+        _ -> false
+    }
+}
+
+public machine glob_match(
+    pattern: @[u8],
+    candidate: @[u8],
+    case_insensitive: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    match_path(pattern, candidate, case_insensitive, 0, 0, 0, 0, 0, 0, false)
+}
+
+// Linear-time DP fallback for brace groups (`{a,b}`) and slash-capable classes.
+// Tracks one active state bit per pattern byte so nested brace products never
+// backtrack exponentially. Two frames support a group and one nested level.
+data BraceFrame [copy] {
+    incoming: bool8; // Active state entering the `{` of this group.
+    joined: bool8; // OR of exit states across all completed `,`-separated branches.
+    alternatives: u64; // Branch count in this group; capped at 16 (exceeding sets `invalid`).
+}
+
+data BraceState {
+    pending: [bool8; 4096]; // Active match state after consuming the previous byte, indexed by pattern offset.
+    groups: [BraceFrame; 2]; // Active brace nesting stack; max depth 2 (`{a,{b,c}}`).
+    invalid: bool8; // Latched true on malformed escapes, unclosed classes, depth > 2, or > 16 alternatives.
+}
+
+machine advance_row(
+    pattern: @[u8],
+    state: @mutable BraceState,
+    case_insensitive: bool8,
+    byte: u8,
+    after_separator: bool8,
+    cursor: u64,
+    depth: u64,
+    active: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    mutable next_cursor: u64 = cursor;
+    mutable next_depth: u64 = depth;
+    mutable next_active: bool8 = active;
+    let should_continue: bool8 = match {
+        cursor >= pattern.length || cursor >= 4096 -> false,
+        pattern[cursor] == 123 && depth < 2 -> {
+            state.groups[depth] = BraceFrame { incoming: active, joined: false, alternatives: 1 };
+            next_cursor = cursor + 1;
+            next_depth = depth + 1;
+            next_active = active;
+            true
+        },
+        pattern[cursor] == 44 && depth > 0 && depth <= 2 -> {
+            let frame: BraceFrame = state.groups[depth - 1];
+            match frame.alternatives < 16 {
+                true -> {
+                    state.groups[depth - 1].joined = frame.joined || active;
+                    state.groups[depth - 1].alternatives = frame.alternatives + 1;
+                    next_cursor = cursor + 1;
+                    next_depth = depth;
+                    next_active = frame.incoming;
+                    true
+                },
+                false -> {
+                    state.invalid = true;
+                    false
+                }
+            }
+        },
+        pattern[cursor] == 125 && depth > 0 && depth <= 2 -> {
+            next_cursor = cursor + 1;
+            next_depth = depth - 1;
+            next_active = state.groups[depth - 1].joined || active;
+            true
+        },
+        pattern[cursor] == 123 -> {
+            state.invalid = true;
+            false
+        },
+        pattern[cursor] == 42 -> {
+            let previous: bool8 = state.pending[cursor];
+            let globstar: bool8 = cursor + 1 < pattern.length && pattern[cursor + 1] == 42;
+            state.pending[cursor] = (active || previous) && (globstar || byte != 47);
+            match {
+                globstar && directory_star(pattern, cursor, depth > 0) -> {
+                    next_cursor = cursor + 3;
+                    next_depth = depth;
+                    next_active = active || (previous && after_separator);
+                },
+                globstar -> {
+                    next_cursor = cursor + 2;
+                    next_depth = depth;
+                    next_active = active || previous;
+                },
+                _ -> {
+                    next_cursor = cursor + 1;
+                    next_depth = depth;
+                    next_active = active || previous;
+                }
+            };
+            true
+        },
+        _ -> {
+            let previous: bool8 = state.pending[cursor];
+            let atom: Atom = match_atom(pattern, cursor, byte, case_insensitive);
+            state.pending[cursor] = active && atom.accepts;
+            match atom.next > cursor {
+                true -> {
+                    next_cursor = atom.next;
+                    next_depth = depth;
+                    next_active = previous;
+                    true
+                },
+                false -> {
+                    state.invalid = true;
+                    false
+                }
+            }
+        }
+    };
+    transition {
+        cursor >= pattern.length -> depth == 0 && active,
+        cursor >= 4096 || !should_continue || next_cursor <= cursor -> false,
+        _ -> advance_row(pattern, state, case_insensitive, byte, after_separator, next_cursor, next_depth, next_active)
+    }
+}
+
+machine match_rows(
+    pattern: @[u8],
+    candidate: @[u8],
+    case_insensitive: bool8,
+    state: @mutable BraceState,
+    position: u64,
+    after_separator: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let byte: u8 = match position < candidate.length {
+        true -> path_byte(candidate[position]),
+        false -> 0
+    };
+    let accepted: bool8 = advance_row(pattern, state, case_insensitive, byte, after_separator, 0, 0, position == 0);
+    transition {
+        state.invalid -> false,
+        position >= candidate.length -> accepted,
+        _ -> match_rows(pattern, candidate, case_insensitive, state, position + 1, byte == 47)
+    }
+}
+
+machine match_alternatives(
+    pattern: @[u8],
+    candidate: @[u8],
+    case_insensitive: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    mutable state: BraceState;
+    pattern.length <= 4096 && match_rows(pattern, candidate, case_insensitive, @mutable state, 0, false)
+}
+
+// Resolve basename versus relative-path matching once as each rule is added.
+// A trailing slash marks `directory_only` without anchoring a basename rule.
+public data GlobRule [copy] {
+    offset: u64; // Start byte in `GlobFilterSet.pattern_bytes` (or input slice during `describe_rule`).
+    length: u64; // Normalized pattern byte length; leading `/`, `./`, `!`, and trailing `/` stripped.
+    relative: bool8; // True if pattern contains a non-trailing `/`; matches relative path instead of `basename`.
+    directory_only: bool8; // True if raw pattern ended in `/`; skipped when testing regular files.
+    negated: bool8; // Leading `!` or forced negation (`--glob !pat`): rejects on match.
+    case_insensitive: bool8; // True for `--iglob`; ASCII-folds letter comparisons and bracket ranges.
+}
+
+public data GlobFilterSet [copy] {
+    pattern_bytes: [u8; 4096]; // Packed arena of normalized rule patterns.
+    rules: [GlobRule; 64]; // Rule table scanned in reverse (last-match-wins); max 64 rules.
+    used: u64; // Used bytes in `pattern_bytes[0..used]`; invariant `used <= 4096`.
+    rule_count: u64; // Active rules in `rules[0..rule_count]`; invariant `rule_count <= 64`.
+    has_positive_rule: bool8; // True once any non-negated rule is added; flips unmatched file default to reject.
+}
+
+machine has_slash(
+    pattern: @[u8],
+    cursor: u64,
+    end: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    transition {
+        cursor >= end || cursor >= pattern.length -> false,
+        pattern[cursor] == 47 -> true,
+        _ -> has_slash(pattern, cursor + 1, end)
+    }
+}
+
+machine describe_rule(
+    pattern: @[u8],
+    negated: bool8,
+    case_insensitive: bool8
+) -> GlobRule
+    terminates?
+    reaches none
+{
+    let directory_only: bool8 = pattern.length > 0 && pattern[pattern.length - 1] == 47;
+    let end: u64 = match directory_only && pattern.length > 0 {
+        true -> pattern.length - 1,
+        false -> pattern.length
+    };
+    let start: u64 = match {
+        pattern.length > 0 && pattern[0] == 47 -> 1,
+        pattern.length > 1 && pattern[0] == 46 && pattern[1] == 47 -> 2,
+        _ -> 0
+    };
+    let length: u64 = match start < end {
+        true -> end - start,
+        false -> 0
+    };
+    GlobRule {
+        offset: start,
+        length: length,
+        relative: has_slash(pattern, 0, end),
+        directory_only: directory_only,
+        negated: negated,
+        case_insensitive: case_insensitive
+    }
+}
+
+machine matches_rule(
+    rule: GlobRule,
+    patterns: @[u8],
+    relative_path: @[u8],
+    basename: @[u8]
+) -> bool8
+    terminates?
+    reaches none
+{
+    let result_value: bool8 = match {
+        rule.length == 0 || rule.offset > patterns.length || rule.length > patterns.length - rule.offset -> false,
+        _ -> {
+            let pattern: @[u8] = @patterns[rule.offset..rule.offset + rule.length];
+            match {
+                !rule.relative -> glob_match(pattern, basename, rule.case_insensitive),
+                relative_path.length > 0 && path_byte(relative_path[0]) == 47 ->
+                    glob_match(pattern, @relative_path[1..relative_path.length], rule.case_insensitive),
+                relative_path.length > 1 && relative_path[0] == 46 && path_byte(relative_path[1]) == 47 ->
+                    glob_match(pattern, @relative_path[2..relative_path.length], rule.case_insensitive),
+                _ -> glob_match(pattern, relative_path, rule.case_insensitive)
+            }
+        }
+    };
+    result_value
+}
+
+public machine glob_rule_matches_path(
+    pattern: @[u8],
+    relative_path: @[u8],
+    basename: @[u8],
+    case_insensitive: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    matches_rule(describe_rule(pattern, false, case_insensitive), pattern, relative_path, basename)
+}
+
+public machine add_glob_rule(
+    set: @mutable GlobFilterSet,
+    raw_pattern: @[u8],
+    force_negated: bool8,
+    case_insensitive: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let negated: bool8 = raw_pattern.length > 0 && raw_pattern[0] == 33;
+    let pattern: @[u8] = match negated && raw_pattern.length > 0 {
+        true -> @raw_pattern[1..raw_pattern.length],
+        false -> raw_pattern
+    };
+    mutable rule: GlobRule = describe_rule(pattern, negated || force_negated, case_insensitive);
+    let slot: u64 = set.rule_count;
+    let offset: u64 = set.used;
+    let result_value: bool8 = match {
+        slot >= 64 || rule.length == 0 || offset > 4096 || rule.length > 4096 - offset -> false,
+        !|slice|::copy_bytes_range(pattern, @mutable set.pattern_bytes[..], rule.offset, offset, rule.length) -> false,
+        _ -> {
+            rule.offset = offset;
+            set.rules[slot] = rule;
+            set.used = offset + rule.length;
+            set.rule_count = slot + 1;
+            set.has_positive_rule = set.has_positive_rule || !rule.negated;
+            true
+        }
+    };
+    result_value
+}
+
+// Scan in reverse: the first hit is decisive. Positive file filters never
+// prevent descent into an unmatched directory.
+machine allows_entry(
+    set: @GlobFilterSet,
+    relative_path: @[u8],
+    basename: @[u8],
+    directory: bool8,
+    unmatched: bool8,
+    count: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let rule_matches: bool8 = match count > 0 && count <= 64 {
+        false -> false,
+        true -> {
+            let rule: GlobRule = set.rules[count - 1];
+            (directory || !rule.directory_only) && matches_rule(rule, @set.pattern_bytes[..], relative_path, basename)
+        }
+    };
+    let rule_negated: bool8 = match count > 0 && count <= 64 {
+        true -> set.rules[count - 1].negated,
+        false -> false
+    };
+    transition {
+        count == 0 -> unmatched,
+        count > 64 -> false,
+        rule_matches -> !rule_negated,
+        _ -> allows_entry(set, relative_path, basename, directory, unmatched, count - 1)
+    }
+}
+
+public machine glob_set_allows_file(
+    set: @GlobFilterSet,
+    relative_path: @[u8],
+    basename: @[u8]
+) -> bool8
+    terminates?
+    reaches none
+{
+    set.rule_count == 0 || allows_entry(set, relative_path, basename, false, !set.has_positive_rule, set.rule_count)
+}
+
+public machine glob_set_allows_directory(
+    set: @GlobFilterSet,
+    relative_path: @[u8],
+    basename: @[u8]
+) -> bool8
+    terminates?
+    reaches none
+{
+    allows_entry(set, relative_path, basename, true, true, set.rule_count)
+}
+
+// Hidden or ignored directories need an explicit positive match to reopen.
+public machine glob_set_includes_directory(
+    set: @GlobFilterSet,
+    relative_path: @[u8],
+    basename: @[u8]
+) -> bool8
+    terminates?
+    reaches none
+{
+    set.has_positive_rule && allows_entry(set, relative_path, basename, true, false, set.rule_count)
+}
+
+machine verify(
+    condition: bool8
+)
+    crashes? Trap
+{
+    match condition {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+machine test_glob_matching()
+    terminates?
+    crashes? Trap
+{
+    verify(glob_match("", "", false) && !glob_match("", "a", false));
+    verify(glob_match("*", "", false) && !glob_match("*", "dir/file", false));
+    verify(glob_match("*.omg", "main.omg", false) && !glob_match("*.omg", "main.OMG", false));
+    verify(glob_match("*.omg", "Main.OMG", true));
+    verify(glob_match("a?c", "abc", false) && !glob_match("a?c", "a/c", false));
+    verify(!glob_match("a?c", "a\\c", false) && !glob_match("a?c", "ac", false));
+    verify(glob_match("**", "dir/sub/file", false) && glob_match("**", "", false));
+    verify(glob_match("**/foo", "foo", false) && glob_match("**/foo", "dir\\foo", false));
+    verify(!glob_match("**/foo", "barfoo", false));
+    verify(glob_match("foo/**", "foo/sub/file", false));
+    verify(glob_match("a/**/b", "a/b", false) && glob_match("a/**/b", "a\\x\\y\\b", false));
+    verify(!glob_match("a/**/b", "a/xb", false) && glob_match("a**b", "a/x/b", false));
+    verify(glob_match("**/src/*.c", "src/sub/src/main.c", false));
+    verify(!glob_match("**/src/*.c", "src/sub/main.c", false));
+    verify(!glob_match("*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaa", false));
+
+    verify(glob_match("[abc][a-z][!0-9]", "by!", false));
+    verify(!glob_match("[!0-9]", "4", false) && !glob_match("[^a-z]", "q", false));
+    verify(glob_match("[A-Z]", "q", true) && !glob_match("[!a-z]", "Q", true));
+    verify(!glob_match("[!0-9]", "/", false) && glob_match("[/]", "\\", false));
+    verify(glob_match("*[a/]*", "a/", false));
+    verify(glob_match("[]-]", "]", false) && glob_match("[a\\-z]", "-", false));
+    verify(!glob_match("[a-z", "a", false));
+    verify(glob_match("\\*\\?\\[\\{", "*?[{", false) && !glob_match("\\*", "file", false));
+
+    verify(glob_match("*.{c,h}", "main.h", false) && !glob_match("*.{c,h}", "main.cc", false));
+    verify(glob_match("*.{ts,tsx}", "main.tsx", false));
+    verify(glob_match("{Makefile,GNUmakefile}", "Makefile", false));
+    verify(glob_match("{Makefile,GNUmakefile}", "GNUmakefile", false));
+    verify(glob_match("{src,test}/**/*.{ts,tsx}", "SRC\\index.TS", true));
+    verify(glob_match("{src,test}/**/*.{ts,tsx}", "test\\lib\\index.tsx", false));
+    verify(!glob_match("{src,test}/**/{abc,def}", "src/xabc", false));
+    verify(glob_match("lib/{a,{b,c}}.?", "lib/c.h", false));
+    verify(glob_match("{a\\,b,c}[,]", "a,b,", false));
+    verify(glob_match("{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p}", "p", false));
+    verify(!glob_match("{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q}", "q", false));
+    verify(!glob_match("{a,b", "b", false));
+}
+
+machine test_glob_rules()
+    terminates?
+    crashes? Trap
+{
+    verify(glob_rule_matches_path("*.omg", "src/main.omg", "main.omg", false));
+    verify(glob_rule_matches_path("/src/*.omg", "./src/main.omg", "main.omg", false));
+    verify(glob_rule_matches_path("./src/*.omg", "\\src\\main.omg", "main.omg", false));
+    verify(glob_rule_matches_path("src/*.omg", ".\\src\\main.omg", "main.omg", false));
+    verify(!glob_rule_matches_path("/main.omg", "src/main.omg", "main.omg", false));
+    verify(!glob_rule_matches_path("src/*.omg", "other/main.omg", "main.omg", false));
+    verify(glob_rule_matches_path("target/", "workspace/target", "target", false));
+
+    mutable rules: GlobFilterSet;
+    verify(glob_set_allows_file(@rules, "foo.log", "foo.log"));
+    verify(add_glob_rule(@mutable rules, "!*.log", false, false));
+    verify(!glob_set_allows_file(@rules, "sub/foo.log", "foo.log"));
+    verify(glob_set_allows_file(@rules, "foo.txt", "foo.txt"));
+    verify(add_glob_rule(@mutable rules, "target/", true, false));
+    verify(!glob_set_allows_directory(@rules, "sub/target", "target"));
+    verify(glob_set_allows_file(@rules, "sub/target", "target"));
+    verify(add_glob_rule(@mutable rules, "*.omg", false, true));
+    verify(glob_set_allows_directory(@rules, "src", "src"));
+    verify(glob_set_allows_file(@rules, "src/foo.OMG", "foo.OMG"));
+    verify(!glob_set_allows_file(@rules, "foo.txt", "foo.txt"));
+    verify(add_glob_rule(@mutable rules, "!*_test.omg", false, false));
+    verify(glob_set_allows_file(@rules, "foo.omg", "foo.omg"));
+    verify(!glob_set_allows_file(@rules, "src/foo_test.omg", "foo_test.omg"));
+    verify(add_glob_rule(@mutable rules, "src/foo_test.omg", false, false));
+    verify(glob_set_allows_file(@rules, "src/foo_test.omg", "foo_test.omg"));
+    verify(!glob_set_allows_file(@rules, "tests/foo_test.omg", "foo_test.omg"));
+    verify(add_glob_rule(@mutable rules, "\\!literal", false, false));
+    verify(glob_set_allows_file(@rules, "!literal", "!literal"));
+    verify(!add_glob_rule(@mutable rules, "!", false, false));
+
+    mutable capacity: GlobFilterSet;
+    fill_rules(@mutable capacity, 0);
+    verify(!add_glob_rule(@mutable capacity, "extra", false, false));
+    verify(capacity.rule_count == 64 && capacity.used == 64 && !capacity.has_positive_rule);
+    mutable bytes: GlobFilterSet;
+    mutable pattern: [u8; 4096];
+    verify(add_glob_rule(@mutable bytes, @pattern[..], true, false));
+    verify(!add_glob_rule(@mutable bytes, "extra", false, false));
+    verify(bytes.rule_count == 1 && bytes.used == 4096 && !bytes.has_positive_rule);
+
+    machine fill_rules(
+        set: @mutable GlobFilterSet,
+        count: u64
+    )
+        terminates?
+        crashes? Trap
+    {
+        match count < 64 {
+            true -> {
+                verify(add_glob_rule(set, "x", true, false));
+            },
+            false -> {}
+        };
+        transition count < 64 {
+            true -> fill_rules(set, count + 1),
+            false -> {}
+        }
+    }
+}
+
+public machine test_glob()
+    terminates?
+    crashes? Trap
+{
+    test_glob_matching();
+    test_glob_rules();
+    test_file_types();
+}
+
+// File type registry
+// The sorted --list-types text is also the source for matching. Index each
+// selected line once when parsing the flags. A type's ID is the byte offset
+// of its first glob. Cached lengths skip delimiters without scanning per file.
+public machine list_types_text(
+) -> @[u8]
+    reaches none
+{
+    "asm: *.s, *.S, *.asm\nc: *.c, *.h\ncmake: CMakeLists.txt, *.cmake\ncpp: *.cpp, *.cc, *.cxx, *.hpp, *.hh, *.hxx, *.h\ncsharp: *.cs\ncss: *.css, *.scss, *.sass, *.less\ndart: *.dart\ndocker: Dockerfile, Dockerfile.*, *.dockerfile\nelixir: *.ex, *.exs\ngo: *.go\nhaskell: *.hs\nhtml: *.html, *.htm\njava: *.java\njavascript: *.js, *.mjs, *.cjs, *.jsx\njson: *.json, *.jsonc, *.jsonl\nkotlin: *.kt, *.kts\nlua: *.lua\nmake: Makefile, GNUmakefile, *.mk\nmarkdown: *.md, *.markdown, *.mdx\nnix: *.nix\nocaml: *.ml, *.mli\nomega: *.omg\nperl: *.pl, *.pm\nphp: *.php\npowershell: *.ps1, *.psm1, *.psd1\nproto: *.proto\npython: *.py, *.pyi\nruby: *.rb\nrust: *.rs\nshell: *.sh, *.bash, *.zsh, *.fish\nsql: *.sql\nswift: *.swift\nterraform: *.tf, *.tfvars\ntoml: *.toml\ntxt: *.txt\ntypescript: *.ts, *.mts, *.cts, *.tsx\nxml: *.xml, *.xsd, *.xsl, *.svg\nyaml: *.yaml, *.yml\nzig: *.zig\n"
+}
+
+public data FileTypeId [copy] {
+    first_pattern: u64; // Byte offset of the type's first glob inside `list_types_text()`.
+    pattern_lengths: [u8; 7]; // Byte lengths of each glob on that line; consecutive globs are separated by `", "` (2 bytes).
+    pattern_count: u8; // Number of populated entries in `pattern_lengths`; invariant `pattern_count <= 7`.
+}
+
+public data FileTypeFilterSet [copy] {
+    included: [FileTypeId; 32]; // `-t` positive type filters; a file must match at least one when `has_include_types`.
+    excluded: [FileTypeId; 32]; // `-T` negative type filters; always override positive includes.
+    include_count: u64; // Active entries in `included[0..include_count]`; invariant `<= 32`.
+    exclude_count: u64; // Active entries in `excluded[0..exclude_count]`; invariant `<= 32`.
+    has_include_types: bool8; // True when `include_count > 0`; separates "no `-t` flags" from "must match `-t`".
+}
+
+machine canonical_type_name(
+    type_name: @[u8]
+) -> @[u8]
+    reaches none
+{
+    let result_value: @[u8] = match {
+        |slice|::bytes_equal(type_name, "cs") -> "csharp",
+        |slice|::bytes_equal(type_name, "cxx") -> "cpp",
+        |slice|::bytes_equal(type_name, "js") -> "javascript",
+        |slice|::bytes_equal(type_name, "md") -> "markdown",
+        |slice|::bytes_equal(type_name, "omg") -> "omega",
+        |slice|::bytes_equal(type_name, "ps1") -> "powershell",
+        |slice|::bytes_equal(type_name, "py") -> "python",
+        |slice|::bytes_equal(type_name, "rb") -> "ruby",
+        |slice|::bytes_equal(type_name, "rs") -> "rust",
+        |slice|::bytes_equal(type_name, "sh") -> "shell",
+        |slice|::bytes_equal(type_name, "tf") -> "terraform",
+        |slice|::bytes_equal(type_name, "ts") -> "typescript",
+        |slice|::bytes_equal(type_name, "yml") -> "yaml",
+        _ -> type_name
+    };
+    result_value
+}
+
+// Fields end at a delimiter or the end of the current line.
+machine field_end(
+    registry: @[u8],
+    cursor: u64,
+    delimiter: u8
+) -> u64
+    terminates?
+    reaches none
+{
+    transition {
+        cursor >= registry.length -> registry.length,
+        registry[cursor] == delimiter || registry[cursor] == 10 -> cursor,
+        _ -> field_end(registry, cursor + 1, delimiter)
+    }
+}
+
+machine find_type(
+    registry: @[u8],
+    start: u64,
+    type_name: @[u8]
+) -> u64
+    terminates?
+    reaches none
+{
+    let separator: u64 = field_end(registry, start, 58);
+    let name_matches: bool8 = separator < registry.length && start <= separator && |slice|::bytes_equal(@registry[start..separator], type_name);
+    let next_line_start: u64 = match separator < registry.length && !name_matches {
+        true -> field_end(registry, separator, 10) +| 1,
+        false -> registry.length
+    };
+    transition {
+        separator >= registry.length -> registry.length,
+        name_matches -> separator +| 2,
+        _ -> find_type(registry, next_line_start, type_name)
+    }
+}
+
+machine index_type_patterns(
+    registry: @[u8],
+    start: u64,
+    selected: @mutable FileTypeId
+) -> bool8
+    terminates?
+    reaches none
+{
+    let boundary: u64 = field_end(registry, start, 44);
+    let index: u64 = selected.pattern_count as u64;
+    let valid_pattern: bool8 = index < 7 && boundary > start && boundary < registry.length && boundary - start <= 255;
+    match index < 7 && boundary > start && boundary < registry.length && boundary - start <= 255 {
+        true -> {
+            selected.pattern_lengths[index] = (boundary - start) as u8;
+            selected.pattern_count = (index + 1) as u8;
+        },
+        false -> {}
+    };
+    transition {
+        !valid_pattern -> false,
+        boundary < registry.length && registry[boundary] == 10 -> true,
+        _ -> index_type_patterns(registry, boundary +| 2, selected)
+    }
+}
+
+public machine add_type_filter(
+    set: @mutable FileTypeFilterSet,
+    type_name: @[u8],
+    excluded: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let registry: @[u8] = list_types_text();
+    mutable selected: FileTypeId;
+    let start: u64 = find_type(registry, 0, canonical_type_name(type_name));
+    selected.first_pattern = start;
+    selected.pattern_count = 0;
+    let include_count: u64 = set.include_count;
+    let exclude_count: u64 = set.exclude_count;
+    let result_value: bool8 = match {
+        start >= registry.length || !index_type_patterns(registry, start, @mutable selected) -> false,
+        excluded && exclude_count < 32 -> {
+            set.excluded[exclude_count] = selected;
+            set.exclude_count = exclude_count + 1;
+            true
+        },
+        !excluded && include_count < 32 -> {
+            set.included[include_count] = selected;
+            set.include_count = include_count + 1;
+            set.has_include_types = true;
+            true
+        },
+        _ -> false
+    };
+    result_value
+}
+
+// Every built-in glob is a suffix, a prefix, or an exact basename.
+machine type_pattern_matches(
+    pattern: @[u8],
+    basename: @[u8]
+) -> bool8
+    reaches none
+{
+    transition {
+        pattern.length == 0 -> false,
+        pattern.length - 1 > basename.length -> false,
+        pattern[0] == 42 -> |slice|::bytes_equal(@pattern[1..pattern.length], @basename[(basename.length - (pattern.length - 1))..basename.length]),
+        pattern[pattern.length - 1] == 42 -> |slice|::bytes_equal(@pattern[0..(pattern.length - 1)], @basename[0..(pattern.length - 1)]),
+        _ -> |slice|::bytes_equal(pattern, basename)
+    }
+}
+
+machine matches_file_type(
+    registry: @[u8],
+    basename: @[u8],
+    selected: @FileTypeId,
+    start: u64,
+    index: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let in_bounds: bool8 = index < 7 && index < (selected.pattern_count as u64);
+    let length: u64 = match index < 7 && index < (selected.pattern_count as u64) {
+        true -> selected.pattern_lengths[index] as u64,
+        false -> 0u64
+    };
+    let pattern_matched: bool8 = match in_bounds && start < registry.length && length <= registry.length - start {
+        true -> type_pattern_matches(@registry[start..(start + length)], basename),
+        false -> false
+    };
+    transition {
+        index >= 7 || index >= (selected.pattern_count as u64) -> false,
+        start >= registry.length || length > registry.length - start -> false,
+        pattern_matched -> true,
+        _ -> matches_file_type(registry, basename, selected, start + length +| 2, index + 1)
+    }
+}
+
+machine matches_any_type(
+    registry: @[u8],
+    basename: @[u8],
+    selections: @[FileTypeId],
+    count: u64,
+    index: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let matched_current: bool8 = match index < count && index < selections.length {
+        true -> matches_file_type(registry, basename, @selections[index], selections[index].first_pattern, 0),
+        false -> false
+    };
+    transition {
+        index >= count || index >= selections.length -> false,
+        matched_current -> true,
+        _ -> matches_any_type(registry, basename, selections, count, index + 1)
+    }
+}
+
+public machine type_set_allows_file(
+    set: @FileTypeFilterSet,
+    basename: @[u8]
+) -> bool8
+    terminates?
+    reaches none
+{
+    let result_value: bool8 = match {
+        !set.has_include_types && set.exclude_count == 0 -> true,
+        set.has_include_types && !matches_any_type(list_types_text(), basename, @set.included[..], set.include_count, 0) -> false,
+        _ -> set.exclude_count == 0 || !matches_any_type(list_types_text(), basename, @set.excluded[..], set.exclude_count, 0)
+    };
+    result_value
+}
+
+machine check_file_type(
+    type_name: @[u8],
+    sample: @[u8]
+)
+    terminates?
+    crashes? Trap
+{
+    mutable filters: FileTypeFilterSet;
+    verify(add_type_filter(@mutable filters, type_name, false));
+    verify(type_set_allows_file(@filters, sample));
+    verify(!type_set_allows_file(@filters, "unrelated"));
+}
+
+machine test_file_types()
+    terminates?
+    crashes? Trap
+{
+    let listing: @[u8] = list_types_text();
+    verify(listing.length >= 21 && |slice|::bytes_equal(@listing[0..21], "asm: *.s, *.S, *.asm\n"));
+    verify(listing.length >= 11 && |slice|::bytes_equal(@listing[(listing.length - 11)..listing.length], "zig: *.zig\n"));
+
+    check_file_type("asm", "sample.asm");
+    check_file_type("c", "sample.h");
+    check_file_type("cmake", "sample.cmake");
+    check_file_type("cpp", "sample.h");
+    check_file_type("csharp", "sample.cs");
+    check_file_type("css", "sample.less");
+    check_file_type("dart", "sample.dart");
+    check_file_type("docker", "sample.dockerfile");
+    check_file_type("elixir", "sample.exs");
+    check_file_type("go", "sample.go");
+    check_file_type("haskell", "sample.hs");
+    check_file_type("html", "sample.htm");
+    check_file_type("java", "sample.java");
+    check_file_type("javascript", "sample.jsx");
+    check_file_type("json", "sample.jsonl");
+    check_file_type("kotlin", "sample.kts");
+    check_file_type("lua", "sample.lua");
+    check_file_type("make", "sample.mk");
+    check_file_type("markdown", "sample.mdx");
+    check_file_type("nix", "sample.nix");
+    check_file_type("ocaml", "sample.mli");
+    check_file_type("omega", "sample.omg");
+    check_file_type("perl", "sample.pm");
+    check_file_type("php", "sample.php");
+    check_file_type("powershell", "sample.psd1");
+    check_file_type("proto", "sample.proto");
+    check_file_type("python", "sample.pyi");
+    check_file_type("ruby", "sample.rb");
+    check_file_type("rust", "sample.rs");
+    check_file_type("shell", "sample.fish");
+    check_file_type("sql", "sample.sql");
+    check_file_type("swift", "sample.swift");
+    check_file_type("terraform", "sample.tfvars");
+    check_file_type("toml", "sample.toml");
+    check_file_type("txt", "sample.txt");
+    check_file_type("typescript", "sample.tsx");
+    check_file_type("xml", "sample.svg");
+    check_file_type("yaml", "sample.yml");
+    check_file_type("zig", "sample.zig");
+    check_file_type("cs", "sample.cs");
+    check_file_type("cxx", "sample.cpp");
+    check_file_type("js", "sample.js");
+    check_file_type("md", "sample.md");
+    check_file_type("omg", "sample.omg");
+    check_file_type("ps1", "sample.ps1");
+    check_file_type("py", "sample.py");
+    check_file_type("rb", "sample.rb");
+    check_file_type("rs", "sample.rs");
+    check_file_type("sh", "sample.sh");
+    check_file_type("tf", "sample.tf");
+    check_file_type("ts", "sample.ts");
+    check_file_type("yml", "sample.yaml");
+    check_file_type("cmake", "CMakeLists.txt");
+    check_file_type("make", "Makefile");
+    check_file_type("make", "GNUmakefile");
+    check_file_type("asm", "platform.S");
+
+    mutable selected: FileTypeFilterSet;
+    verify(type_set_allows_file(@selected, "anything"));
+    verify(!add_type_filter(@mutable selected, "", false));
+    verify(!add_type_filter(@mutable selected, "unknown", true));
+    verify(!add_type_filter(@mutable selected, "pyth", false));
+    verify(selected.include_count == 0 && selected.exclude_count == 0 && !selected.has_include_types);
+    verify(add_type_filter(@mutable selected, "c", true));
+    verify(!type_set_allows_file(@selected, "common.h"));
+    verify(type_set_allows_file(@selected, "main.cpp"));
+    verify(type_set_allows_file(@selected, "README"));
+    verify(add_type_filter(@mutable selected, "cpp", false));
+    verify(add_type_filter(@mutable selected, "omg", false));
+    verify(selected.has_include_types && selected.include_count == 2 && selected.exclude_count == 1);
+    verify(!type_set_allows_file(@selected, "common.h"));
+    verify(type_set_allows_file(@selected, "main.cc"));
+    verify(type_set_allows_file(@selected, "main.omg"));
+    verify(!type_set_allows_file(@selected, "README"));
+    verify(!type_set_allows_file(@selected, "sampleomg"));
+    verify(!type_set_allows_file(@selected, "main.omg.bak"));
+    verify(!type_set_allows_file(@selected, "main.OMG"));
+
+    mutable docker: FileTypeFilterSet;
+    verify(add_type_filter(@mutable docker, "docker", false));
+    verify(type_set_allows_file(@docker, "Dockerfile"));
+    verify(type_set_allows_file(@docker, "Dockerfile.prod"));
+    verify(type_set_allows_file(@docker, "image.dockerfile"));
+    verify(!type_set_allows_file(@docker, "DockerfileDev"));
+    verify(!type_set_allows_file(@docker, "myDockerfile.prod"));
+    verify(!type_set_allows_file(@docker, ""));
+
+    mutable capacity: FileTypeFilterSet;
+    fill_types(@mutable capacity, 0);
+    verify(!add_type_filter(@mutable capacity, "rust", false));
+    verify(!add_type_filter(@mutable capacity, "rust", true));
+    verify(capacity.include_count == 32 && capacity.exclude_count == 32);
+    verify(type_set_allows_file(@capacity, "main.omg"));
+    verify(!type_set_allows_file(@capacity, "main.rs"));
+
+    machine fill_types(
+        filters: @mutable FileTypeFilterSet,
+        count: u64
+    )
+        terminates?
+        crashes? Trap
+    {
+        match count < 32 {
+            true -> {
+                verify(add_type_filter(filters, "omega", false));
+                verify(add_type_filter(filters, "rust", true));
+            },
+            false -> {}
+        };
+        transition count < 32 {
+            true -> fill_types(filters, count + 1),
+            false -> {}
+        }
+    }
+}

@@ -1,0 +1,655 @@
+// Linux and macOS `PlatformFastIo` implementation combining direct small-path
+// `openat`/`open` bindings, 64 KiB batch directory reads (`getdents64` on Linux,
+// `getdirentries64` on Darwin), and user-space cursor reads via `{system}`.
+//
+// @Volatile: native trait signatures below must stay in sync with `build.omg`
+// (`bind_linux_x86_64`, `bind_linux_arm64`, `bind_macos_arm64`,
+// `bind_macos_x86_64`) and `{system}/filesystem/platforms/posix/filesystem_host.omg`:
+//   - Linux `openat` direct syscalls: 257 (x86_64), 56 (arm64);
+//   - Linux `getdents64` syscalls (via `PosixFilesystemHost::read_dir`): 217 (x86_64), 61 (arm64);
+//   - Darwin `_open` / `_openat` fixed-argument imports in `/usr/lib/libSystem.B.dylib`
+//     (non-variadic 2/3-arg wrappers because Darwin ARM64 passes variadic args on the stack)
+//     and `getdirentries64` (via `PosixFilesystemHost::read_dir`).
+
+use source/subsystems/platform/fast_io.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg as slices;
+use {system}/calling/calling.omg as abi;
+use {system}/calling/platforms/posix/byte_view_calling.omg as byte_views;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/filesystem/platforms/posix/filesystem_host.omg as posix_fs;
+
+const POSIX_DIR_BATCH_BYTES: u64 = 65536u64;
+const POSIX_FAST_PATH_CAP: u64 = 520u64;
+// @Volatile: kernel/libc ABI constants (`fcntl.h`, `linux/dirent.h`, `sys/dirent.h`, `errno-base.h`).
+const LINUX_AT_FDCWD: i32 = -100i32;
+const POSIX_MAX_ENCODED_HANDLE: i64 = 2147483648i64; // Caps `fd + 1` so `(handle - 1) as i32` stays non-negative.
+const POSIX_LINUX_TYPE_OFFSET: u64 = 18u64; // `offsetof(struct linux_dirent64, d_type)`
+const POSIX_LINUX_NAME_OFFSET: u64 = 19u64; // `offsetof(struct linux_dirent64, d_name)`
+const POSIX_DARWIN_TYPE_OFFSET: u64 = 20u64; // `offsetof(struct dirent, d_type)` on 64-bit Darwin
+const POSIX_DARWIN_NAME_OFFSET: u64 = 21u64; // `offsetof(struct dirent, d_name)` on 64-bit Darwin
+const POSIX_NEGATED_EPERM: i64 = -1i64;
+const POSIX_NEGATED_ENOENT: i64 = -2i64;
+const POSIX_NEGATED_EINTR: i64 = -4i64;
+const POSIX_NEGATED_EBADF: i64 = -9i64;
+const POSIX_NEGATED_EACCES: i64 = -13i64;
+const POSIX_NEGATED_EISDIR: i64 = -21i64;
+const POSIX_NEGATED_EINVAL: i64 = -22i64;
+
+// @Volatile: bound in `build.omg` to Linux `openat` (syscall 257 on x86_64, 56
+// on arm64) and Darwin `/usr/lib/libSystem.B.dylib::{_open,_openat}`.
+// Taking a 520-byte buffer avoids `{system}/filesystem`'s per-call 4 KiB stack
+// buffer `memset(0)` on every file and directory open.
+public boundary trait LinuxX86FastOpenIo: |abi|::Calling<|byte_views|::LinuxX86ByteViewCalling> {
+    machine openat(
+        dirfd: i32,
+        path: @[u8; 520],
+        flags: i32,
+        mode: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+}
+
+public boundary trait LinuxArm64FastOpenIo: |abi|::Calling<|byte_views|::LinuxArm64ByteViewCalling> {
+    machine openat(
+        dirfd: i32,
+        path: @[u8; 520],
+        flags: i32,
+        mode: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+}
+
+public boundary trait DarwinFastOpenIo {
+    machine c_open(
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+
+    machine c_open_at(
+        dirfd: i32,
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+}
+
+public boundary trait PosixFastOpen {
+    machine stream_chunk_bytes(
+    ) -> u64
+        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        reaches none;
+
+    machine open_at_small(
+        dirfd: i32,
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+
+    machine open_cwd_small(
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+}
+
+public LinuxX86FastOpen satisfies PosixFastOpen {
+    machine stream_chunk_bytes(
+    ) -> u64
+        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        reaches none
+    {
+        262144u64
+    }
+
+    machine open_at_small(
+        dirfd: i32,
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        LinuxX86FastOpenIo::openat(dirfd, path, flags, 0i32)
+    }
+
+    machine open_cwd_small(
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        LinuxX86FastOpenIo::openat(LINUX_AT_FDCWD, path, flags, 0i32)
+    }
+}
+
+public LinuxArm64FastOpen satisfies PosixFastOpen {
+    machine stream_chunk_bytes(
+    ) -> u64
+        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        reaches none
+    {
+        262144u64
+    }
+
+    machine open_at_small(
+        dirfd: i32,
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        LinuxArm64FastOpenIo::openat(dirfd, path, flags, 0i32)
+    }
+
+    machine open_cwd_small(
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        LinuxArm64FastOpenIo::openat(LINUX_AT_FDCWD, path, flags, 0i32)
+    }
+}
+
+public DarwinFastOpen satisfies PosixFastOpen {
+    machine stream_chunk_bytes(
+    ) -> u64
+        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        reaches none
+    {
+        1048576u64
+    }
+
+    machine open_at_small(
+        dirfd: i32,
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        DarwinFastOpenIo::c_open_at(dirfd, path, flags)
+    }
+
+    machine open_cwd_small(
+        path: @[u8; 520],
+        flags: i32
+    ) -> i32
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        DarwinFastOpenIo::c_open(path, flags)
+    }
+}
+
+public PosixPlatformFastIo satisfies |fast_io|::PlatformFastIo {
+    machine stream_chunk_bytes(
+    ) -> u64
+        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        reaches none
+    {
+        PosixFastOpen::stream_chunk_bytes()
+    }
+
+    // Preserve the opaque File.handle value. The bundled POSIX adapter
+    // already encodes descriptor zero as one and decodes it on each call.
+    machine fast_open_file_read(
+        path: @[u8]
+    ) -> |fast_io|::FastFileHandle
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let result_handle: |fast_io|::FastFileHandle = match |bytes|::no_nul(path) {
+            false -> |fast_io|::invalid_file_handle(),
+            true ->
+                match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                    |fs|::OpenResult::Error { kind as _ } -> |fast_io|::invalid_file_handle(),
+                    |fs|::OpenResult::Ok { file } ->
+                        match file.handle <= 9223372036854775807u64 {
+                            true -> |fast_io|::FastFileHandle { valid: true, raw: file.handle as i64, offset: 0i64 },
+                            false -> {
+                                _ = blocks? |fs|::Filesystem::close(file);
+                                |fast_io|::invalid_file_handle()
+                            }
+                        }
+                }
+        };
+        result_handle
+    }
+
+    machine fast_get_file_size(
+        handle: |fast_io|::FastFileHandle
+    ) -> i64
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery
+    {
+        let result_size: i64 = match handle.valid && handle.raw >= 0i64 {
+            false -> -1i64,
+            true ->
+                match blocks? |fs|::Filesystem::metadata(|fs|::File { handle: handle.raw as u64 }) {
+                    |fs|::MetadataResult::Error { kind as _ } -> -1i64,
+                    |fs|::MetadataResult::Ok { meta } -> meta.length
+                }
+        };
+        result_size
+    }
+
+    machine fast_seek_file(
+        handle: @mutable |fast_io|::FastFileHandle,
+        offset: i64
+    ) -> bool8
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let sought: bool8 = match handle.valid && handle.raw >= 0i64 && offset >= 0i64 {
+            false -> false,
+            true -> {
+                handle.offset = offset;
+                true
+            }
+        };
+        sought
+    }
+
+    machine fast_read_chunk_nt(
+        handle: @mutable |fast_io|::FastFileHandle,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        blocks? read_from_cursor(handle, output)
+    }
+
+    machine read_open_file(
+        handle: @mutable |fast_io|::FastFileHandle,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        blocks? read_from_cursor(handle, output)
+    }
+
+    machine fast_close_file(
+        handle: |fast_io|::FastFileHandle
+    )
+        blocks?
+        reaches none
+    {
+        match handle.valid && handle.raw >= 0i64 {
+            true -> {
+                _ = blocks? |fs|::Filesystem::close(|fs|::File { handle: handle.raw as u64 });
+            },
+            false -> {}
+        };
+    }
+
+    machine read_file_direct(
+        path: @[u8],
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let result_io: |fs|::IoResult = match |bytes|::no_nul(path) {
+            false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::InvalidInput },
+            true -> {
+                let file_descriptor: i32 = open_cwd_fast(path as + |paths|::Path, true);
+                match file_descriptor < 0i32 {
+                    true -> |fs|::IoResult::Error {
+                            kind: posix_error_kind_from_negated_errno(file_descriptor as i64)
+                        },
+                    false -> {
+                        let read_outcome: |fs|::IoResult = read_descriptor_once(file_descriptor, output);
+                        _ = |posix_fs|::PosixFilesystemHost::close(file_descriptor);
+                        read_outcome
+                    }
+                }
+            }
+        };
+        result_io
+    }
+
+    // Open the directory descriptor directly and encode fd + 1 so descriptor 0
+    // is never confused with the invalid 0i64 sentinel.
+    machine fast_dir_open_handle(
+        directory_path: @[u8]
+    ) -> i64
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let result_handle: i64 = match |bytes|::no_nul(directory_path) {
+            false -> 0i64,
+            true -> {
+                let directory_descriptor: i32 = open_cwd_fast(directory_path as + |paths|::Path, false);
+                match directory_descriptor >= 0i32 {
+                    true -> (directory_descriptor as i64) + 1i64,
+                    false -> 0i64
+                }
+            }
+        };
+        result_handle
+    }
+
+    machine fast_dir_close_handle(
+        handle: i64
+    )
+        blocks?
+        reaches none
+    {
+        match handle > 0i64 && handle <= POSIX_MAX_ENCODED_HANDLE {
+            true -> {
+                let directory_descriptor: i32 = (handle - 1i64) as i32;
+                _ = |posix_fs|::PosixFilesystemHost::close(directory_descriptor);
+            },
+            false -> {}
+        };
+    }
+
+    // Read a 64 KiB dirent batch using Linux getdents64 or Darwin getdirentries64.
+    // Detect Linux vs Darwin record geometry once per worker FastDirBuffer via fstat.
+    machine fast_dir_query_batch(
+        handle: i64,
+        buffer: @mutable |fast_io|::FastDirBuffer,
+        restart: u8
+    ) -> u64
+        blocks?
+        reaches |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let result_bytes: u64 = match handle <= 0i64 || handle > POSIX_MAX_ENCODED_HANDLE || restart > 1u8 {
+            true -> |fast_io|::DIR_QUERY_ERROR,
+            false -> {
+                let directory_descriptor: i32 = (handle - 1i64) as i32;
+                let format_ready: bool8 = match buffer.posix_name_offset != 0u64 {
+                    true -> true,
+                    false -> blocks? detect_posix_dirent_format(handle as u64, buffer)
+                };
+                match !format_ready {
+                    true -> |fast_io|::DIR_QUERY_ERROR,
+                    false -> {
+                        buffer.is_posix = true;
+                        let seek_succeeded: bool8 = match restart == 1u8 {
+                            false -> true,
+                            true -> {
+                                buffer.posix_position = 0i64;
+                                |posix_fs|::PosixFilesystemHost::seek(directory_descriptor, 0i64, 0i32) >= 0i64
+                            }
+                        };
+                        match !seek_succeeded {
+                            true -> |fast_io|::DIR_QUERY_ERROR,
+                            false -> {
+                                mutable directory_position: i64 = buffer.posix_position;
+                                let bytes_read: i64 = |posix_fs|::PosixFilesystemHost::read_dir(
+                                    directory_descriptor,
+                                    @mutable buffer.bytes[..],
+                                    POSIX_DIR_BATCH_BYTES,
+                                    @mutable directory_position
+                                );
+                                match {
+                                    bytes_read == 0i64 -> {
+                                        buffer.posix_position = 0i64;
+                                        0u64
+                                    },
+                                    bytes_read > 0i64 && (bytes_read as u64) <= POSIX_DIR_BATCH_BYTES -> {
+                                        buffer.posix_position = directory_position;
+                                        bytes_read as u64
+                                    },
+                                    _ -> {
+                                        buffer.posix_position = 0i64;
+                                        |fast_io|::DIR_QUERY_ERROR
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        result_bytes
+    }
+
+    machine init_relative_open_state(
+        state: @mutable |fast_io|::FastRelativeOpenState
+    )
+        reaches none
+    {
+        state.initialized = true;
+    }
+
+    machine open_file_relative(
+        directory_handle: i64,
+        directory_buffer: @|fast_io|::FastDirBuffer,
+        name_offset: u64,
+        name_bytes: u64,
+        open_state: @mutable |fast_io|::FastRelativeOpenState
+    ) -> |fast_io|::FastFileHandle
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let result_handle: |fast_io|::FastFileHandle = match !open_state.initialized || directory_handle <= 0i64 || directory_handle > POSIX_MAX_ENCODED_HANDLE
+                || name_bytes == 0u64 || name_offset > POSIX_DIR_BATCH_BYTES || name_bytes > POSIX_DIR_BATCH_BYTES - name_offset {
+            true -> |fast_io|::invalid_file_handle(),
+            false -> {
+                let directory_descriptor: i32 = (directory_handle - 1i64) as i32;
+                let file_descriptor: i32 = open_at_relative_fast(directory_descriptor, directory_buffer, name_offset, name_bytes, open_state, false);
+                match file_descriptor >= 0i32 {
+                    true -> |fast_io|::FastFileHandle {
+                            valid: true,
+                            raw: (file_descriptor as i64) + 1i64,
+                            offset: 0i64
+                        },
+                    false -> |fast_io|::invalid_file_handle()
+                }
+            }
+        };
+        result_handle
+    }
+
+    machine read_file_relative(
+        directory_handle: i64,
+        directory_buffer: @|fast_io|::FastDirBuffer,
+        name_offset: u64,
+        name_bytes: u64,
+        file_size: u64,
+        open_state: @mutable |fast_io|::FastRelativeOpenState,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let result_io: |fs|::IoResult = match !open_state.initialized || directory_handle <= 0i64 || directory_handle > POSIX_MAX_ENCODED_HANDLE
+                || name_bytes == 0u64 || name_offset > POSIX_DIR_BATCH_BYTES || name_bytes > POSIX_DIR_BATCH_BYTES - name_offset {
+            true -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::InvalidInput },
+            false -> {
+                let directory_descriptor: i32 = (directory_handle - 1i64) as i32;
+                let file_descriptor: i32 = open_at_relative_fast(directory_descriptor, directory_buffer, name_offset, name_bytes, open_state, true);
+                match file_descriptor < 0i32 {
+                    true -> |fs|::IoResult::Error {
+                            kind: posix_error_kind_from_negated_errno(file_descriptor as i64)
+                        },
+                    false -> {
+                        let read_outcome: |fs|::IoResult = read_descriptor_once(file_descriptor, output);
+                        _ = |posix_fs|::PosixFilesystemHost::close(file_descriptor);
+                        read_outcome
+                    }
+                }
+            }
+        };
+        result_io
+    }
+}
+
+// Reuse the worker's `open_state.wide_bytes` (520 bytes) to NUL-terminate
+// relative filenames in place, eliminating `{system}`'s per-file 4 KiB stack
+// `memset(0)` on every open during a directory walk. Paths `>= 520` bytes or
+// `-1` returns needing exact `errno` (Darwin libc errors or Linux `EPERM`) fall
+// back to `PosixFilesystemHost::open_at`.
+machine open_at_relative_fast(
+    directory_descriptor: i32,
+    directory_buffer: @|fast_io|::FastDirBuffer,
+    name_offset: u64,
+    name_bytes: u64,
+    open_state: @mutable |fast_io|::FastRelativeOpenState,
+    need_exact_errno: bool8
+) -> i32
+    requires name_offset <= POSIX_DIR_BATCH_BYTES && name_bytes <= POSIX_DIR_BATCH_BYTES - name_offset
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let entry_name: @[u8] = @directory_buffer.bytes[name_offset..(name_offset + name_bytes)];
+    let result_descriptor: i32 = match name_bytes < POSIX_FAST_PATH_CAP && |slices|::copy_bytes_range(
+            entry_name,
+            @mutable open_state.wide_bytes[..],
+            0u64,
+            0u64,
+            name_bytes
+        ) {
+        true -> {
+            open_state.wide_bytes[name_bytes] = 0u8;
+            let file_descriptor: i32 = PosixFastOpen::open_at_small(directory_descriptor, @open_state.wide_bytes, 0i32);
+            match file_descriptor == -1i32 && need_exact_errno {
+                true -> |posix_fs|::PosixFilesystemHost::open_at(directory_descriptor, entry_name, 0i32),
+                false -> file_descriptor
+            }
+        },
+        false -> |posix_fs|::PosixFilesystemHost::open_at(directory_descriptor, entry_name, 0i32)
+    };
+    result_descriptor
+}
+
+machine open_cwd_fast(
+    path: @[u8] in |paths|::Path,
+    need_exact_errno: bool8
+) -> i32
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let raw_path: @[u8] = path as - |paths|::Path;
+    transition raw_path.length < POSIX_FAST_PATH_CAP {
+        true -> open_cwd_short(raw_path, path, need_exact_errno),
+        false -> |posix_fs|::PosixFilesystemHost::open(path, 0i32)
+    }
+
+    machine open_cwd_short(
+        raw_path: @[u8],
+        path: @[u8] in |paths|::Path,
+        need_exact_errno: bool8
+    ) -> i32
+        requires raw_path.length < POSIX_FAST_PATH_CAP
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        mutable short_path: [u8; 520];
+        let result_descriptor: i32 = match |slices|::copy_bytes_range(raw_path, @mutable short_path[..], 0u64, 0u64, raw_path.length) {
+            true -> {
+                short_path[raw_path.length] = 0u8;
+                let file_descriptor: i32 = PosixFastOpen::open_cwd_small(@short_path, 0i32);
+                match file_descriptor == -1i32 && need_exact_errno {
+                    true -> |posix_fs|::PosixFilesystemHost::open(path, 0i32),
+                    false -> file_descriptor
+                }
+            },
+            false -> |posix_fs|::PosixFilesystemHost::open(path, 0i32)
+        };
+        result_descriptor
+    }
+}
+
+// Darwin metadata always populates creation_time (btime), whereas Linux always
+// reports Unsupported. One fstat per worker buffer distinguishes both layouts.
+machine detect_posix_dirent_format(
+    encoded_handle: u64,
+    buffer: @mutable |fast_io|::FastDirBuffer
+) -> bool8
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let detected: bool8 = match blocks? |fs|::Filesystem::metadata(|fs|::File { handle: encoded_handle }) {
+        |fs|::MetadataResult::Error { kind as _ } -> false,
+        |fs|::MetadataResult::Ok { meta } -> {
+            match meta.creation_time {
+                |fs|::TimestampResult::Ok { seconds as _ } -> {
+                    buffer.posix_type_offset = POSIX_DARWIN_TYPE_OFFSET;
+                    buffer.posix_name_offset = POSIX_DARWIN_NAME_OFFSET;
+                },
+                |fs|::TimestampResult::Error { kind as _ } -> {
+                    buffer.posix_type_offset = POSIX_LINUX_TYPE_OFFSET;
+                    buffer.posix_name_offset = POSIX_LINUX_NAME_OFFSET;
+                }
+            };
+            true
+        }
+    };
+    detected
+}
+
+machine posix_error_kind_from_negated_errno(
+    negated_errno: i64
+) -> |fs|::ErrorKind
+    reaches none
+{
+    transition {
+        negated_errno == POSIX_NEGATED_ENOENT -> |fs|::ErrorKind::NotFound,
+        negated_errno == POSIX_NEGATED_EACCES -> |fs|::ErrorKind::PermissionDenied,
+        negated_errno == POSIX_NEGATED_EPERM -> |fs|::ErrorKind::PermissionDenied,
+        negated_errno == POSIX_NEGATED_EINTR -> |fs|::ErrorKind::Interrupted,
+        negated_errno == POSIX_NEGATED_EBADF -> |fs|::ErrorKind::BadDescriptor,
+        negated_errno == POSIX_NEGATED_EISDIR -> |fs|::ErrorKind::IsADirectory,
+        negated_errno == POSIX_NEGATED_EINVAL -> |fs|::ErrorKind::InvalidInput,
+        _ -> |fs|::ErrorKind::Other
+    }
+}
+
+// Single-read fast path for synchronous local regular files fitting within
+// `output`, matching `walker::read_file_once`. Retries only on EINTR; if a file
+// fills `output`, the caller falls back to full streaming/large-file reading.
+machine read_descriptor_once(
+    file_descriptor: i32,
+    output: @mutable [u8]
+) -> |fs|::IoResult
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead
+{
+    let bytes_read: i64 = |posix_fs|::PosixFilesystemHost::read(file_descriptor, output, output.length);
+    let error_kind: |fs|::ErrorKind = match bytes_read < 0i64 {
+        true -> posix_error_kind_from_negated_errno(bytes_read),
+        false -> |fs|::ErrorKind::Other
+    };
+    transition {
+        bytes_read == POSIX_NEGATED_EINTR -> read_descriptor_once(file_descriptor, output),
+        bytes_read < 0i64 -> |fs|::IoResult::Error { kind: error_kind },
+        (bytes_read as u64) > output.length -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
+        _ -> |fs|::IoResult::Ok { count: bytes_read as u64 }
+    }
+}
+
+machine read_from_cursor(
+    handle: @mutable |fast_io|::FastFileHandle,
+    output: @mutable [u8]
+) -> |fs|::IoResult
+    blocks?
+    reaches |fs_auth|::FilesystemContentRead
+{
+    let result_io: |fs|::IoResult = match !handle.valid || handle.raw < 0i64 || handle.offset < 0i64 {
+        true -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::InvalidInput },
+        false -> {
+            let file: |fs|::File = |fs|::File { handle: handle.raw as u64 };
+            match blocks? |fs|::Filesystem::read_at(file, output, output.length, handle.offset) {
+                |fs|::IoResult::Error { kind } -> |fs|::IoResult::Error { kind: kind },
+                |fs|::IoResult::Ok { count } -> {
+                    match count > output.length || count > 9223372036854775807u64 - (handle.offset as u64) {
+                        true -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
+                        false -> {
+                            handle.offset = handle.offset + (count as i64);
+                            |fs|::IoResult::Ok { count: count }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result_io
+}

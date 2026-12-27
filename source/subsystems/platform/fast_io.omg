@@ -1,0 +1,626 @@
+// Cross-OS synchronous fast I/O boundary (`PlatformFastIo`) and target-neutral
+// directory batch decoders for ogrep's `platform/` subsystem.
+//
+// How the boundary works:
+// `parallel_directory.omg` and `parallel_file.omg` call `PlatformFastIo`
+// without target-specific branches. Four OS-specific hot paths sit behind it:
+//   1. 64 KiB batch directory enumeration (`fast_dir_query_batch`): fills a
+//      worker-owned `FastDirBuffer` using `NtQueryDirectoryFile` (packed
+//      UTF-16LE `FILE_DIRECTORY_INFORMATION` records on Windows) or
+//      `getdents64` / `getdirentries64` (packed UTF-8 dirents on Linux/macOS).
+//      `inspect_batch_entry`, `batch_ignore_name`, and `decode_batch_name`
+//      parse records in place so skipped or hidden entries never allocate or
+//      UTF-8-decode a path.
+//   2. Relative file opening (`open_file_relative` / `read_file_relative`):
+//      opens files anchored at the parent directory handle (`NtOpenFile` with
+//      `OBJECT_ATTRIBUTES.RootDirectory` on Windows; `openat(dirfd, ...)` on
+//      POSIX) using a reusable per-worker `FastRelativeOpenState`. This avoids
+//      re-walking every parent path component from the root on every file.
+//   3. Single-read small-file fast path (`read_file_direct`,
+//      `read_file_relative`) and seekable chunk reads (`fast_open_file_read`,
+//      `fast_seek_file`, `fast_read_chunk_nt`, `read_open_file`).
+//   4. OS-tuned `stream_chunk_bytes()`: returns the per-read buffer size for
+//      streaming large files (`256 KiB` on Linux, `1 MiB` on Windows/macOS).
+//
+// Handle and cursor ownership:
+// File offsets belong to a single reader. On POSIX, `FastFileHandle.raw` stores
+// `fd + 1` (so descriptor 0 is never confused with the invalid `0` sentinel)
+// and `FastFileHandle.offset` tracks the read cursor in user space via
+// `read_at`/`pread`, eliminating `lseek` syscalls. On Windows, `raw` holds the
+// kernel `HANDLE` and synchronous `NtReadFile` advances the kernel file pointer
+// directly.
+// Scope boundary:
+// Synchronous I/O for local regular files and directories only. No async or
+// overlapped I/O, no pipes/sockets, and no filesystem writes. Paths `>= 520`
+// bytes (or `>= 512` bytes / non-ASCII paths on Windows `CreateFileW` opens)
+// fall back cleanly to the portable `{system}/filesystem` hosts or
+// `walker::read_file_once`.
+// Why `stream_chunk_bytes()` differs per OS:
+// Measured 1-thread sequential read ceilings diverge because OS syscall cost
+// and per-core L2 cache capacity trade off differently on each target:
+//   - Windows (`1 MiB` + `FILE_FLAG_SEQUENTIAL_SCAN`): reached `7.69 GB/s` vs
+//     `6.31 GB/s` at `256 KiB` (+22%), amortizing NT syscall and Cache Manager
+//     transition overhead over 4x larger transfers.
+//   - macOS / Apple M4 (`1 MiB`): reached `23.15 GB/s` vs `22.07 GB/s` at
+//     `256 KiB`, because the 1 MiB chunk still fits inside Apple M4's 16 MiB
+//     shared L2 while cutting read syscall count 4x.
+//   - Linux / AMD Zen 3 (`256 KiB`): peaked at `10.79 GB/s`, because a 256 KiB
+//     buffer fits inside Zen 3's 512 KiB private L2 cache whereas 1 MiB spills
+//     to L3 between the kernel copy and the SIMD scan.
+// Provenance:
+// Implemented by `source/subsystems/platform/windows_io.omg`
+// (`WindowsPlatformFastIo`) and `source/subsystems/platform/posix_io.omg`
+// (`PosixPlatformFastIo`), selected per target in `build.omg`, and consumed by
+// `source/subsystems/execution/parallel_directory.omg` and `parallel_file.omg`.
+
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/collections/slice.omg as slices;
+use {system}/filesystem/filesystem.omg as fs;
+
+public data FastFileHandle [copy] {
+    valid: bool8; // False when open failed or handle was never opened; callers must check before I/O.
+    raw: i64; // Windows: raw kernel HANDLE (valid iff `!= 0 && != -1`). POSIX: encoded `fd + 1` (`>= 1`).
+    offset: i64; // POSIX: user-space byte cursor for `read_at`/`pread` (`>= 0`). Windows: unused (kernel tracks offset).
+}
+
+public machine invalid_file_handle(
+) -> FastFileHandle
+    reaches none
+{
+    FastFileHandle { valid: false, raw: -1i64, offset: 0i64 }
+}
+
+// A zero directory handle selects the portable `{system}` Filesystem enumerator.
+// Native directory batches carry UTF-16LE records on Windows or UTF-8 dirents on POSIX.
+const DIR_BATCH_BYTES: u64 = 65536u64;
+public const DIR_QUERY_ERROR: u64 = 18446744073709551615u64;
+// @Volatile: must match POSIX `DT_*` values in `<dirent.h>` across Linux and Darwin.
+const POSIX_DT_UNKNOWN: u8 = 0u8;
+const POSIX_DT_DIR: u8 = 4u8;
+const POSIX_DT_REG: u8 = 8u8;
+const POSIX_DT_LNK: u8 = 10u8;
+
+// @Volatile: exact 16-byte Win64 `UNICODE_STRING` binary layout (`ntdef.h`).
+public data FastUnicodeString {
+    length: u16; // Current name length in bytes (even, excluding any NUL).
+    max_length: u16; // Buffer capacity in bytes (`>= length`).
+    pad: u32; // Explicit 4-byte alignment padding before 64-bit `buffer` pointer.
+    buffer: u64; // Raw virtual address of `FastRelativeOpenState.wide_bytes`.
+}
+
+// @Volatile: exact 48-byte Win64 `OBJECT_ATTRIBUTES` binary layout (`ntdef.h`).
+public data FastObjectAttributes {
+    length: u32; // Must equal 48 (`sizeof(OBJECT_ATTRIBUTES)` on Win64).
+    pad0: u32; // Explicit 4-byte alignment padding before `root_directory`.
+    root_directory: i64; // Parent directory HANDLE for relative `NtOpenFile`.
+    object_name: u64; // Raw virtual address of `FastRelativeOpenState.unicode_name`.
+    attributes: u32; // `OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE` (4160), retried as `64` on reparse.
+    pad1: u32; // Explicit 4-byte alignment padding before `security_descriptor`.
+    security_descriptor: u64; // Always 0 (null).
+    security_qos: u64; // Always 0 (null).
+}
+
+// Reusable per-worker scratch for `open_file_relative` / `read_file_relative`.
+// Must be initialized once via `init_relative_open_state` and NEVER moved in
+// memory afterward on Windows, because `unicode_name.buffer` and
+// `object_attributes.object_name` store raw self-referential addresses.
+public data FastRelativeOpenState {
+    wide_bytes: [u8; 520]; // Windows: UTF-16LE relative name (<= 260 WCHARs). POSIX: NUL-terminated UTF-8 name (< 520B).
+    unicode_name: FastUnicodeString; // Windows only: counted view over `wide_bytes`.
+    object_attributes: FastObjectAttributes; // Windows only: `NtOpenFile` attributes pointing to `unicode_name`.
+    initialized: bool8; // Must be true before relative open calls; set by `init_relative_open_state`.
+}
+
+public data FastBatchRawEntry [copy] {
+    // Cursor and raw slice inside `FastDirBuffer.bytes`.
+    next_offset: u64; // Next record offset in `FastDirBuffer.bytes`, or `filled` at end of batch.
+    name_offset: u64; // Start byte of entry name inside `FastDirBuffer.bytes`.
+    name_bytes: u64; // Byte length of entry name (UTF-16LE bytes on Windows; UTF-8 bytes excluding NUL on POSIX).
+
+    // Metadata extracted directly from the directory batch record without `stat`.
+    file_size: u64; // EndOfFile size in bytes when `file_size_known` is true (Windows only; 0 on POSIX).
+    first_unit: u16; // First UTF-16 code unit (Windows) or zero-extended first UTF-8 byte (POSIX) for O(1) dot-file checks.
+    is_dir: bool8; // True for non-reparse directories (Windows) or `DT_DIR` (POSIX).
+    is_file: bool8; // True for non-reparse regular files (Windows) or `DT_REG` (POSIX).
+    is_symlink: bool8; // True for `DT_LNK` on POSIX (Windows reparse points have both `is_dir` and `is_file` false).
+    needs_stat: bool8; // True on POSIX filesystems returning `DT_UNKNOWN` (e.g. XFS/older FUSE).
+    file_size_known: bool8; // True on Windows (`FILE_DIRECTORY_INFORMATION` includes `EndOfFile`), false on POSIX.
+    valid: bool8; // False on malformed record, inode 0, or `.`/`..` skipped entries; caller still advances to `next_offset`.
+}
+
+public data FastDirBuffer {
+    // Raw 64 KiB kernel batch payload.
+    bytes: [u8; 65536]; // Windows: `FILE_DIRECTORY_INFORMATION` array. POSIX: `linux_dirent64` or Darwin `dirent` array.
+
+    // Runtime format discriminator and POSIX enumeration cursor (set lazily by `fast_dir_query_batch`).
+    is_posix: bool8; // False for Windows UTF-16LE batches; true for POSIX UTF-8 dirent batches.
+    posix_position: i64; // Darwin `getdirentries64` `basep` seek cookie across batches; reset to 0 on restart/EOF.
+    posix_type_offset: u64; // `d_type` byte offset: 18 on Linux (`linux_dirent64`), 20 on Darwin (`dirent`), 0 before first query.
+    posix_name_offset: u64; // `d_name` byte offset: 19 on Linux, 21 on Darwin, 0 until detected once per worker buffer.
+}
+
+public data FastBatchEntry [copy] {
+    next_offset: u64; // Next record offset in `FastDirBuffer.bytes`, or `filled` at end of batch.
+    name_len: u64; // Decoded UTF-8 byte length written to caller's `out_name`.
+    is_dir: bool8; // Copied from `FastBatchRawEntry.is_dir`.
+    is_file: bool8; // Copied from `FastBatchRawEntry.is_file`.
+    needs_stat: bool8; // Copied from `FastBatchRawEntry.needs_stat`.
+    valid: bool8; // True iff raw record was valid and UTF-8 decode succeeded within `out_name`.
+}
+
+public boundary trait PlatformFastIo {
+    machine stream_chunk_bytes(
+    ) -> u64
+        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        reaches none;
+
+    machine fast_open_file_read(
+        path: @[u8]
+    ) -> FastFileHandle
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+
+    machine fast_get_file_size(
+        handle: FastFileHandle
+    ) -> i64
+        blocks?
+        reaches |fs_auth|::FilesystemMetadataQuery;
+
+    machine fast_seek_file(
+        handle: @mutable FastFileHandle,
+        offset: i64
+    ) -> bool8
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+
+    machine fast_read_chunk_nt(
+        handle: @mutable FastFileHandle,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead;
+
+    machine read_open_file(
+        handle: @mutable FastFileHandle,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead;
+
+    machine fast_close_file(
+        handle: FastFileHandle
+    )
+        blocks?
+        reaches none;
+
+    machine read_file_direct(
+        path: @[u8],
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+
+    machine fast_dir_open_handle(
+        directory_path: @[u8]
+    ) -> i64
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+
+    machine fast_dir_close_handle(
+        handle: i64
+    )
+        blocks?
+        reaches none;
+
+    machine fast_dir_query_batch(
+        handle: i64,
+        buffer: @mutable FastDirBuffer,
+        restart: u8
+    ) -> u64
+        blocks?
+        reaches |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery;
+
+    machine init_relative_open_state(
+        state: @mutable FastRelativeOpenState
+    )
+        reaches none;
+
+    // The caller owns the returned file handle and closes it with fast_close_file.
+    machine open_file_relative(
+        directory_handle: i64,
+        directory_buffer: @FastDirBuffer,
+        name_offset: u64,
+        name_bytes: u64,
+        open_state: @mutable FastRelativeOpenState
+    ) -> FastFileHandle
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+
+    machine read_file_relative(
+        directory_handle: i64,
+        directory_buffer: @FastDirBuffer,
+        name_offset: u64,
+        name_bytes: u64,
+        file_size: u64,
+        open_state: @mutable FastRelativeOpenState,
+        output: @mutable [u8]
+    ) -> |fs|::IoResult
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation;
+}
+
+machine invalid_batch_raw_entry(
+    next_offset: u64
+) -> FastBatchRawEntry
+    reaches none
+{
+    FastBatchRawEntry {
+        next_offset: next_offset,
+        name_offset: 0u64,
+        name_bytes: 0u64,
+        file_size: 0u64,
+        first_unit: 0u16,
+        is_dir: false,
+        is_file: false,
+        is_symlink: false,
+        needs_stat: false,
+        file_size_known: false,
+        valid: false
+    }
+}
+
+machine inspect_posix_batch_entry(
+    buffer: @FastDirBuffer,
+    offset: u64,
+    filled: u64
+) -> FastBatchRawEntry
+    reaches none
+{
+    let bytes: @[u8] = @buffer.bytes[..];
+    let type_offset: u64 = buffer.posix_type_offset;
+    let name_offset: u64 = buffer.posix_name_offset;
+    let result_entry: FastBatchRawEntry = match filled > DIR_BATCH_BYTES || filled > bytes.length || bytes.length < 22u64 || type_offset < 18u64
+            || type_offset > 20u64 || type_offset >= name_offset || name_offset > 21u64 || offset >= filled || offset > bytes.length - 22u64 || filled - offset <= name_offset {
+        true -> invalid_batch_raw_entry(filled),
+        false -> {
+            let record_length: u64 = (bytes[offset + 16u64] as u64) | ((bytes[offset + 17u64] as u64) << 8u64);
+            match record_length <= name_offset || record_length > filled - offset {
+                true -> invalid_batch_raw_entry(filled),
+                false -> {
+                    let next_offset: u64 = offset + record_length;
+                    let inode_number: u64 = |byte_obs|::load_u64_le(bytes, offset);
+                    let name_start: u64 = offset + name_offset;
+                    let entry_type: u8 = bytes[offset + type_offset];
+                    match inode_number == 0u64 || name_start >= next_offset || next_offset > bytes.length {
+                        true -> invalid_batch_raw_entry(next_offset),
+                        false -> {
+                            let name_end: u64 = find_nul_byte(bytes, name_start, next_offset);
+                            let name_bytes: u64 = name_end -| name_start;
+                            let is_dot_entry: bool8 = (name_bytes == 1u64 && bytes[name_start] == 46u8) || (name_bytes == 2u64 && name_start < bytes.length - 1u64
+                                && bytes[name_start] == 46u8 && bytes[name_start + 1u64] == 46u8);
+                            match name_end >= next_offset || name_bytes == 0u64 || is_dot_entry {
+                                true -> invalid_batch_raw_entry(next_offset),
+                                false ->
+                                    FastBatchRawEntry {
+                                        next_offset: next_offset,
+                                        name_offset: name_start,
+                                        name_bytes: name_bytes,
+                                        file_size: 0u64,
+                                        first_unit: bytes[name_start] as u16,
+                                        is_dir: entry_type == POSIX_DT_DIR,
+                                        is_file: entry_type == POSIX_DT_REG,
+                                        is_symlink: entry_type == POSIX_DT_LNK,
+                                        needs_stat: entry_type == POSIX_DT_UNKNOWN,
+                                        file_size_known: false,
+                                        valid: true
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result_entry
+
+    machine find_nul_byte(
+        bytes: @[u8],
+        cursor: u64,
+        limit: u64
+    ) -> u64
+        requires cursor <= limit && limit <= bytes.length
+        terminates by limit - cursor
+        reaches none
+    {
+        transition {
+            cursor >= limit -> limit,
+            bytes[cursor] == 0u8 -> cursor,
+            _ -> find_nul_byte(bytes, cursor + 1u64, limit)
+        }
+    }
+}
+
+public machine inspect_batch_entry(
+    buffer: @FastDirBuffer,
+    offset: u64,
+    filled: u64
+) -> FastBatchRawEntry
+    reaches none
+{
+    transition buffer.is_posix {
+        true -> inspect_posix_batch_entry(buffer, offset, filled),
+        false -> inspect_windows_batch_entry(buffer, offset, filled)
+    }
+
+    machine inspect_windows_batch_entry(
+        buffer: @FastDirBuffer,
+        offset: u64,
+        filled: u64
+    ) -> FastBatchRawEntry
+        reaches none
+    {
+        let bytes: @[u8] = @buffer.bytes[..];
+        let result_entry: FastBatchRawEntry = match filled > DIR_BATCH_BYTES || filled > bytes.length || bytes.length < 64u64 || offset >= filled
+                || offset > bytes.length - 64u64 || filled - offset < 64u64 {
+            true -> invalid_batch_raw_entry(filled),
+            false -> {
+                let next_delta: u64 = |byte_obs|::load_u32_le(bytes, offset) as u64;
+                let file_size_low: u32 = |byte_obs|::load_u32_le(bytes, offset + 40u64);
+                let file_size_high: u32 = |byte_obs|::load_u32_le(bytes, offset + 44u64);
+                let file_size: u64 = match (file_size_high & 2147483648u32) != 0u32 {
+                    true -> 0u64,
+                    false -> (file_size_low as u64) | ((file_size_high as u64) << 32u64)
+                };
+                let attributes: u32 = |byte_obs|::load_u32_le(bytes, offset + 56u64);
+                let name_bytes: u64 = |byte_obs|::load_u32_le(bytes, offset + 60u64) as u64;
+                let next_offset: u64 = match next_delta == 0u64 {
+                    true -> filled,
+                    false -> offset +| next_delta
+                };
+                // Attribute mask `1040` = `FILE_ATTRIBUTE_DIRECTORY` (16) | `FILE_ATTRIBUTE_REPARSE_POINT` (1024).
+                // Reparse points leave both `is_dir` and `is_file` false so symlink/junction policy handles them.
+                let is_dir: bool8 = (attributes & 1040u32) == 16u32;
+                let is_file: bool8 = (attributes & 1040u32) == 0u32;
+                let name_start: u64 = offset + 64u64;
+                let bounds_ok: bool8 = name_bytes >= 2u64 && (name_bytes & 1u64) == 0u64 && name_bytes <= filled - name_start && name_start <= bytes.length - 2u64
+                    && (next_delta == 0u64 || (next_delta >= 64u64 && next_offset <= filled && next_offset > offset));
+                match bounds_ok {
+                    false -> invalid_batch_raw_entry(filled),
+                    true -> {
+                        let first_unit: u16 = (bytes[name_start] as u16) | ((bytes[name_start + 1u64] as u16) << 8u16);
+                        FastBatchRawEntry {
+                            next_offset: next_offset,
+                            name_offset: name_start,
+                            name_bytes: name_bytes,
+                            file_size: file_size,
+                            first_unit: first_unit,
+                            is_dir: is_dir,
+                            is_file: is_file,
+                            is_symlink: false,
+                            needs_stat: false,
+                            file_size_known: true,
+                            valid: true
+                        }
+                    }
+                }
+            }
+        };
+        result_entry
+    }
+}
+
+// Compare only plausible ignore-file names and return their load order
+// without decoding or allocating a path. Windows is case-insensitive UTF-16LE;
+// POSIX is exact case-sensitive UTF-8.
+public machine batch_ignore_name(
+    buffer: @FastDirBuffer,
+    entry: FastBatchRawEntry
+) -> u64
+    reaches none
+{
+    let bytes: @[u8] = @buffer.bytes[..];
+    let start: u64 = entry.name_offset;
+    let ignore_order: u64 = match {
+        !entry.valid || !(entry.is_file || entry.is_symlink || entry.needs_stat) || entry.first_unit != 46u16 -> 0u64,
+        start > bytes.length || entry.name_bytes > bytes.length - start -> 0u64,
+        buffer.is_posix -> {
+            let entry_name: @[u8] = @bytes[start..(start + entry.name_bytes)];
+            match {
+                entry.name_bytes == 10u64 && |slices|::bytes_equal(entry_name, ".gitignore") -> 1u64,
+                entry.name_bytes == 7u64 && |slices|::bytes_equal(entry_name, ".ignore") -> 2u64,
+                entry.name_bytes == 9u64 && |slices|::bytes_equal(entry_name, ".rgignore") -> 3u64,
+                _ -> 0u64
+            }
+        },
+        entry.name_bytes == 20u64 && matches_name(bytes, start, ".gitignore", 0u64) -> 1u64,
+        entry.name_bytes == 14u64 && matches_name(bytes, start, ".ignore", 0u64) -> 2u64,
+        entry.name_bytes == 18u64 && matches_name(bytes, start, ".rgignore", 0u64) -> 3u64,
+        _ -> 0u64
+    };
+    ignore_order
+
+    machine matches_name(
+        bytes: @[u8],
+        cursor: u64,
+        name: @[u8],
+        index: u64
+    ) -> bool8
+        requires index <= name.length
+        terminates by name.length - index
+        reaches none
+    {
+        let in_bounds: bool8 = index < name.length && bytes.length >= 2u64 && cursor <= bytes.length - 2u64;
+        let byte_matches: bool8 = match in_bounds {
+            false -> false,
+            true ->
+                match bytes[cursor + 1u64] != 0u8 {
+                    true -> false,
+                    false -> {
+                        let value: u8 = bytes[cursor];
+                        let lowercase: u8 = match value >= 65u8 && value <= 90u8 {
+                            true -> value | 32u8,
+                            false -> value
+                        };
+                        lowercase == name[index]
+                    }
+                }
+        };
+        transition {
+            index == name.length -> true,
+            index < name.length && byte_matches -> matches_name(bytes, cursor + 2u64, name, index + 1u64),
+            _ -> false
+        }
+    }
+}
+
+public machine decode_batch_name(
+    buffer: @FastDirBuffer,
+    name_offset: u64,
+    name_bytes: u64,
+    out_name: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let bytes: @[u8] = @buffer.bytes[..];
+    let decoded_length: u64 = match {
+        buffer.is_posix -> {
+            match name_bytes == 0u64 || name_offset > bytes.length || name_bytes > bytes.length - name_offset || name_bytes > out_name.length {
+                true -> 0u64,
+                false ->
+                    match |slices|::copy_bytes_range(bytes, out_name, name_offset, 0u64, name_bytes) {
+                        true -> name_bytes,
+                        false -> 0u64
+                    }
+            }
+        },
+        name_bytes == 0u64 || (name_bytes & 1u64) != 0u64 || name_offset > bytes.length || name_bytes > bytes.length - name_offset -> 0u64,
+        _ -> decode_utf16le_slice(bytes, name_offset, name_offset + name_bytes, out_name, 0u64)
+    };
+    decoded_length
+
+    machine decode_utf16le_slice(
+        source: @[u8],
+        cursor: u64,
+        end: u64,
+        destination: @mutable [u8],
+        written: u64
+    ) -> u64
+        requires end <= source.length && cursor <= end
+        terminates by end - cursor
+        reaches none
+    {
+        mutable next_cursor: u64 = cursor;
+        mutable next_written: u64 = written;
+        mutable step_status: u8 = 0u8;
+        match end - cursor < 2u64 || source.length < 2u64 || cursor > source.length - 2u64 {
+            true -> {},
+            false -> {
+                let unit: u32 = (source[cursor] as u32) | ((source[cursor + 1u64] as u32) << 8u32);
+                match {
+                    unit < 128u32 -> {
+                        match written < destination.length {
+                            false -> {
+                                step_status = 2u8;
+                            },
+                            true -> {
+                                destination[written] = unit as u8;
+                                next_cursor = cursor + 2u64;
+                                next_written = written + 1u64;
+                                step_status = 1u8;
+                            }
+                        };
+                    },
+                    unit < 2048u32 -> {
+                        match destination.length >= 2u64 && written <= destination.length - 2u64 {
+                            false -> {
+                                step_status = 2u8;
+                            },
+                            true -> {
+                                destination[written] = ((192u32 | (unit >> 6u32)) & 255u32) as u8;
+                                destination[written + 1u64] = ((128u32 | (unit & 63u32)) & 255u32) as u8;
+                                next_cursor = cursor + 2u64;
+                                next_written = written + 2u64;
+                                step_status = 1u8;
+                            }
+                        };
+                    },
+                    unit >= 55296u32 && unit <= 56319u32 -> {
+                        match end - cursor >= 4u64 && source.length >= 4u64 && cursor <= source.length - 4u64 {
+                            false -> {
+                                step_status = 2u8;
+                            },
+                            true -> {
+                                let low: u32 = (source[cursor + 2u64] as u32) | ((source[cursor + 3u64] as u32) << 8u32);
+                                match low >= 56320u32 && low <= 57343u32 && destination.length >= 4u64 && written <= destination.length - 4u64 {
+                                    true -> {
+                                        let code: u32 = 65536u32 + ((unit - 55296u32) << 10u32) + (low - 56320u32);
+                                        destination[written] = ((240u32 | (code >> 18u32)) & 255u32) as u8;
+                                        destination[written + 1u64] = ((128u32 | ((code >> 12u32) & 63u32)) & 255u32) as u8;
+                                        destination[written + 2u64] = ((128u32 | ((code >> 6u32) & 63u32)) & 255u32) as u8;
+                                        destination[written + 3u64] = ((128u32 | (code & 63u32)) & 255u32) as u8;
+                                        next_cursor = cursor + 4u64;
+                                        next_written = written + 4u64;
+                                        step_status = 1u8;
+                                    },
+                                    false -> {
+                                        step_status = 2u8;
+                                    }
+                                };
+                            }
+                        };
+                    },
+                    unit >= 56320u32 && unit <= 57343u32 -> {
+                        step_status = 2u8;
+                    },
+                    _ -> {
+                        match destination.length >= 3u64 && written <= destination.length - 3u64 {
+                            false -> {
+                                step_status = 2u8;
+                            },
+                            true -> {
+                                destination[written] = ((224u32 | (unit >> 12u32)) & 255u32) as u8;
+                                destination[written + 1u64] = ((128u32 | ((unit >> 6u32) & 63u32)) & 255u32) as u8;
+                                destination[written + 2u64] = ((128u32 | (unit & 63u32)) & 255u32) as u8;
+                                next_cursor = cursor + 2u64;
+                                next_written = written + 3u64;
+                                step_status = 1u8;
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition {
+            step_status == 0u8 -> written,
+            step_status == 1u8 && next_cursor > cursor && next_cursor <= end -> decode_utf16le_slice(source, next_cursor, end, destination, next_written),
+            _ -> 0u64
+        }
+    }
+}
+
+public machine decode_batch_entry(
+    buffer: @FastDirBuffer,
+    offset: u64,
+    filled: u64,
+    out_name: @mutable [u8]
+) -> FastBatchEntry
+    reaches none
+{
+    let entry: FastBatchRawEntry = inspect_batch_entry(buffer, offset, filled);
+    let name_length: u64 = match entry.valid {
+        true -> decode_batch_name(buffer, entry.name_offset, entry.name_bytes, out_name),
+        false -> 0u64
+    };
+    FastBatchEntry {
+        next_offset: entry.next_offset,
+        name_len: name_length,
+        is_dir: entry.is_dir,
+        is_file: entry.is_file,
+        needs_stat: entry.needs_stat,
+        valid: name_length > 0u64 && name_length <= out_name.length
+    }
+}

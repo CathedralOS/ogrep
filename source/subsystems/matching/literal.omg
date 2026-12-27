@@ -1,0 +1,3060 @@
+// Single-byte, two-byte, line-bound, byte-count, and single-literal SIMD search
+// over byte slices. Lane zero is always the earliest byte, and every range —
+// including reverse scans — is half-open [start, end).
+//
+// For multi-byte literals, prepare_literal_searcher ranks every byte in the
+// needle against BYTE_RANK (approximate English/source frequency, folded to
+// lowercase when case-insensitive) and picks the two rarest positions
+// (rare1_index, rare2_index). On needles of 4+ bytes, if the runner-up is
+// adjacent to the rarest byte we instead pick the rarest non-adjacent byte
+// (spaced_runner), because adjacent bytes in prose and identifiers correlate
+// heavily and inflate candidate false positives. At search time we shift two
+// slice views once (stream1 = haystack[rare1_index..], stream2 =
+// haystack[rare2_index..]) so lane k in both streams names candidate start k,
+// and clamp to limit = (haystack.length - needle.length) + 1 so partial tail
+// needles are excluded before entering the SIMD loop.
+//
+// The wide SIMD kernels scan 128 bytes (4 x 32-byte vectors) per iteration and
+// OR all four lane masks together so misses pay a single zero-check per 128
+// bytes. On x86-64 AVX2, is_zero_u8x32 uses vpmovmskb == 0; on ARM64 NEON,
+// where to_bitmask takes 23 instructions, we instead fold the 32-byte vector
+// into 16 bytes and OR its two u64 halves (orr.16b, fmov, mov.d, orr, cbnz)
+// and only materialize bitmasks on blocks with a hit. Candidate bits are
+// drained in ascending lane order by verify_lanes_exact / verify_lanes_folded
+// using overlapping little-endian word loads (load_u32_le / load_u64_le):
+// branchless XOR-OR checks up to 32 bytes for exact needles, and SWAR ASCII
+// case-fold checks (words_equal_fold_u32 / words_equal_fold_u64) that reject
+// non-letter bit-5 collisions ('[' vs '{', '@' vs '`') without byte loops.
+// Line-bound and byte-count kernels (*_avx2_vec) accept a caller-hoisted
+// delimiter_vec so chunked callers pay CPUID and splat once per buffer.
+// Scope boundary: ASCII case folding only (A..Z <-> a..z via bit 5). Needles
+// needing Unicode case folding fall through to regex.omg and unicode.omg;
+// multi-literal sets (2..=64 patterns) belong in teddy.omg. Regex literal
+// hints cap precomputed prefixes at 64 bytes (direct SWAR exact verification
+// covers up to 32 bytes before falling through to slice::bytes_equal).
+// Why verify_lanes_exact and verify_lanes_folded return scalar u64
+// (VERIFY_NOT_FOUND) instead of FindOffsetResult: returning the tagged union
+// across the 128-byte candidate-block boundary forced stack-struct zeroing and
+// copying that measured 13.6% of userspace time in single-threaded regex
+// search; switching to a scalar u64 sentinel cut that overhead to < 0.8%.
+//
+// Why has_fast_movemask() wraps cpu_supports(Sse2) in a helper instead of
+// branching inline: the modular reachability checker treats a helper call as
+// opaque, so ARM64 builds emit zero unreachable-branch warnings while Omega's
+// native backend still inlines and constant-folds the check away in codegen.
+//
+// Why find_byte, find_byte_reverse, and find_literal_precomputed_ref scan short
+// remainders (< 128 or < 256 bytes) with 16-byte SIMD before checking AVX2:
+// delimiters and same-record retries usually resolve within a few cache lines,
+// whereas CPUID/XGETBV queries serialize the pipeline on every short call.
+// Provenance: unit tests live at the bottom of this file in test_literal(),
+// registered through test_literal_suite() in source/tests.omg.
+
+use source/foundation/types.omg;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x16.omg;
+use {hardware}/simd/u8x32.omg;
+use {hardware}/simd/mask.omg;
+use {hardware}/simd/bit_manipulation.omg;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/integer.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+
+data ByteSet [copy] {
+    first: u8;
+    second: u8;
+}
+
+data Broadcast [copy] {
+    first: |simd|::Lanes<u8, 32>;
+    second: |simd|::Lanes<u8, 32>;
+    either: bool8;
+}
+
+data Broadcast16 [copy] {
+    first: |simd|::Lanes<u8, 16>;
+    second: |simd|::Lanes<u8, 16>;
+    either: bool8;
+}
+
+machine broadcast(
+    set: ByteSet
+) -> Broadcast
+    reaches none
+{
+    Broadcast {
+        first: |u8x32|::splat(set.first),
+        second: |u8x32|::splat(set.second),
+        either: set.first != set.second
+    }
+}
+
+machine broadcast16(
+    set: ByteSet
+) -> Broadcast16
+    reaches none
+{
+    Broadcast16 {
+        first: |u8x16|::splat(set.first),
+        second: |u8x16|::splat(set.second),
+        either: set.first != set.second
+    }
+}
+
+machine broadcast16_single(
+    target: u8
+) -> Broadcast16
+    reaches none
+{
+    let lanes: |simd|::Lanes<u8, 16> = |u8x16|::splat(target);
+    Broadcast16 { first: lanes, second: lanes, either: false }
+}
+
+// :Avx2Precondition
+// @Volatile: Must mirror the exact trap precondition in {hardware}/simd/u8x32.omg.
+// On non-x86 targets (e.g. AArch64), cpu_supports(Sse2) is statically false and
+// u8x32 lowers to paired 128-bit NEON vectors; on x86-64, Sse2 is true so AVX2
+// must also be present before executing 256-bit instructions.
+machine matches32(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @Broadcast
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    let first: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@chunk, @pattern.first);
+    let result_lanes: |simd|::Lanes<u8, 32> = match pattern.either {
+        true -> {
+            let second: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@chunk, @pattern.second);
+            |u8x32|::bit_or(@first, @second)
+        },
+        false -> first
+    };
+    result_lanes
+}
+
+// Also keeps full blocks vectorized on machines without AVX2.
+machine bits16(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @Broadcast16
+) -> u64
+    requires bytes.length >= 16u64 && offset <= bytes.length - 16u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+    let first: |mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@chunk, @pattern.first);
+    let bitmask: u64 = match pattern.either {
+        false -> |mask|::to_bitmask_u8x16(@first),
+        true -> {
+            let second: |mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@chunk, @pattern.second);
+            let either: |mask|::Mask<u8, 16> = |mask|::or_u8x16(@first, @second);
+            |mask|::to_bitmask_u8x16(@either)
+        }
+    };
+    bitmask
+}
+
+public machine find_byte(
+    haystack: @[u8],
+    target: u8,
+    start_offset: u64
+) -> |types|::FindOffsetResult
+    reaches none
+{
+    let set: ByteSet = ByteSet { first: target, second: target };
+    let pattern16: Broadcast16 = broadcast16_single(target);
+    let result_value: |types|::FindOffsetResult = match {
+        start_offset >= haystack.length -> |types|::FindOffsetResult::NotFound,
+        haystack.length - start_offset < 128u64 -> forward16(haystack, start_offset, set, @pattern16),
+        _ -> {
+            // Delimiters are usually close. Check the first cache lines with
+            // baseline SIMD before paying for runtime AVX2 detection.
+            let next: u64 = start_offset + 128u64;
+            match forward16(@haystack[0u64..next], start_offset, set, @pattern16) {
+                |types|::FindOffsetResult::Found { offset } -> |types|::FindOffsetResult::Found { offset: offset },
+                _ -> {
+                    let wide: bool8 = haystack.length - next >= 32u64 && (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2));
+                    match wide {
+                        true -> {
+                            let pattern: |simd|::Lanes<u8, 32> = |u8x32|::splat(target);
+                            scan_one32(haystack, next, target, @pattern, @pattern16)
+                        },
+                        false -> forward16(haystack, next, set, @pattern16)
+                    }
+                }
+            }
+        }
+    };
+    result_value
+}
+
+machine equal32(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    |u8x32|::equal_mask(@chunk, pattern)
+}
+
+// :Arm64ZeroCheck
+// Opaque to the modular reachability checker so ARM64 builds produce zero
+// unreachable-branch warnings; Omega's native backend inlines and folds this
+// to a constant per target. On x86-64 (Sse2 == true) vpmovmskb is 1
+// instruction; on ARM64 NEON to_bitmask takes 23 instructions, so
+// is_zero_u8x32 folds the two 16-byte halves and ORs their u64 lanes
+// (orr.16b + fmov + mov.d + orr + cbnz) first.
+machine has_fast_movemask(
+) -> bool8
+    reaches none
+{
+    |x86|::cpu_supports(|x86|::Feature::Sse2)
+}
+
+// :Arm64ZeroCheck
+machine is_zero_u8x32(
+    lanes: @|simd|::Lanes<u8, 32>
+) -> bool8
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let is_zero: bool8 = match has_fast_movemask() {
+        true -> |u8x32|::to_bitmask(lanes) == 0u32,
+        false -> {
+            let low_half: |simd|::Lanes<u8, 16> = |u8x32|::low(lanes);
+            let high_half: |simd|::Lanes<u8, 16> = |u8x32|::high(lanes);
+            let folded: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@low_half, @high_half);
+            (|u8x16|::low_u64(@folded) | |u8x16|::high_u64(@folded)) == 0u64
+        }
+    };
+    is_zero
+}
+
+// :Arm64ZeroCheck
+machine to_bitmask_u8x32_fast(
+    lanes: @|simd|::Lanes<u8, 32>
+) -> u32
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let bitmask: u32 = match has_fast_movemask() {
+        true -> |u8x32|::to_bitmask(lanes),
+        false ->
+            match is_zero_u8x32(lanes) {
+                true -> 0u32,
+                false -> |u8x32|::to_bitmask(lanes)
+            }
+    };
+    bitmask
+}
+
+machine finish_one32_hit_128(
+    offset: u64,
+    first: @|simd|::Lanes<u8, 32>,
+    second: @|simd|::Lanes<u8, 32>,
+    third: @|simd|::Lanes<u8, 32>,
+    fourth: @|simd|::Lanes<u8, 32>
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let hit_offset: u64 = match {
+        !is_zero_u8x32(first) -> offset +| (|integer|::trailing_zeros_u32(|u8x32|::to_bitmask(first)) as u64),
+        !is_zero_u8x32(second) -> (offset +| 32u64) +| (|integer|::trailing_zeros_u32(|u8x32|::to_bitmask(second)) as u64),
+        !is_zero_u8x32(third) -> (offset +| 64u64) +| (|integer|::trailing_zeros_u32(|u8x32|::to_bitmask(third)) as u64),
+        _ -> (offset +| 96u64) +| (|integer|::trailing_zeros_u32(|u8x32|::to_bitmask(fourth)) as u64)
+    };
+    |types|::FindOffsetResult::Found { offset: hit_offset }
+}
+
+machine finish_lane32_hit(
+    offset: u64,
+    lanes: @|simd|::Lanes<u8, 32>
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    |types|::FindOffsetResult::Found {
+        offset: offset +| (|integer|::trailing_zeros_u32(|u8x32|::to_bitmask(lanes)) as u64)
+    }
+}
+
+machine scan_one32_128(
+    bytes: @[u8],
+    end_128: u64,
+    offset: u64,
+    target: u8,
+    pattern: @|simd|::Lanes<u8, 32>,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 128u64 && end_128 == bytes.length - 128u64 && offset <= end_128
+    reaches none
+    terminates by bytes.length - offset
+{
+    let first: |simd|::Lanes<u8, 32> = equal32(bytes, offset, pattern);
+    let second: |simd|::Lanes<u8, 32> = equal32(bytes, offset + 32u64, pattern);
+    let third: |simd|::Lanes<u8, 32> = equal32(bytes, offset + 64u64, pattern);
+    let fourth: |simd|::Lanes<u8, 32> = equal32(bytes, offset + 96u64, pattern);
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@first, @second);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@third, @fourth);
+    let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+    let is_miss: bool8 = is_zero_u8x32(@any);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        is_miss && next_offset <= end_128 -> scan_one32_128(bytes, end_128, next_offset, target, pattern, pattern16),
+        is_miss -> scan_one32_tail32(bytes, next_offset, target, pattern, pattern16),
+        _ -> finish_one32_hit_128(offset, @first, @second, @third, @fourth)
+    }
+}
+
+machine scan_one32_tail32(
+    bytes: @[u8],
+    offset: u64,
+    target: u8,
+    pattern: @|simd|::Lanes<u8, 32>,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= bytes.length
+    reaches none
+    terminates by bytes.length - offset
+{
+    transition bytes.length >= 32u64 && offset <= bytes.length - 32u64 {
+        true -> scan_one32_tail32_step(bytes, bytes.length - 32u64, offset, target, pattern, pattern16),
+        false -> forward16(bytes, offset, ByteSet { first: target, second: target }, pattern16)
+    }
+}
+
+machine scan_one32_tail32_step(
+    bytes: @[u8],
+    end_32: u64,
+    offset: u64,
+    target: u8,
+    pattern: @|simd|::Lanes<u8, 32>,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && end_32 == bytes.length - 32u64 && offset <= end_32
+    reaches none
+    terminates by bytes.length - offset
+{
+    let lanes: |simd|::Lanes<u8, 32> = equal32(bytes, offset, pattern);
+    let is_miss: bool8 = is_zero_u8x32(@lanes);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 -> scan_one32_tail32_step(bytes, end_32, next_offset, target, pattern, pattern16),
+        is_miss -> forward16(bytes, next_offset, ByteSet { first: target, second: target }, pattern16),
+        _ -> finish_lane32_hit(offset, @lanes)
+    }
+}
+
+// Reduce four comparisons to one movemask on misses. Only extract
+// individual masks when resolving a hit, in increasing address order.
+machine scan_one32(
+    bytes: @[u8],
+    offset: u64,
+    target: u8,
+    pattern: @|simd|::Lanes<u8, 32>,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= bytes.length
+    reaches none
+{
+    transition bytes.length >= 128u64 && offset <= bytes.length - 128u64 {
+        true -> scan_one32_128(bytes, bytes.length - 128u64, offset, target, pattern, pattern16),
+        false -> scan_one32_tail32(bytes, offset, target, pattern, pattern16)
+    }
+}
+
+public machine find_two_bytes(
+    haystack: @[u8],
+    first: u8,
+    second: u8,
+    start_offset: u64
+) -> |types|::FindOffsetResult
+    reaches none
+{
+    let set: ByteSet = ByteSet { first: first, second: second };
+    let pattern16: Broadcast16 = broadcast16(set);
+    let result_value: |types|::FindOffsetResult = match {
+        first == second -> find_byte(haystack, first, start_offset),
+        start_offset >= haystack.length -> |types|::FindOffsetResult::NotFound,
+        haystack.length - start_offset >= 32u64 && (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2)) -> {
+            let pattern: Broadcast = broadcast(set);
+            forward32(haystack, start_offset, set, @pattern, @pattern16)
+        },
+        _ -> forward16(haystack, start_offset, set, @pattern16)
+    };
+    result_value
+}
+
+machine forward32_loop(
+    bytes: @[u8],
+    end_32: u64,
+    offset: u64,
+    set: ByteSet,
+    pattern: @Broadcast,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && end_32 == bytes.length - 32u64 && offset <= end_32
+    reaches none
+    terminates by bytes.length - offset
+{
+    let lanes: |simd|::Lanes<u8, 32> = matches32(bytes, offset, pattern);
+    let is_miss: bool8 = is_zero_u8x32(@lanes);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 -> forward32_loop(bytes, end_32, next_offset, set, pattern, pattern16),
+        is_miss -> forward16(bytes, next_offset, set, pattern16),
+        _ -> finish_lane32_hit(offset, @lanes)
+    }
+}
+
+machine forward32(
+    bytes: @[u8],
+    offset: u64,
+    set: ByteSet,
+    pattern: @Broadcast,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= bytes.length
+    reaches none
+{
+    transition bytes.length >= 32u64 && offset <= bytes.length - 32u64 {
+        true -> forward32_loop(bytes, bytes.length - 32u64, offset, set, pattern, pattern16),
+        false -> forward16(bytes, offset, set, pattern16)
+    }
+}
+
+machine forward16(
+    bytes: @[u8],
+    offset: u64,
+    set: ByteSet,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires offset <= bytes.length
+    reaches none
+    terminates by bytes.length - offset
+{
+    let hit_offset: u64 = match bytes.length >= 16u64 && offset <= bytes.length - 16u64 {
+        true -> {
+            let bits: u64 = bits16(bytes, offset, pattern16);
+            match bits == 0u64 {
+                true -> VERIFY_NOT_FOUND,
+                false -> offset +| (|integer|::trailing_zeros_u64(bits) as u64)
+            }
+        },
+        false -> VERIFY_NOT_FOUND
+    };
+    transition {
+        hit_offset != VERIFY_NOT_FOUND -> |types|::FindOffsetResult::Found { offset: hit_offset },
+        bytes.length >= 16u64 && offset <= bytes.length - 16u64 -> forward16(bytes, offset + 16u64, set, pattern16),
+        offset == bytes.length -> |types|::FindOffsetResult::NotFound,
+        bytes[offset] == set.first || bytes[offset] == set.second -> |types|::FindOffsetResult::Found { offset: offset },
+        _ -> forward16(bytes, offset + 1u64, set, pattern16)
+    }
+}
+
+// :Avx2Precondition
+public machine find_byte_avx2(
+    haystack: @[u8],
+    target: u8,
+    start_offset: u64
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let set: ByteSet = ByteSet { first: target, second: target };
+    let pattern16: Broadcast16 = broadcast16_single(target);
+    let result_value: |types|::FindOffsetResult = match {
+        start_offset >= haystack.length -> |types|::FindOffsetResult::NotFound,
+        haystack.length - start_offset < 128u64 -> forward16(haystack, start_offset, set, @pattern16),
+        _ -> {
+            let next: u64 = start_offset + 128u64;
+            match forward16(@haystack[0u64..next], start_offset, set, @pattern16) {
+                |types|::FindOffsetResult::Found { offset } -> |types|::FindOffsetResult::Found { offset: offset },
+                _ -> {
+                    let pattern: |simd|::Lanes<u8, 32> = |u8x32|::splat(target);
+                    scan_one32(haystack, next, target, @pattern, @pattern16)
+                }
+            }
+        }
+    };
+    result_value
+}
+
+public machine contains_nul_byte_avx2(
+    haystack: @[u8]
+) -> bool8
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let found_result: |types|::FindOffsetResult = find_byte_avx2(haystack, 0u8, 0u64);
+    transition found_result {
+        |types|::FindOffsetResult::Found { offset } -> true,
+        _ -> false
+    }
+}
+
+public machine find_byte_reverse_avx2(
+    haystack: @[u8],
+    target: u8,
+    end_offset: u64
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let limit: u64 = match end_offset <= haystack.length {
+        true -> end_offset,
+        false -> haystack.length
+    };
+    let pattern16: Broadcast16 = broadcast16_single(target);
+    let result_value: |types|::FindOffsetResult = match limit >= 128u64 {
+        true -> {
+            let next: u64 = limit - 128u64;
+            match reverse16(@haystack[next..limit], 128u64, target, @pattern16) {
+                |types|::FindOffsetResult::Found { offset } -> |types|::FindOffsetResult::Found { offset: next +| offset },
+                _ -> {
+                    let pattern: |simd|::Lanes<u8, 32> = |u8x32|::splat(target);
+                    reverse32(haystack, next, target, @pattern, @pattern16)
+                }
+            }
+        },
+        false -> reverse16(haystack, limit, target, @pattern16)
+    };
+    result_value
+}
+
+public machine count_byte_avx2(
+    haystack: @[u8],
+    target: u8,
+    start_offset: u64,
+    end_offset: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let pattern: |simd|::Lanes<u8, 32> = |u8x32|::splat(target);
+    count_byte_avx2_vec(haystack, target, @pattern, start_offset, end_offset)
+}
+
+// The caller supplies splat(target) once for all the ranges in a chunk.
+public machine count_byte_avx2_vec(
+    haystack: @[u8],
+    target: u8,
+    target_vec: @|simd|::Lanes<u8, 32>,
+    start_offset: u64,
+    end_offset: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let limit: u64 = match end_offset <= haystack.length {
+        true -> end_offset,
+        false -> haystack.length
+    };
+    transition start_offset < limit && limit <= haystack.length {
+        true -> count32(@haystack[0u64..limit], target, target_vec, start_offset, 0u64),
+        false -> 0u64
+    }
+}
+
+public machine find_line_bounds_from_avx2(
+    haystack: @[u8],
+    line_floor: u64,
+    offset: u64,
+    skip_len: u64,
+    null_data: bool8
+) -> |types|::MatchSpan
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let delimiter: u8 = match null_data {
+        true -> 0u8,
+        false -> 10u8
+    };
+    let pattern: |simd|::Lanes<u8, 32> = |u8x32|::splat(delimiter);
+    find_line_bounds_from_avx2_vec(haystack, line_floor, offset, skip_len, delimiter, @pattern)
+}
+
+// Both directions use the same splat(delimiter), including on long records.
+public machine find_line_bounds_from_avx2_vec(
+    haystack: @[u8],
+    line_floor: u64,
+    offset: u64,
+    skip_len: u64,
+    delimiter: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>
+) -> |types|::MatchSpan
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let clamped_offset: u64 = match offset <= haystack.length {
+        true -> offset,
+        false -> haystack.length
+    };
+    let floor: u64 = match line_floor <= clamped_offset {
+        true -> line_floor,
+        false -> 0u64
+    };
+    let line_start: u64 = previous_start(haystack, clamped_offset, floor, delimiter, delimiter_vec);
+    let line_end: u64 = find_line_end_avx2_vec(haystack, clamped_offset +| skip_len, delimiter, delimiter_vec);
+    |types|::MatchSpan { start: line_start, end: line_end }
+}
+
+machine finish_previous_start_32(
+    end: u64,
+    floor: u64,
+    before: @|simd|::Lanes<u8, 32>
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let bits: u32 = |u8x32|::to_bitmask(before);
+    let start: u64 = end -% (|integer|::leading_zeros_u32(bits) as u64);
+    transition start < floor {
+        true -> floor,
+        false -> start
+    }
+}
+
+machine previous_start_scalar(
+    haystack: @[u8],
+    end: u64,
+    floor: u64,
+    delimiter: u8
+) -> u64
+    requires end <= haystack.length
+    reaches none
+    terminates by end
+{
+    transition {
+        end <= floor -> floor,
+        haystack[end - 1u64] == delimiter -> end,
+        _ -> previous_start_scalar(haystack, end - 1u64, floor, delimiter)
+    }
+}
+
+machine previous_start_32(
+    haystack: @[u8],
+    end: u64,
+    floor: u64,
+    delimiter: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires end >= 32u64 && end <= haystack.length
+    reaches none
+    terminates by end
+{
+    // The vector may reach before floor. Clamp the result there
+    // even if it contains a delimiter from a previous record.
+    let before: |simd|::Lanes<u8, 32> = equal32(haystack, end - 32u64, delimiter_vec);
+    let is_miss: bool8 = is_zero_u8x32(@before);
+    let next_end_pos: u64 = end - 32u64;
+    transition {
+        !is_miss -> finish_previous_start_32(end, floor, @before),
+        next_end_pos > floor && next_end_pos >= 32u64 -> previous_start_32(haystack, next_end_pos, floor, delimiter, delimiter_vec),
+        next_end_pos > floor -> previous_start_scalar(haystack, next_end_pos, floor, delimiter),
+        _ -> floor
+    }
+}
+
+machine previous_start(
+    haystack: @[u8],
+    end: u64,
+    floor: u64,
+    delimiter: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires end <= haystack.length
+    reaches none
+{
+    transition {
+        end <= floor -> floor,
+        end >= 32u64 -> previous_start_32(haystack, end, floor, delimiter, delimiter_vec),
+        _ -> previous_start_scalar(haystack, end, floor, delimiter)
+    }
+}
+
+public machine find_line_end_avx2_vec(
+    haystack: @[u8],
+    start_offset: u64,
+    delimiter: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    transition {
+        start_offset >= haystack.length -> haystack.length,
+        haystack.length >= 32u64 && start_offset <= haystack.length - 32u64 ->
+            next_end_32(haystack, haystack.length - 32u64, start_offset, delimiter, delimiter_vec),
+        _ -> next_end_scalar(haystack, start_offset, delimiter)
+    }
+
+    machine finish_next_end_32(
+        start: u64,
+        after: @|simd|::Lanes<u8, 32>
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        reaches none
+    {
+        start +% (|integer|::trailing_zeros_u32(|u8x32|::to_bitmask(after)) as u64)
+    }
+
+    machine next_end_scalar(
+        haystack: @[u8],
+        start: u64,
+        delimiter: u8
+    ) -> u64
+        requires start <= haystack.length
+        reaches none
+        terminates by haystack.length - start
+    {
+        transition {
+            start == haystack.length -> start,
+            haystack[start] == delimiter -> start,
+            _ -> next_end_scalar(haystack, start + 1u64, delimiter)
+        }
+    }
+
+    machine next_end_32(
+        haystack: @[u8],
+        end_32: u64,
+        start: u64,
+        delimiter: u8,
+        pattern: @|simd|::Lanes<u8, 32>
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires haystack.length >= 32u64 && end_32 == haystack.length - 32u64 && start <= end_32
+        reaches none
+        terminates by haystack.length - start
+    {
+        let after: |simd|::Lanes<u8, 32> = equal32(haystack, start, pattern);
+        let is_miss: bool8 = is_zero_u8x32(@after);
+        let next_start: u64 = start + 32u64;
+        transition {
+            !is_miss -> finish_next_end_32(start, @after),
+            next_start <= end_32 -> next_end_32(haystack, end_32, next_start, delimiter, pattern),
+            _ -> next_end_scalar(haystack, next_start, delimiter)
+        }
+    }
+}
+
+// :Avx2Precondition
+public machine find_literal_precomputed_avx2(
+    haystack: @[u8],
+    needle: @[u8],
+    start_offset: u64,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let result_value: |types|::FindOffsetResult = match {
+        start_offset > haystack.length || needle.length > haystack.length - start_offset -> |types|::FindOffsetResult::NotFound,
+        needle.length == 0u64 -> |types|::FindOffsetResult::Found { offset: start_offset },
+        searcher.needle_len != needle.length || searcher.rare1_index >= needle.length || searcher.rare2_index >= needle.length ->
+            |types|::FindOffsetResult::NotFound,
+        searcher.is_single_byte -> {
+            let set: ByteSet = ByteSet { first: searcher.rare1_lo, second: searcher.rare1_hi };
+            let pattern16: Broadcast16 = broadcast16(set);
+            match haystack.length - start_offset >= 32u64 {
+                true ->
+                    match searcher.rare1.either {
+                        true -> forward32(haystack, start_offset, set, @searcher.rare1, @pattern16),
+                        false -> scan_one32(haystack, start_offset, set.first, @searcher.rare1.first, @pattern16)
+                    },
+                false -> forward16(haystack, start_offset, set, @pattern16)
+            }
+        },
+        _ -> {
+            let limit: u64 = (haystack.length - needle.length) + 1u64;
+            let stream1: @[u8] = @haystack[searcher.rare1_index..];
+            let stream2: @[u8] = @haystack[searcher.rare2_index..];
+            match {
+                limit > stream1.length || limit > stream2.length || start_offset >= limit -> |types|::FindOffsetResult::NotFound,
+                limit - start_offset >= 32u64 && !searcher.rare1.either && !searcher.rare2.either ->
+                    match searcher.case_insensitive {
+                        false -> pair32_exact(haystack, needle, stream1, stream2, limit, start_offset, @searcher.rare1.first, @searcher.rare2.first, searcher),
+                        true ->
+                            pair32_exact_folded(haystack, needle, stream1, stream2, limit, start_offset, @searcher.rare1.first, @searcher.rare2.first, searcher)
+                    },
+                limit - start_offset >= 32u64 && searcher.rare1.either && searcher.rare2.either && (searcher.rare1_lo | 32u8) == searcher.rare1_lo && (searcher.rare1_lo ^ 32u8) == searcher.rare1_hi && (searcher.rare2_lo | 32u8) == searcher.rare2_lo && (searcher.rare2_lo ^ 32u8) == searcher.rare2_hi -> {
+                    let fold_mask: |simd|::Lanes<u8, 32> = |u8x32|::splat(32u8);
+                    pair32_folded(haystack, needle, stream1, stream2, limit, start_offset, @searcher.rare1.first, @searcher.rare2.first, @fold_mask, searcher)
+                },
+                limit - start_offset >= 32u64 && searcher.rare1.either && !searcher.rare2.either && (searcher.rare1_lo | 32u8) == searcher.rare1_lo && (searcher.rare1_lo ^ 32u8) == searcher.rare1_hi -> {
+                    let fold_mask: |simd|::Lanes<u8, 32> = |u8x32|::splat(32u8);
+                    pair32_fold_exact(
+                        haystack,
+                        needle,
+                        stream1,
+                        stream2,
+                        limit,
+                        start_offset,
+                        @searcher.rare1.first,
+                        @searcher.rare2.first,
+                        @fold_mask,
+                        searcher
+                    )
+                },
+                limit - start_offset >= 32u64 && searcher.rare2.either && !searcher.rare1.either && (searcher.rare2_lo | 32u8) == searcher.rare2_lo && (searcher.rare2_lo ^ 32u8) == searcher.rare2_hi -> {
+                    let fold_mask: |simd|::Lanes<u8, 32> = |u8x32|::splat(32u8);
+                    pair32_fold_exact(
+                        haystack,
+                        needle,
+                        stream2,
+                        stream1,
+                        limit,
+                        start_offset,
+                        @searcher.rare2.first,
+                        @searcher.rare1.first,
+                        @fold_mask,
+                        searcher
+                    )
+                },
+                limit - start_offset >= 32u64 -> pair32(haystack, needle, stream1, stream2, limit, start_offset, searcher),
+                _ -> pair16(haystack, needle, stream1, stream2, limit, start_offset, searcher)
+            }
+        }
+    };
+    result_value
+}
+
+public machine contains_nul_byte(
+    haystack: @[u8]
+) -> bool8
+    reaches none
+{
+    let found_result: |types|::FindOffsetResult = find_byte(haystack, 0u8, 0u64);
+    transition found_result {
+        |types|::FindOffsetResult::Found { offset } -> true,
+        _ -> false
+    }
+}
+
+public machine find_byte_reverse(
+    haystack: @[u8],
+    target: u8,
+    end_offset: u64
+) -> |types|::FindOffsetResult
+    reaches none
+{
+    let limit: u64 = match end_offset <= haystack.length {
+        true -> end_offset,
+        false -> haystack.length
+    };
+    let pattern16: Broadcast16 = broadcast16_single(target);
+    let result_value: |types|::FindOffsetResult = match limit >= 128u64 {
+        true -> {
+            let next: u64 = limit - 128u64;
+            match reverse16(@haystack[next..limit], 128u64, target, @pattern16) {
+                |types|::FindOffsetResult::Found { offset } -> |types|::FindOffsetResult::Found { offset: next +| offset },
+                _ -> {
+                    let wide: bool8 = next >= 32u64 && (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2));
+                    match wide {
+                        true -> {
+                            let pattern: |simd|::Lanes<u8, 32> = |u8x32|::splat(target);
+                            reverse32(haystack, next, target, @pattern, @pattern16)
+                        },
+                        false -> reverse16(haystack, next, target, @pattern16)
+                    }
+                }
+            }
+        },
+        false -> reverse16(haystack, limit, target, @pattern16)
+    };
+    result_value
+}
+
+machine reverse32(
+    bytes: @[u8],
+    limit: u64,
+    target: u8,
+    pattern: @|simd|::Lanes<u8, 32>,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit <= bytes.length
+    reaches none
+    terminates by limit
+{
+    let block_bits: u32 = match limit >= 32u64 {
+        true -> {
+            let lanes: |simd|::Lanes<u8, 32> = equal32(bytes, limit - 32u64, pattern);
+            match is_zero_u8x32(@lanes) {
+                true -> 0u32,
+                false -> |u8x32|::to_bitmask(@lanes)
+            }
+        },
+        false -> 0u32
+    };
+    let hit_offset: u64 = match block_bits != 0u32 && limit >= 32u64 {
+        true -> (limit - 1u64) -| (|integer|::leading_zeros_u32(block_bits) as u64),
+        false -> 0u64
+    };
+    transition {
+        block_bits != 0u32 -> |types|::FindOffsetResult::Found { offset: hit_offset },
+        limit >= 32u64 -> reverse32(bytes, limit - 32u64, target, pattern, pattern16),
+        _ -> reverse16(bytes, limit, target, pattern16)
+    }
+}
+
+machine reverse16(
+    bytes: @[u8],
+    limit: u64,
+    target: u8,
+    pattern16: @Broadcast16
+) -> |types|::FindOffsetResult
+    requires limit <= bytes.length
+    reaches none
+    terminates by limit
+{
+    let block_bits: u64 = match limit >= 16u64 {
+        true -> bits16(bytes, limit - 16u64, pattern16),
+        false -> 0u64
+    };
+    let hit_offset: u64 = match block_bits != 0u64 && limit >= 16u64 {
+        true -> (limit - 16u64) +| (63u64 -| (|integer|::leading_zeros_u64(block_bits) as u64)),
+        false -> 0u64
+    };
+    transition {
+        block_bits != 0u64 -> |types|::FindOffsetResult::Found { offset: hit_offset },
+        limit >= 16u64 -> reverse16(bytes, limit - 16u64, target, pattern16),
+        limit == 0u64 -> |types|::FindOffsetResult::NotFound,
+        bytes[limit - 1u64] == target -> |types|::FindOffsetResult::Found { offset: limit - 1u64 },
+        _ -> reverse16(bytes, limit - 1u64, target, pattern16)
+    }
+}
+
+public machine count_byte(
+    haystack: @[u8],
+    target: u8,
+    start_offset: u64,
+    end_offset: u64
+) -> u64
+    reaches none
+{
+    let limit: u64 = match end_offset <= haystack.length {
+        true -> end_offset,
+        false -> haystack.length
+    };
+    let result_count: u64 = match start_offset < limit && limit <= haystack.length {
+        true -> {
+            let bytes: @[u8] = @haystack[start_offset..limit];
+            let wide: bool8 = bytes.length >= 32u64 && (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2));
+            match wide {
+                true -> {
+                    let pattern: |simd|::Lanes<u8, 32> = |u8x32|::splat(target);
+                    count32(bytes, target, @pattern, 0u64, 0u64)
+                },
+                false -> {
+                    let pattern16: Broadcast16 = broadcast16_single(target);
+                    count16(bytes, target, @pattern16, 0u64, 0u64)
+                }
+            }
+        },
+        false -> 0u64
+    };
+    result_count
+}
+
+machine count32_128(
+    bytes: @[u8],
+    end_128: u64,
+    target: u8,
+    pattern: @|simd|::Lanes<u8, 32>,
+    offset: u64,
+    total: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 128u64 && end_128 == bytes.length - 128u64 && offset <= end_128
+    reaches none
+    terminates by bytes.length - offset
+{
+    let lane_0: |simd|::Lanes<u8, 32> = equal32(bytes, offset, pattern);
+    let lane_1: |simd|::Lanes<u8, 32> = equal32(bytes, offset + 32u64, pattern);
+    let lane_2: |simd|::Lanes<u8, 32> = equal32(bytes, offset + 64u64, pattern);
+    let lane_3: |simd|::Lanes<u8, 32> = equal32(bytes, offset + 96u64, pattern);
+    // Equality produces 0xff for each hit. Sum modulo 256 and
+    // negate once. A full block has at most 128 hits.
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::wrapping_add(@lane_0, @lane_1);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::wrapping_add(@lane_2, @lane_3);
+    let sums: |simd|::Lanes<u8, 32> = |u8x32|::wrapping_add(@early, @late);
+    let low_half: |simd|::Lanes<u8, 16> = |u8x32|::low_lane(@sums);
+    let high_half: |simd|::Lanes<u8, 16> = |u8x32|::high_lane(@sums);
+    let both: |simd|::Lanes<u8, 16> = |u8x16|::wrapping_add(@low_half, @high_half);
+    let hits: u8 = 0u8 -% |u8x16|::reduce_sum(@both);
+    let next_total: u64 = total +% (hits as u64);
+    let next_offset: u64 = offset + 128u64;
+    transition next_offset <= end_128 {
+        true -> count32_128(bytes, end_128, target, pattern, next_offset, next_total),
+        false -> count32_tail(bytes, target, pattern, next_offset, next_total)
+    }
+}
+
+machine count32_tail(
+    bytes: @[u8],
+    target: u8,
+    pattern: @|simd|::Lanes<u8, 32>,
+    offset: u64,
+    total: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= bytes.length
+    reaches none
+    terminates by bytes.length - offset
+{
+    let added_hits: u64 = match {
+        bytes.length >= 32u64 && offset <= bytes.length - 32u64 -> {
+            let lanes: |simd|::Lanes<u8, 32> = equal32(bytes, offset, pattern);
+            |bit_manipulation|::popcnt_u32(|u8x32|::to_bitmask(@lanes)) as u64
+        },
+        offset == bytes.length -> 0u64,
+        bytes.length >= 32u64 -> {
+            // End the last load at the range limit. Drop every lane before
+            // offset, including any bytes from a preceding range.
+            let base: u64 = bytes.length - 32u64;
+            let lanes: |simd|::Lanes<u8, 32> = equal32(bytes, base, pattern);
+            let skip: u32 = ((offset -% base) & 31u64) as u32;
+            |bit_manipulation|::popcnt_u32(|u8x32|::to_bitmask(@lanes) >> skip) as u64
+        },
+        _ -> {
+            let difference: u64 = (bytes[offset] ^ target) as u64;
+            (difference -% 1u64) >> 63u64
+        }
+    };
+    let next_total: u64 = total +% added_hits;
+    transition {
+        bytes.length >= 32u64 && offset <= bytes.length - 32u64 -> count32_tail(bytes, target, pattern, offset + 32u64, next_total),
+        offset == bytes.length -> total,
+        bytes.length >= 32u64 -> next_total,
+        _ -> count32_tail(bytes, target, pattern, offset + 1u64, next_total)
+    }
+}
+
+machine count32(
+    bytes: @[u8],
+    target: u8,
+    pattern: @|simd|::Lanes<u8, 32>,
+    offset: u64,
+    total: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= bytes.length
+    reaches none
+{
+    transition bytes.length >= 128u64 && offset <= bytes.length - 128u64 {
+        true -> count32_128(bytes, bytes.length - 128u64, target, pattern, offset, total),
+        false -> count32_tail(bytes, target, pattern, offset, total)
+    }
+}
+
+machine count16(
+    bytes: @[u8],
+    target: u8,
+    pattern16: @Broadcast16,
+    offset: u64,
+    total: u64
+) -> u64
+    requires offset <= bytes.length
+    reaches none
+    terminates by bytes.length - offset
+{
+    let added_hits: u64 = match {
+        bytes.length >= 16u64 && offset <= bytes.length - 16u64 -> {
+            let bits: u64 = bits16(bytes, offset, pattern16);
+            |bit_manipulation|::popcnt_u64(bits)
+        },
+        offset < bytes.length -> {
+            // Only zero underflows when subtracting one from an unsigned byte widened to u64.
+            let difference: u64 = (bytes[offset] ^ target) as u64;
+            (difference -% 1u64) >> 63u64
+        },
+        _ -> 0u64
+    };
+    let next_total: u64 = total +% added_hits;
+    transition {
+        bytes.length >= 16u64 && offset <= bytes.length - 16u64 -> count16(bytes, target, pattern16, offset + 16u64, next_total),
+        offset < bytes.length -> count16(bytes, target, pattern16, offset + 1u64, next_total),
+        _ -> total
+    }
+}
+
+public machine find_line_bounds(
+    haystack: @[u8],
+    offset: u64,
+    null_data: bool8
+) -> |types|::MatchSpan
+    reaches none
+{
+    find_line_bounds_from(haystack, 0u64, offset, 0u64, null_data)
+}
+
+public machine find_line_bounds_from(
+    haystack: @[u8],
+    line_floor: u64,
+    offset: u64,
+    skip_len: u64,
+    null_data: bool8
+) -> |types|::MatchSpan
+    reaches none
+{
+    let delimiter: u8 = match null_data {
+        true -> 0u8,
+        false -> 10u8
+    };
+    let clamped_offset: u64 = match offset <= haystack.length {
+        true -> offset,
+        false -> haystack.length
+    };
+    let floor: u64 = match line_floor <= clamped_offset {
+        true -> line_floor,
+        false -> 0u64
+    };
+    let line_start: u64 = match clamped_offset <= floor {
+        true -> floor,
+        false ->
+            match find_byte_reverse(@haystack[floor..clamped_offset], delimiter, clamped_offset - floor) {
+                |types|::FindOffsetResult::Found { offset as previous } -> floor +| previous +| 1u64,
+                _ -> floor
+            }
+    };
+    let forward_start: u64 = match clamped_offset +| skip_len <= haystack.length {
+        true -> clamped_offset +| skip_len,
+        false -> haystack.length
+    };
+    let line_end: u64 = match find_byte(haystack, delimiter, forward_start) {
+        |types|::FindOffsetResult::Found { offset as next } -> next,
+        _ -> haystack.length
+    };
+    |types|::MatchSpan { start: line_start, end: line_end }
+}
+
+public machine ascii_to_lower(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition byte >= 65u8 && byte <= 90u8 {
+        true -> byte | 32u8,
+        false -> byte
+    }
+}
+
+public machine is_word_byte(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    let lower: u8 = ascii_to_lower(byte);
+    (lower >= 97u8 && lower <= 122u8) || (byte >= 48u8 && byte <= 57u8) || byte == 95u8
+}
+
+public machine check_word_boundary(
+    haystack: @[u8],
+    match_start: u64,
+    match_end: u64
+) -> bool8
+    reaches none
+{
+    match_start <= match_end && match_end <= haystack.length && (match_start == 0u64 || !is_word_byte(haystack[match_start - 1u64])) && (match_end == haystack.length
+        || !is_word_byte(haystack[match_end]))
+}
+
+// SWAR ASCII case-fold equality for 8 bytes at a time. Any difference outside
+// bit 5 (0x20) rejects immediately. For bytes that differ only in bit 5, we
+// shift that difference into bit 7 (difference * 4) and AND with a per-byte
+// non-letter mask (bit 7 set if folded byte < 'a', > 'z', or had bit 7 set),
+// rejecting non-letter pairs like '['/'{' and '@'/'`' without per-byte branches.
+machine words_equal_fold_u64(
+    left_word: u64,
+    right_word: u64
+) -> bool8
+    reaches none
+{
+    let difference: u64 = left_word ^ right_word;
+    let is_equal: bool8 = match {
+        difference == 0u64 -> true,
+        (difference & 0xdfdfdfdfdfdfdfdfu64) != 0u64 -> false,
+        _ -> {
+            let folded: u64 = left_word | 0x2020202020202020u64;
+            let low_seven: u64 = folded & 0x7f7f7f7f7f7f7f7fu64;
+            let below_a: u64 = (low_seven +% 0x1f1f1f1f1f1f1f1fu64) ^ 0x8080808080808080u64;
+            let above_z: u64 = low_seven +% 0x0505050505050505u64;
+            let non_letter: u64 = below_a | above_z | folded;
+            ((difference *% 4u64) & non_letter) == 0u64
+        }
+    };
+    is_equal
+}
+
+machine words_equal_fold_u32(
+    left_word: u32,
+    right_word: u32
+) -> bool8
+    reaches none
+{
+    let difference: u32 = left_word ^ right_word;
+    let is_equal: bool8 = match {
+        difference == 0u32 -> true,
+        (difference & 0xdfdfdfdfu32) != 0u32 -> false,
+        _ -> {
+            let folded: u32 = left_word | 0x20202020u32;
+            let low_seven: u32 = folded & 0x7f7f7f7fu32;
+            let below_a: u32 = (low_seven +% 0x1f1f1f1fu32) ^ 0x80808080u32;
+            let above_z: u32 = low_seven +% 0x05050505u32;
+            let non_letter: u32 = below_a | above_z | folded;
+            ((difference *% 4u32) & non_letter) == 0u32
+        }
+    };
+    is_equal
+}
+
+public machine bytes_equal_fold(
+    left: @[u8],
+    right: @[u8],
+    case_insensitive: bool8
+) -> bool8
+    reaches none
+{
+    let is_equal: bool8 = match {
+        !case_insensitive -> |slice|::bytes_equal(left, right),
+        left.length != right.length -> false,
+        left.length >= 8u64 -> equal_ascii_u64(left, right, 0u64),
+        left.length >= 4u64 ->
+            words_equal_fold_u32(|byte_obs|::load_u32_le(left, 0u64), |byte_obs|::load_u32_le(right, 0u64)) && words_equal_fold_u32(
+                |byte_obs|::load_u32_le(left, left.length - 4u64),
+                |byte_obs|::load_u32_le(right, right.length - 4u64)
+            ),
+        _ -> equal_ascii(left, right, 0u64)
+    };
+    is_equal
+
+    machine equal_ascii_u64(
+        left: @[u8],
+        right: @[u8],
+        offset: u64
+    ) -> bool8
+        requires left.length == right.length && left.length >= 8u64 && offset <= left.length - 8u64
+        reaches none
+        terminates by left.length - offset
+    {
+        let head_matches: bool8 = words_equal_fold_u64(|byte_obs|::load_u64_le(left, offset), |byte_obs|::load_u64_le(right, offset));
+        let next_offset: u64 = offset + 8u64;
+        let tail_matches: bool8 = match head_matches && next_offset != left.length && next_offset > left.length - 8u64 {
+            true -> words_equal_fold_u64(|byte_obs|::load_u64_le(left, left.length - 8u64), |byte_obs|::load_u64_le(right, right.length - 8u64)),
+            false -> false
+        };
+        transition {
+            !head_matches -> false,
+            next_offset == left.length -> true,
+            next_offset <= left.length - 8u64 -> equal_ascii_u64(left, right, next_offset),
+            _ -> tail_matches
+        }
+    }
+
+    machine equal_ascii(
+        left: @[u8],
+        right: @[u8],
+        offset: u64
+    ) -> bool8
+        requires left.length == right.length && offset <= left.length
+        reaches none
+        terminates by left.length - offset
+    {
+        let bytes_match: bool8 = match offset < left.length {
+            true -> ascii_to_lower(left[offset]) == ascii_to_lower(right[offset]),
+            false -> true
+        };
+        transition {
+            offset == left.length -> true,
+            !bytes_match -> false,
+            _ -> equal_ascii(left, right, offset + 1u64)
+        }
+    }
+}
+
+public data LiteralSearcher [copy] {
+    // Needle geometry selected by prepare_literal_searcher.
+    rare1_index: u64; // Rarest byte position in needle (< needle_len when needle_len > 0).
+    rare2_index: u64; // Second rarest (non-adjacent when needle_len >= 4); equals rare1_index for 1-byte needles.
+    needle_len: u64; // Length of the needle passed to prepare_literal_searcher; checked at search time.
+
+    // Scalar rare-byte variants and dispatch flags.
+    rare1_lo: u8; // Primary byte (lowercase if folded ASCII letter, else exact byte).
+    rare1_hi: u8; // Alternate case byte (uppercase if folded ASCII letter, else equals rare1_lo).
+    rare2_lo: u8; // Primary byte at rare2_index.
+    rare2_hi: u8; // Alternate case byte at rare2_index.
+    case_insensitive: bool8; // ASCII A..Z <-> a..z folding enabled.
+    is_single_byte: bool8; // True iff needle_len == 1; routes directly to single/two-byte scan.
+    has_avx2: bool8; // Cached wide-SIMD capability from prepare_literal_searcher.
+
+    // Precomputed 32-byte SIMD broadcasts (low 16 lanes also serve pair16).
+    rare1: Broadcast;
+    rare2: Broadcast;
+}
+
+// @Volatile: Keep in sync with BYTE_RANK in source/subsystems/matching/teddy.omg.
+// Approximate English/source frequency by byte value (16 bytes per row).
+// Lower ranks are rarer. Fold letters before ranking for insensitive searches.
+const BYTE_RANK: [u8; 256] = [
+    32u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 209u8, 246u8, 8u8, 8u8, 158u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+    8u8, 8u8, 255u8, 172u8, 218u8, 168u8, 162u8, 170u8, 171u8, 165u8, 232u8, 231u8, 205u8, 173u8, 229u8, 208u8, 233u8, 217u8, 228u8, 227u8, 226u8, 225u8, 224u8,
+    223u8, 222u8, 221u8, 220u8, 219u8, 216u8, 215u8, 159u8, 230u8, 204u8, 167u8, 166u8, 203u8, 186u8, 197u8, 193u8, 202u8, 189u8, 185u8, 191u8, 199u8, 180u8,
+    184u8, 194u8, 190u8, 195u8, 196u8, 192u8, 174u8, 198u8, 201u8, 200u8, 187u8, 181u8, 183u8, 179u8, 182u8, 175u8, 207u8, 164u8, 206u8, 163u8, 239u8, 160u8,
+    252u8, 234u8, 241u8, 243u8, 254u8, 238u8, 236u8, 244u8, 250u8, 177u8, 210u8, 245u8, 240u8, 249u8, 251u8, 237u8, 178u8, 247u8, 248u8, 253u8, 242u8, 214u8,
+    211u8, 188u8, 235u8, 176u8, 213u8, 169u8, 212u8, 161u8, 8u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8
+];
+
+machine variants(
+    byte: u8,
+    fold: bool8
+) -> ByteSet
+    reaches none
+{
+    let lower: u8 = ascii_to_lower(byte);
+    transition fold && lower >= 97u8 && lower <= 122u8 {
+        true -> ByteSet { first: lower, second: lower ^ 32u8 },
+        false -> ByteSet { first: byte, second: byte }
+    }
+}
+
+machine rank(
+    byte: u8,
+    fold: bool8
+) -> u8
+    reaches none
+{
+    let key: u8 = match fold {
+        true -> ascii_to_lower(byte),
+        false -> byte
+    };
+    BYTE_RANK[key as u64]
+}
+
+public machine prepare_literal_searcher(
+    needle: @[u8],
+    case_insensitive: bool8
+) -> LiteralSearcher
+    reaches none
+{
+    let avx2_ok: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    prepare_with_features(needle, case_insensitive, avx2_ok)
+}
+
+machine prepare_with_features(
+    needle: @[u8],
+    case_insensitive: bool8,
+    avx2_ok: bool8
+) -> LiteralSearcher
+    reaches none
+{
+    let searcher: LiteralSearcher = match needle.length == 0u64 {
+        true ->
+            LiteralSearcher {
+                rare1_index: 0u64,
+                rare2_index: 0u64,
+                rare1_lo: 0u8,
+                rare1_hi: 0u8,
+                rare2_lo: 0u8,
+                rare2_hi: 0u8,
+                case_insensitive: case_insensitive,
+                needle_len: 0u64,
+                is_single_byte: false,
+                has_avx2: avx2_ok,
+                rare1: broadcast(ByteSet { first: 0u8, second: 0u8 }),
+                rare2: broadcast(ByteSet { first: 0u8, second: 0u8 })
+            },
+        false -> select_pair(needle, case_insensitive, avx2_ok, 1u64, 0u64, 0u64)
+    };
+    searcher
+
+    machine finish_select_pair(
+        needle: @[u8],
+        fold: bool8,
+        avx2_ok: bool8,
+        best: u64,
+        runner: u64
+    ) -> LiteralSearcher
+        requires best < needle.length && runner < needle.length
+        reaches none
+    {
+        let first: ByteSet = variants(needle[best], fold);
+        // Adjacent bytes in text are often correlated. For longer literals
+        // try the rarest byte outside the first byte's immediate neighbors.
+        let other: u64 = match needle.length >= 4u64 && (best + 1u64 == runner || runner + 1u64 == best) {
+            true -> spaced_runner(needle, fold, best, 0u64, best),
+            false -> runner
+        };
+        let second_index: u64 = match other < needle.length && other != best {
+            true -> other,
+            false -> runner
+        };
+        let second: ByteSet = variants(needle[second_index], fold);
+        LiteralSearcher {
+            rare1_index: best,
+            rare2_index: second_index,
+            rare1_lo: first.first,
+            rare1_hi: first.second,
+            rare2_lo: second.first,
+            rare2_hi: second.second,
+            case_insensitive: fold,
+            needle_len: needle.length,
+            is_single_byte: needle.length == 1u64,
+            has_avx2: avx2_ok,
+            rare1: broadcast(first),
+            rare2: broadcast(second)
+        }
+    }
+
+    // Keep the first minimum and the last runner-up on ties, so a
+    // repeated byte tests opposite ends of the literal.
+    machine select_pair(
+        needle: @[u8],
+        fold: bool8,
+        avx2_ok: bool8,
+        index: u64,
+        best: u64,
+        runner: u64
+    ) -> LiteralSearcher
+        requires index <= needle.length && best < needle.length && runner < needle.length
+        reaches none
+        terminates by needle.length - index
+    {
+        let index_beats_best: bool8 = match index < needle.length {
+            true -> rank(needle[index], fold) < rank(needle[best], fold),
+            false -> false
+        };
+        let index_beats_runner: bool8 = match index < needle.length {
+            true -> best == runner || rank(needle[index], fold) <= rank(needle[runner], fold),
+            false -> false
+        };
+        transition {
+            index == needle.length -> finish_select_pair(needle, fold, avx2_ok, best, runner),
+            index_beats_best -> select_pair(needle, fold, avx2_ok, index + 1u64, index, best),
+            index_beats_runner -> select_pair(needle, fold, avx2_ok, index + 1u64, best, index),
+            _ -> select_pair(needle, fold, avx2_ok, index + 1u64, best, runner)
+        }
+    }
+
+    machine spaced_runner(
+        needle: @[u8],
+        fold: bool8,
+        best: u64,
+        index: u64,
+        runner: u64
+    ) -> u64
+        requires best < needle.length && index <= needle.length && runner < needle.length
+        reaches none
+        terminates by needle.length - index
+    {
+        let should_update: bool8 = match index < needle.length {
+            true -> (index + 1u64 < best || best + 1u64 < index) && (runner == best || rank(needle[index], fold) <= rank(needle[runner], fold)),
+            false -> false
+        };
+        transition {
+            index == needle.length -> runner,
+            should_update -> spaced_runner(needle, fold, best, index + 1u64, index),
+            _ -> spaced_runner(needle, fold, best, index + 1u64, runner)
+        }
+    }
+}
+
+public machine find_literal(
+    haystack: @[u8],
+    needle: @[u8],
+    start_offset: u64,
+    case_insensitive: bool8
+) -> |types|::FindOffsetResult
+    reaches none
+{
+    let result_value: |types|::FindOffsetResult = match {
+        start_offset > haystack.length || needle.length > haystack.length - start_offset -> |types|::FindOffsetResult::NotFound,
+        needle.length == 0u64 -> |types|::FindOffsetResult::Found { offset: start_offset },
+        needle.length == 1u64 -> {
+            let set: ByteSet = variants(needle[0u64], case_insensitive);
+            find_two_bytes(haystack, set.first, set.second, start_offset)
+        },
+        _ -> {
+            let searcher: LiteralSearcher = prepare_literal_searcher(needle, case_insensitive);
+            find_literal_precomputed_ref(haystack, needle, start_offset, @searcher)
+        }
+    };
+    result_value
+}
+
+// Reuse with the same needle passed to prepare_literal_searcher.
+// Shift both streams once. Lane N then describes the same start in
+// both streams, and the shorter candidate range excludes partial needles.
+public machine find_literal_precomputed(
+    haystack: @[u8],
+    needle: @[u8],
+    start_offset: u64,
+    searcher: LiteralSearcher
+) -> |types|::FindOffsetResult
+    reaches none
+{
+    find_literal_precomputed_ref(haystack, needle, start_offset, @searcher)
+}
+
+public machine find_literal_precomputed_ref(
+    haystack: @[u8],
+    needle: @[u8],
+    start_offset: u64,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    reaches none
+{
+    let result_value: |types|::FindOffsetResult = match {
+        start_offset > haystack.length || needle.length > haystack.length - start_offset -> |types|::FindOffsetResult::NotFound,
+        needle.length == 0u64 -> |types|::FindOffsetResult::Found { offset: start_offset },
+        // Most same-record retries need only a few baseline vectors.
+        // Avoid serializing CPU feature queries on each short remainder.
+        haystack.length - start_offset >= 256u64 && searcher.has_avx2 && (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2)) ->
+            find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+        searcher.needle_len != needle.length || searcher.rare1_index >= needle.length || searcher.rare2_index >= needle.length ->
+            |types|::FindOffsetResult::NotFound,
+        searcher.is_single_byte -> {
+            let set: ByteSet = ByteSet { first: searcher.rare1_lo, second: searcher.rare1_hi };
+            let pattern16: Broadcast16 = broadcast16(set);
+            forward16(haystack, start_offset, set, @pattern16)
+        },
+        _ -> {
+            let limit: u64 = (haystack.length - needle.length) + 1u64;
+            let stream1: @[u8] = @haystack[searcher.rare1_index..];
+            let stream2: @[u8] = @haystack[searcher.rare2_index..];
+            match {
+                limit > stream1.length || limit > stream2.length || start_offset >= limit -> |types|::FindOffsetResult::NotFound,
+                _ -> pair16(haystack, needle, stream1, stream2, limit, start_offset, searcher)
+            }
+        }
+    };
+    result_value
+}
+
+machine pair_mask32(
+    stream1: @[u8],
+    stream2: @[u8],
+    offset: u64,
+    searcher: @LiteralSearcher
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream1.length >= 32u64 && offset <= stream1.length - 32u64
+    requires stream2.length >= 32u64 && offset <= stream2.length - 32u64
+    reaches none
+{
+    let left: |simd|::Lanes<u8, 32> = matches32(stream1, offset, @searcher.rare1);
+    let right: |simd|::Lanes<u8, 32> = matches32(stream2, offset, @searcher.rare2);
+    |u8x32|::bit_and(@left, @right)
+}
+
+// :ScalarVerifySentinel
+// Sentinel returned by verify_lanes_exact / verify_lanes_folded instead of
+// FindOffsetResult so the 128-byte candidate-block hot path avoids stack
+// tagged-union zeroing and copying (13.6% -> < 0.8% in regex 1T profiles).
+public const VERIFY_NOT_FOUND: u64 = 0xffffffffffffffffu64;
+
+// Keep verification and its call arguments outside the vector scan. A block
+// with no candidates marks the first offset left for the narrow tail.
+data PairBlock [copy] {
+    base: u64;
+    next: u64;
+    low: u64;
+    high: u64;
+}
+
+// Block-continuing cursor for dense exact-literal scans: retains the current
+// 128-byte SIMD candidate bitmasks across line advances so subsequent matches
+// inside the same block resolve without re-loading or re-scanning bytes.
+public data ExactPairCursor [copy] {
+    hit: u64;
+    block_base: u64;
+    block_next: u64;
+    block_low: u64;
+    block_high: u64;
+}
+
+public machine can_use_exact_pair_avx2(
+    needle: @[u8],
+    searcher: @LiteralSearcher
+) -> bool8
+    reaches none
+{
+    needle.length >= 2u64 && searcher.needle_len == needle.length && !searcher.is_single_byte && !searcher.case_insensitive && !searcher.rare1.either
+        && !searcher.rare2.either && searcher.rare1_index < needle.length && searcher.rare2_index < needle.length
+}
+
+public machine find_next_exact_pair_avx2(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    cursor: u64,
+    block_base: u64,
+    block_next: u64,
+    block_low: u64,
+    block_high: u64,
+    searcher: @LiteralSearcher
+) -> ExactPairCursor
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates?
+{
+    let cursor_result: ExactPairCursor = match cursor >= limit {
+        true -> ExactPairCursor {
+                hit: VERIFY_NOT_FOUND,
+                block_base: limit,
+                block_next: limit,
+                block_low: 0u64,
+                block_high: 0u64
+            },
+        false -> {
+            // Drain any remaining candidates from the cached 128-byte SIMD block
+            // before loading a new block; if none remain, skip straight to block_next.
+            let has_cached: bool8 = cursor < block_next && block_base <= cursor && block_next - block_base <= 128u64;
+            match has_cached {
+                true -> {
+                    let rel: u64 = cursor - block_base;
+                    let low_hit: u64 = match rel < 64u64 && block_low != 0u64 {
+                        true -> {
+                            let rem_low: u64 = block_low >> rel;
+                            match rem_low != 0u64 {
+                                true -> verify_lanes_exact(haystack, needle, block_base +% rel, rem_low),
+                                false -> VERIFY_NOT_FOUND
+                            }
+                        },
+                        false -> VERIFY_NOT_FOUND
+                    };
+                    match low_hit != VERIFY_NOT_FOUND {
+                        true -> ExactPairCursor {
+                                hit: low_hit,
+                                block_base: block_base,
+                                block_next: block_next,
+                                block_low: block_low,
+                                block_high: block_high
+                            },
+                        false -> {
+                            let high_hit: u64 = match block_high != 0u64 {
+                                true -> {
+                                    let hi_shift: u64 = match rel >= 64u64 {
+                                        true -> rel - 64u64,
+                                        false -> 0u64
+                                    };
+                                    let rem_high: u64 = match hi_shift < 64u64 {
+                                        true -> block_high >> hi_shift,
+                                        false -> 0u64
+                                    };
+                                    match rem_high != 0u64 {
+                                        true -> verify_lanes_exact(haystack, needle, block_base +% 64u64 +% hi_shift, rem_high),
+                                        false -> VERIFY_NOT_FOUND
+                                    }
+                                },
+                                false -> VERIFY_NOT_FOUND
+                            };
+                            match high_hit != VERIFY_NOT_FOUND {
+                                true ->
+                                    ExactPairCursor {
+                                        hit: high_hit,
+                                        block_base: block_base,
+                                        block_next: block_next,
+                                        block_low: block_low,
+                                        block_high: block_high
+                                    },
+                                false ->
+                                    match block_next < limit {
+                                        true ->
+                                            scan_new_exact_blocks(
+                                                haystack,
+                                                needle,
+                                                stream1,
+                                                stream2,
+                                                limit,
+                                                block_next,
+                                                @searcher.rare1.first,
+                                                @searcher.rare2.first,
+                                                searcher
+                                            ),
+                                        false ->
+                                            ExactPairCursor {
+                                                hit: VERIFY_NOT_FOUND,
+                                                block_base: limit,
+                                                block_next: limit,
+                                                block_low: 0u64,
+                                                block_high: 0u64
+                                            }
+                                    }
+                            }
+                        }
+                    }
+                },
+                false -> scan_new_exact_blocks(haystack, needle, stream1, stream2, limit, cursor, @searcher.rare1.first, @searcher.rare2.first, searcher)
+            }
+        }
+    };
+    cursor_result
+
+    machine scan_new_exact_blocks(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        offset: u64,
+        pattern1: @|simd|::Lanes<u8, 32>,
+        pattern2: @|simd|::Lanes<u8, 32>,
+        searcher: @LiteralSearcher
+    ) -> ExactPairCursor
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+        reaches none
+        terminates by limit - offset
+    {
+        let block: PairBlock = scan_exact_pair_blocks(stream1, stream2, limit, offset, pattern1, pattern2);
+        let next: u64 = block.next;
+        let found_hit: u64 = match {
+            next > limit -> VERIFY_NOT_FOUND,
+            block.base == next ->
+                match pair16(haystack, needle, stream1, stream2, limit, next, searcher) {
+                    |types|::FindOffsetResult::Found { offset as tail_hit } -> tail_hit,
+                    _ -> VERIFY_NOT_FOUND
+                },
+            _ -> {
+                let hit_low: u64 = match block.low != 0u64 {
+                    true -> verify_lanes_exact(haystack, needle, block.base, block.low),
+                    false -> VERIFY_NOT_FOUND
+                };
+                match hit_low != VERIFY_NOT_FOUND {
+                    true -> hit_low,
+                    false ->
+                        match block.high != 0u64 {
+                            true -> verify_lanes_exact(haystack, needle, block.base +% 64u64, block.high),
+                            false -> VERIFY_NOT_FOUND
+                        }
+                }
+            }
+        };
+        transition {
+            next > limit -> ExactPairCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            block.base == next -> ExactPairCursor {
+                    hit: found_hit,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            found_hit != VERIFY_NOT_FOUND ->
+                ExactPairCursor {
+                    hit: found_hit,
+                    block_base: block.base,
+                    block_next: next,
+                    block_low: block.low,
+                    block_high: block.high
+                },
+            next > offset -> scan_new_exact_blocks(haystack, needle, stream1, stream2, limit, next, pattern1, pattern2, searcher),
+            _ -> ExactPairCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                }
+        }
+    }
+}
+
+machine finish_pair_hit_128(
+    offset: u64,
+    next_offset: u64,
+    block0: @|simd|::Lanes<u8, 32>,
+    block1: @|simd|::Lanes<u8, 32>,
+    block2: @|simd|::Lanes<u8, 32>,
+    block3: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let low: u64 = (to_bitmask_u8x32_fast(block0) as u64) | ((to_bitmask_u8x32_fast(block1) as u64) << 32u64);
+    let high: u64 = (to_bitmask_u8x32_fast(block2) as u64) | ((to_bitmask_u8x32_fast(block3) as u64) << 32u64);
+    PairBlock { base: offset, next: next_offset, low: low, high: high }
+}
+
+machine finish_pair_hit_32(
+    offset: u64,
+    next_offset: u64,
+    lanes: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    PairBlock {
+        base: offset,
+        next: next_offset,
+        low: |u8x32|::to_bitmask(lanes) as u64,
+        high: 0u64
+    }
+}
+
+machine scan_exact_pair_blocks_128(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let block0_first: |simd|::Lanes<u8, 32> = equal32(stream1, offset, pattern1);
+    let block0_second: |simd|::Lanes<u8, 32> = equal32(stream2, offset, pattern2);
+    let block0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block0_first, @block0_second);
+    let block1_first: |simd|::Lanes<u8, 32> = equal32(stream1, offset + 32u64, pattern1);
+    let block1_second: |simd|::Lanes<u8, 32> = equal32(stream2, offset + 32u64, pattern2);
+    let block1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block1_first, @block1_second);
+    let block2_first: |simd|::Lanes<u8, 32> = equal32(stream1, offset + 64u64, pattern1);
+    let block2_second: |simd|::Lanes<u8, 32> = equal32(stream2, offset + 64u64, pattern2);
+    let block2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block2_first, @block2_second);
+    let block3_first: |simd|::Lanes<u8, 32> = equal32(stream1, offset + 96u64, pattern1);
+    let block3_second: |simd|::Lanes<u8, 32> = equal32(stream2, offset + 96u64, pattern2);
+    let block3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block3_first, @block3_second);
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block0, @block1);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block2, @block3);
+    let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+    let is_miss: bool8 = is_zero_u8x32(@any);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        is_miss && next_offset <= end_128 -> scan_exact_pair_blocks_128(stream1, stream2, limit, end_128, next_offset, pattern1, pattern2),
+        is_miss -> scan_exact_pair_tail32(stream1, stream2, limit, next_offset, pattern1, pattern2),
+        _ -> finish_pair_hit_128(offset, next_offset, @block0, @block1, @block2, @block3)
+    }
+}
+
+machine scan_exact_pair_tail32(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+{
+    transition limit >= 32u64 && offset <= limit - 32u64 {
+        true -> scan_exact_pair_tail32_step(stream1, stream2, limit, limit - 32u64, offset, pattern1, pattern2),
+        false -> PairBlock { base: offset, next: offset, low: 0u64, high: 0u64 }
+    }
+}
+
+machine scan_exact_pair_tail32_step(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    end_32: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 32u64 && end_32 == limit - 32u64 && offset <= end_32
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let first_lane: |simd|::Lanes<u8, 32> = equal32(stream1, offset, pattern1);
+    let second_lane: |simd|::Lanes<u8, 32> = equal32(stream2, offset, pattern2);
+    let lanes: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@first_lane, @second_lane);
+    let is_miss: bool8 = is_zero_u8x32(@lanes);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 -> scan_exact_pair_tail32_step(stream1, stream2, limit, end_32, next_offset, pattern1, pattern2),
+        is_miss -> PairBlock { base: next_offset, next: next_offset, low: 0u64, high: 0u64 },
+        _ -> finish_pair_hit_32(offset, next_offset, @lanes)
+    }
+}
+
+machine scan_exact_pair_blocks(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+{
+    transition limit >= 128u64 && offset <= limit - 128u64 {
+        true -> scan_exact_pair_blocks_128(stream1, stream2, limit, limit - 128u64, offset, pattern1, pattern2),
+        false -> scan_exact_pair_tail32(stream1, stream2, limit, offset, pattern1, pattern2)
+    }
+}
+
+machine pair32_exact(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let block: PairBlock = scan_exact_pair_blocks(stream1, stream2, limit, offset, pattern1, pattern2);
+    let next: u64 = block.next;
+    let found_hit: u64 = match next <= limit && block.base != next {
+        true -> {
+            let hit_low: u64 = match block.low != 0u64 {
+                true -> verify_lanes_exact(haystack, needle, block.base, block.low),
+                false -> VERIFY_NOT_FOUND
+            };
+            match hit_low != VERIFY_NOT_FOUND {
+                true -> hit_low,
+                false ->
+                    match block.high != 0u64 {
+                        true -> verify_lanes_exact(haystack, needle, block.base +% 64u64, block.high),
+                        false -> VERIFY_NOT_FOUND
+                    }
+            }
+        },
+        false -> VERIFY_NOT_FOUND
+    };
+    transition {
+        next > limit -> |types|::FindOffsetResult::NotFound,
+        block.base == next -> pair16(haystack, needle, stream1, stream2, limit, next, searcher),
+        found_hit != VERIFY_NOT_FOUND -> |types|::FindOffsetResult::Found { offset: found_hit },
+        next > offset -> pair32_exact(haystack, needle, stream1, stream2, limit, next, pattern1, pattern2, searcher),
+        _ -> |types|::FindOffsetResult::NotFound
+    }
+}
+
+machine pair32_exact_folded(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let block: PairBlock = scan_exact_pair_blocks(stream1, stream2, limit, offset, pattern1, pattern2);
+    let next: u64 = block.next;
+    let found_hit: u64 = match next <= limit && block.base != next {
+        true -> {
+            let hit_low: u64 = match block.low != 0u64 {
+                true -> verify_lanes_folded(haystack, needle, block.base, block.low),
+                false -> VERIFY_NOT_FOUND
+            };
+            match hit_low != VERIFY_NOT_FOUND {
+                true -> hit_low,
+                false ->
+                    match block.high != 0u64 {
+                        true -> verify_lanes_folded(haystack, needle, block.base +% 64u64, block.high),
+                        false -> VERIFY_NOT_FOUND
+                    }
+            }
+        },
+        false -> VERIFY_NOT_FOUND
+    };
+    transition {
+        next > limit -> |types|::FindOffsetResult::NotFound,
+        block.base == next -> pair16(haystack, needle, stream1, stream2, limit, next, searcher),
+        found_hit != VERIFY_NOT_FOUND -> |types|::FindOffsetResult::Found { offset: found_hit },
+        next > offset -> pair32_exact_folded(haystack, needle, stream1, stream2, limit, next, pattern1, pattern2, searcher),
+        _ -> |types|::FindOffsetResult::NotFound
+    }
+}
+
+machine equal_folded32(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    let folded: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@chunk, fold_mask);
+    |u8x32|::equal_mask(@folded, pattern)
+}
+
+machine scan_folded_pair_blocks_128(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let block0_first: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset, pattern1, fold_mask);
+    let block0_second: |simd|::Lanes<u8, 32> = equal_folded32(stream2, offset, pattern2, fold_mask);
+    let block0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block0_first, @block0_second);
+    let block1_first: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset + 32u64, pattern1, fold_mask);
+    let block1_second: |simd|::Lanes<u8, 32> = equal_folded32(stream2, offset + 32u64, pattern2, fold_mask);
+    let block1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block1_first, @block1_second);
+    let block2_first: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset + 64u64, pattern1, fold_mask);
+    let block2_second: |simd|::Lanes<u8, 32> = equal_folded32(stream2, offset + 64u64, pattern2, fold_mask);
+    let block2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block2_first, @block2_second);
+    let block3_first: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset + 96u64, pattern1, fold_mask);
+    let block3_second: |simd|::Lanes<u8, 32> = equal_folded32(stream2, offset + 96u64, pattern2, fold_mask);
+    let block3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block3_first, @block3_second);
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block0, @block1);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block2, @block3);
+    let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+    let is_miss: bool8 = is_zero_u8x32(@any);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        is_miss && next_offset <= end_128 -> scan_folded_pair_blocks_128(stream1, stream2, limit, end_128, next_offset, pattern1, pattern2, fold_mask),
+        is_miss -> scan_folded_pair_tail32(stream1, stream2, limit, next_offset, pattern1, pattern2, fold_mask),
+        _ -> finish_pair_hit_128(offset, next_offset, @block0, @block1, @block2, @block3)
+    }
+}
+
+machine scan_folded_pair_tail32(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+{
+    transition limit >= 32u64 && offset <= limit - 32u64 {
+        true -> scan_folded_pair_tail32_step(stream1, stream2, limit, limit - 32u64, offset, pattern1, pattern2, fold_mask),
+        false -> PairBlock { base: offset, next: offset, low: 0u64, high: 0u64 }
+    }
+}
+
+machine scan_folded_pair_tail32_step(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    end_32: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 32u64 && end_32 == limit - 32u64 && offset <= end_32
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let first_lane: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset, pattern1, fold_mask);
+    let second_lane: |simd|::Lanes<u8, 32> = equal_folded32(stream2, offset, pattern2, fold_mask);
+    let lanes: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@first_lane, @second_lane);
+    let is_miss: bool8 = is_zero_u8x32(@lanes);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 -> scan_folded_pair_tail32_step(stream1, stream2, limit, end_32, next_offset, pattern1, pattern2, fold_mask),
+        is_miss -> PairBlock { base: next_offset, next: next_offset, low: 0u64, high: 0u64 },
+        _ -> finish_pair_hit_32(offset, next_offset, @lanes)
+    }
+}
+
+machine scan_folded_pair_blocks(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+{
+    transition limit >= 128u64 && offset <= limit - 128u64 {
+        true -> scan_folded_pair_blocks_128(stream1, stream2, limit, limit - 128u64, offset, pattern1, pattern2, fold_mask),
+        false -> scan_folded_pair_tail32(stream1, stream2, limit, offset, pattern1, pattern2, fold_mask)
+    }
+}
+
+machine pair32_folded(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let block: PairBlock = scan_folded_pair_blocks(stream1, stream2, limit, offset, pattern1, pattern2, fold_mask);
+    let next: u64 = block.next;
+    let found_hit: u64 = match next <= limit && block.base != next {
+        true -> {
+            let hit_low: u64 = match block.low != 0u64 {
+                true -> verify_lanes_folded(haystack, needle, block.base, block.low),
+                false -> VERIFY_NOT_FOUND
+            };
+            match hit_low != VERIFY_NOT_FOUND {
+                true -> hit_low,
+                false ->
+                    match block.high != 0u64 {
+                        true -> verify_lanes_folded(haystack, needle, block.base +% 64u64, block.high),
+                        false -> VERIFY_NOT_FOUND
+                    }
+            }
+        },
+        false -> VERIFY_NOT_FOUND
+    };
+    transition {
+        next > limit -> |types|::FindOffsetResult::NotFound,
+        block.base == next -> pair16(haystack, needle, stream1, stream2, limit, next, searcher),
+        found_hit != VERIFY_NOT_FOUND -> |types|::FindOffsetResult::Found { offset: found_hit },
+        next > offset -> pair32_folded(haystack, needle, stream1, stream2, limit, next, pattern1, pattern2, fold_mask, searcher),
+        _ -> |types|::FindOffsetResult::NotFound
+    }
+}
+
+machine scan_fold_exact_pair_blocks_128(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let block0_first: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset, pattern1, fold_mask);
+    let block0_second: |simd|::Lanes<u8, 32> = equal32(stream2, offset, pattern2);
+    let block0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block0_first, @block0_second);
+    let block1_first: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset + 32u64, pattern1, fold_mask);
+    let block1_second: |simd|::Lanes<u8, 32> = equal32(stream2, offset + 32u64, pattern2);
+    let block1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block1_first, @block1_second);
+    let block2_first: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset + 64u64, pattern1, fold_mask);
+    let block2_second: |simd|::Lanes<u8, 32> = equal32(stream2, offset + 64u64, pattern2);
+    let block2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block2_first, @block2_second);
+    let block3_first: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset + 96u64, pattern1, fold_mask);
+    let block3_second: |simd|::Lanes<u8, 32> = equal32(stream2, offset + 96u64, pattern2);
+    let block3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@block3_first, @block3_second);
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block0, @block1);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block2, @block3);
+    let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+    let is_miss: bool8 = is_zero_u8x32(@any);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        is_miss && next_offset <= end_128 -> scan_fold_exact_pair_blocks_128(stream1, stream2, limit, end_128, next_offset, pattern1, pattern2, fold_mask),
+        is_miss -> scan_fold_exact_pair_tail32(stream1, stream2, limit, next_offset, pattern1, pattern2, fold_mask),
+        _ -> finish_pair_hit_128(offset, next_offset, @block0, @block1, @block2, @block3)
+    }
+}
+
+machine scan_fold_exact_pair_tail32(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+{
+    transition limit >= 32u64 && offset <= limit - 32u64 {
+        true -> scan_fold_exact_pair_tail32_step(stream1, stream2, limit, limit - 32u64, offset, pattern1, pattern2, fold_mask),
+        false -> PairBlock { base: offset, next: offset, low: 0u64, high: 0u64 }
+    }
+}
+
+machine scan_fold_exact_pair_tail32_step(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    end_32: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 32u64 && end_32 == limit - 32u64 && offset <= end_32
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let first_lane: |simd|::Lanes<u8, 32> = equal_folded32(stream1, offset, pattern1, fold_mask);
+    let second_lane: |simd|::Lanes<u8, 32> = equal32(stream2, offset, pattern2);
+    let lanes: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@first_lane, @second_lane);
+    let is_miss: bool8 = is_zero_u8x32(@lanes);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 -> scan_fold_exact_pair_tail32_step(stream1, stream2, limit, end_32, next_offset, pattern1, pattern2, fold_mask),
+        is_miss -> PairBlock { base: next_offset, next: next_offset, low: 0u64, high: 0u64 },
+        _ -> finish_pair_hit_32(offset, next_offset, @lanes)
+    }
+}
+
+machine scan_fold_exact_pair_blocks(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+{
+    transition limit >= 128u64 && offset <= limit - 128u64 {
+        true -> scan_fold_exact_pair_blocks_128(stream1, stream2, limit, limit - 128u64, offset, pattern1, pattern2, fold_mask),
+        false -> scan_fold_exact_pair_tail32(stream1, stream2, limit, offset, pattern1, pattern2, fold_mask)
+    }
+}
+
+// Fold only the letter stream. Swap the inputs at dispatch so either
+// rare-byte ordering uses this same branch-free comparison loop.
+machine pair32_fold_exact(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let block: PairBlock = scan_fold_exact_pair_blocks(stream1, stream2, limit, offset, pattern1, pattern2, fold_mask);
+    let next: u64 = block.next;
+    let found_hit: u64 = match next <= limit && block.base != next {
+        true -> {
+            let hit_low: u64 = match block.low != 0u64 {
+                true -> verify_lanes_folded(haystack, needle, block.base, block.low),
+                false -> VERIFY_NOT_FOUND
+            };
+            match hit_low != VERIFY_NOT_FOUND {
+                true -> hit_low,
+                false ->
+                    match block.high != 0u64 {
+                        true -> verify_lanes_folded(haystack, needle, block.base +% 64u64, block.high),
+                        false -> VERIFY_NOT_FOUND
+                    }
+            }
+        },
+        false -> VERIFY_NOT_FOUND
+    };
+    transition {
+        next > limit -> |types|::FindOffsetResult::NotFound,
+        // The exact byte may have been first in the prepared searcher.
+        block.base == next && !searcher.rare1.either -> pair16(haystack, needle, stream2, stream1, limit, next, searcher),
+        block.base == next -> pair16(haystack, needle, stream1, stream2, limit, next, searcher),
+        found_hit != VERIFY_NOT_FOUND -> |types|::FindOffsetResult::Found { offset: found_hit },
+        next > offset -> pair32_fold_exact(haystack, needle, stream1, stream2, limit, next, pattern1, pattern2, fold_mask, searcher),
+        _ -> |types|::FindOffsetResult::NotFound
+    }
+}
+
+machine pair32(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let found_hit: u64 = match {
+        limit >= 128u64 && offset <= limit - 128u64 -> {
+            let block0: |simd|::Lanes<u8, 32> = pair_mask32(stream1, stream2, offset, searcher);
+            let block1: |simd|::Lanes<u8, 32> = pair_mask32(stream1, stream2, offset + 32u64, searcher);
+            let block2: |simd|::Lanes<u8, 32> = pair_mask32(stream1, stream2, offset + 64u64, searcher);
+            let block3: |simd|::Lanes<u8, 32> = pair_mask32(stream1, stream2, offset + 96u64, searcher);
+            let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block0, @block1);
+            let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block2, @block3);
+            let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+            match is_zero_u8x32(@any) {
+                true -> VERIFY_NOT_FOUND,
+                false -> {
+                    // Preserve lane order across vectors, including after a false positive.
+                    let low: u64 = (to_bitmask_u8x32_fast(@block0) as u64) | ((to_bitmask_u8x32_fast(@block1) as u64) << 32u64);
+                    let high: u64 = (to_bitmask_u8x32_fast(@block2) as u64) | ((to_bitmask_u8x32_fast(@block3) as u64) << 32u64);
+                    let hit_low: u64 = match low != 0u64 {
+                        true ->
+                            match searcher.case_insensitive {
+                                false -> verify_lanes_exact(haystack, needle, offset, low),
+                                true -> verify_lanes_folded(haystack, needle, offset, low)
+                            },
+                        false -> VERIFY_NOT_FOUND
+                    };
+                    match hit_low != VERIFY_NOT_FOUND {
+                        true -> hit_low,
+                        false ->
+                            match high != 0u64 {
+                                true ->
+                                    match searcher.case_insensitive {
+                                        false -> verify_lanes_exact(haystack, needle, offset + 64u64, high),
+                                        true -> verify_lanes_folded(haystack, needle, offset + 64u64, high)
+                                    },
+                                false -> VERIFY_NOT_FOUND
+                            }
+                    }
+                }
+            }
+        },
+        limit >= 32u64 && offset <= limit - 32u64 -> {
+            let lanes: |simd|::Lanes<u8, 32> = pair_mask32(stream1, stream2, offset, searcher);
+            match is_zero_u8x32(@lanes) {
+                true -> VERIFY_NOT_FOUND,
+                false -> {
+                    let bits: u64 = |u8x32|::to_bitmask(@lanes) as u64;
+                    match searcher.case_insensitive {
+                        false -> verify_lanes_exact(haystack, needle, offset, bits),
+                        true -> verify_lanes_folded(haystack, needle, offset, bits)
+                    }
+                }
+            }
+        },
+        _ -> VERIFY_NOT_FOUND
+    };
+    transition {
+        found_hit != VERIFY_NOT_FOUND -> |types|::FindOffsetResult::Found { offset: found_hit },
+        limit >= 128u64 && offset <= limit - 128u64 -> pair32(haystack, needle, stream1, stream2, limit, offset + 128u64, searcher),
+        limit >= 32u64 && offset <= limit - 32u64 -> pair32(haystack, needle, stream1, stream2, limit, offset + 32u64, searcher),
+        _ -> pair16(haystack, needle, stream1, stream2, limit, offset, searcher)
+    }
+}
+
+// The low halves of the prepared patterns are also the 16-lane broadcasts.
+machine prepared_bits16(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @Broadcast
+) -> u64
+    requires bytes.length >= 16u64 && offset <= bytes.length - 16u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+    let target: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(@pattern.first.values[..], 0u64);
+    let first: |mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@chunk, @target);
+    let bitmask: u64 = match pattern.either {
+        false -> |mask|::to_bitmask_u8x16(@first),
+        true -> {
+            let other: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(@pattern.second.values[..], 0u64);
+            let second: |mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@chunk, @other);
+            let either: |mask|::Mask<u8, 16> = |mask|::or_u8x16(@first, @second);
+            |mask|::to_bitmask_u8x16(@either)
+        }
+    };
+    bitmask
+}
+
+machine pair16(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let first: ByteSet = ByteSet { first: searcher.rare1_lo, second: searcher.rare1_hi };
+    let second: ByteSet = ByteSet { first: searcher.rare2_lo, second: searcher.rare2_hi };
+    let found_hit: u64 = match {
+        limit >= 16u64 && offset <= limit - 16u64 -> {
+            let left: u64 = prepared_bits16(stream1, offset, @searcher.rare1);
+            let right: u64 = prepared_bits16(stream2, offset, @searcher.rare2);
+            let bits: u64 = left & right;
+            match bits == 0u64 {
+                true -> VERIFY_NOT_FOUND,
+                false ->
+                    match searcher.case_insensitive {
+                        false -> verify_lanes_exact(haystack, needle, offset, bits),
+                        true -> verify_lanes_folded(haystack, needle, offset, bits)
+                    }
+            }
+        },
+        offset == limit -> VERIFY_NOT_FOUND,
+        _ -> {
+            let left: u8 = stream1[offset];
+            let right: u8 = stream2[offset];
+            let pair_ok: bool8 = (left == first.first || left == first.second) && (right == second.first || right == second.second);
+            let matched: bool8 = pair_ok && (
+                match searcher.case_insensitive {
+                    false -> matches_at_exact(haystack, needle, offset),
+                    true -> matches_at_folded(haystack, needle, offset)
+                }
+            );
+            match matched {
+                true -> offset,
+                false -> VERIFY_NOT_FOUND
+            }
+        }
+    };
+    transition {
+        found_hit != VERIFY_NOT_FOUND -> |types|::FindOffsetResult::Found { offset: found_hit },
+        limit >= 16u64 && offset <= limit - 16u64 -> pair16(haystack, needle, stream1, stream2, limit, offset + 16u64, searcher),
+        offset == limit -> |types|::FindOffsetResult::NotFound,
+        _ -> pair16(haystack, needle, stream1, stream2, limit, offset + 1u64, searcher)
+    }
+}
+
+machine matches_at_exact_other(
+    haystack: @[u8],
+    needle: @[u8],
+    offset: u64
+) -> bool8
+    requires needle.length > 0u64 && offset <= haystack.length && needle.length <= haystack.length - offset
+    reaches none
+{
+    let window: @[u8] = @haystack[offset..(offset + needle.length)];
+    let is_match: bool8 = match {
+        window.length == 2u64 -> window[0u64] == needle[0u64] && window[1u64] == needle[1u64],
+        window.length == 3u64 -> window[0u64] == needle[0u64] && window[1u64] == needle[1u64] && window[2u64] == needle[2u64],
+        window.length == 1u64 -> window[0u64] == needle[0u64],
+        window.length >= 8u64 -> {
+            let tail_delta: u64 = window.length - 8u64;
+            |byte_obs|::load_u64_le(window, tail_delta) == |byte_obs|::load_u64_le(needle, tail_delta) && |slice|::bytes_equal(
+                @window[0u64..tail_delta],
+                @needle[0u64..tail_delta]
+            )
+        },
+        _ -> |slice|::bytes_equal(window, needle)
+    };
+    is_match
+}
+
+machine matches_at_exact(
+    haystack: @[u8],
+    needle: @[u8],
+    offset: u64
+) -> bool8
+    reaches none
+{
+    let is_match: bool8 = match needle.length == 0u64 || offset > haystack.length || needle.length > haystack.length - offset {
+        true -> false,
+        false -> {
+            let window: @[u8] = @haystack[offset..(offset + needle.length)];
+            match {
+                window.length == 8u64 -> |byte_obs|::load_u64_le(window, 0u64) == |byte_obs|::load_u64_le(needle, 0u64),
+                window.length > 8u64 && window.length <= 16u64 -> {
+                    let tail_delta: u64 = window.length - 8u64;
+                    let head_diff: u64 = |byte_obs|::load_u64_le(window, 0u64) ^ |byte_obs|::load_u64_le(needle, 0u64);
+                    let tail_diff: u64 = |byte_obs|::load_u64_le(window, tail_delta) ^ |byte_obs|::load_u64_le(needle, tail_delta);
+                    (head_diff | tail_diff) == 0u64
+                },
+                window.length == 4u64 -> |byte_obs|::load_u32_le(window, 0u64) == |byte_obs|::load_u32_le(needle, 0u64),
+                window.length > 4u64 && window.length < 8u64 -> {
+                    let tail_delta: u64 = window.length - 4u64;
+                    let head_diff: u32 = |byte_obs|::load_u32_le(window, 0u64) ^ |byte_obs|::load_u32_le(needle, 0u64);
+                    let tail_diff: u32 = |byte_obs|::load_u32_le(window, tail_delta) ^ |byte_obs|::load_u32_le(needle, tail_delta);
+                    (head_diff | tail_diff) == 0u32
+                },
+                window.length > 16u64 && window.length <= 32u64 -> {
+                    let tail_delta: u64 = window.length - 16u64;
+                    let tail_high: u64 = window.length - 8u64;
+                    let diff_0: u64 = |byte_obs|::load_u64_le(window, 0u64) ^ |byte_obs|::load_u64_le(needle, 0u64);
+                    let diff_1: u64 = |byte_obs|::load_u64_le(window, 8u64) ^ |byte_obs|::load_u64_le(needle, 8u64);
+                    let diff_2: u64 = |byte_obs|::load_u64_le(window, tail_delta) ^ |byte_obs|::load_u64_le(needle, tail_delta);
+                    let diff_3: u64 = |byte_obs|::load_u64_le(window, tail_high) ^ |byte_obs|::load_u64_le(needle, tail_high);
+                    ((diff_0 | diff_1) | (diff_2 | diff_3)) == 0u64
+                },
+                _ -> matches_at_exact_other(haystack, needle, offset)
+            }
+        }
+    };
+    is_match
+}
+
+machine matches_at_folded(
+    haystack: @[u8],
+    needle: @[u8],
+    offset: u64
+) -> bool8
+    reaches none
+{
+    let is_match: bool8 = match needle.length == 0u64 || offset > haystack.length || needle.length > haystack.length - offset {
+        true -> false,
+        false -> {
+            let window: @[u8] = @haystack[offset..(offset + needle.length)];
+            match {
+                window.length == 8u64 -> words_equal_fold_u64(|byte_obs|::load_u64_le(window, 0u64), |byte_obs|::load_u64_le(needle, 0u64)),
+                window.length == 4u64 -> words_equal_fold_u32(|byte_obs|::load_u32_le(window, 0u64), |byte_obs|::load_u32_le(needle, 0u64)),
+                window.length > 4u64 && window.length < 8u64 -> {
+                    let tail_delta: u64 = window.length - 4u64;
+                    words_equal_fold_u32(|byte_obs|::load_u32_le(window, tail_delta), |byte_obs|::load_u32_le(needle, tail_delta)) && words_equal_fold_u32(
+                        |byte_obs|::load_u32_le(window, 0u64),
+                        |byte_obs|::load_u32_le(needle, 0u64)
+                    )
+                },
+                window.length > 8u64 && window.length <= 16u64 -> {
+                    let tail_delta: u64 = window.length - 8u64;
+                    words_equal_fold_u64(|byte_obs|::load_u64_le(window, tail_delta), |byte_obs|::load_u64_le(needle, tail_delta)) && words_equal_fold_u64(
+                        |byte_obs|::load_u64_le(window, 0u64),
+                        |byte_obs|::load_u64_le(needle, 0u64)
+                    )
+                },
+                window.length > 16u64 -> {
+                    let tail_delta: u64 = window.length - 8u64;
+                    words_equal_fold_u64(|byte_obs|::load_u64_le(window, tail_delta), |byte_obs|::load_u64_le(needle, tail_delta)) && bytes_equal_fold(
+                        @window[0u64..tail_delta],
+                        @needle[0u64..tail_delta],
+                        true
+                    )
+                },
+                _ -> {
+                    let last: u64 = window.length - 1u64;
+                    ascii_to_lower(window[last]) == ascii_to_lower(needle[last]) && bytes_equal_fold(@window[0u64..last], @needle[0u64..last], true)
+                }
+            }
+        }
+    };
+    is_match
+}
+
+machine verify_lanes_exact_nonzero(
+    haystack: @[u8],
+    needle: @[u8],
+    base: u64,
+    bits: u64
+) -> u64
+    requires bits != 0u64
+    reaches none
+    terminates by bits
+{
+    let offset: u64 = base +% (|integer|::trailing_zeros_u64(bits) as u64);
+    let remaining: u64 = bits & (bits - 1u64);
+    let matched: bool8 = matches_at_exact(haystack, needle, offset);
+    transition {
+        matched -> offset,
+        remaining != 0u64 && remaining < bits -> verify_lanes_exact_nonzero(haystack, needle, base, remaining),
+        _ -> VERIFY_NOT_FOUND
+    }
+}
+
+// :ScalarVerifySentinel
+// Clear just the lowest set bit after a collision. Other starts in the
+// same vector (including overlapping candidates) still have to be tested.
+machine verify_lanes_exact(
+    haystack: @[u8],
+    needle: @[u8],
+    base: u64,
+    bits: u64
+) -> u64
+    reaches none
+{
+    transition bits == 0u64 {
+        true -> VERIFY_NOT_FOUND,
+        false -> verify_lanes_exact_nonzero(haystack, needle, base, bits)
+    }
+}
+
+machine verify_lanes_folded_nonzero(
+    haystack: @[u8],
+    needle: @[u8],
+    base: u64,
+    bits: u64
+) -> u64
+    requires bits != 0u64
+    reaches none
+    terminates by bits
+{
+    let offset: u64 = base +% (|integer|::trailing_zeros_u64(bits) as u64);
+    let remaining: u64 = bits & (bits - 1u64);
+    let matched: bool8 = matches_at_folded(haystack, needle, offset);
+    transition {
+        matched -> offset,
+        remaining != 0u64 && remaining < bits -> verify_lanes_folded_nonzero(haystack, needle, base, remaining),
+        _ -> VERIFY_NOT_FOUND
+    }
+}
+
+// :ScalarVerifySentinel
+machine verify_lanes_folded(
+    haystack: @[u8],
+    needle: @[u8],
+    base: u64,
+    bits: u64
+) -> u64
+    reaches none
+{
+    transition bits == 0u64 {
+        true -> VERIFY_NOT_FOUND,
+        false -> verify_lanes_folded_nonzero(haystack, needle, base, bits)
+    }
+}
+
+// Non-overlapping occurrences. An empty literal matches at every byte boundary.
+public machine count_literal_in_buffer(
+    haystack: @[u8],
+    needle: @[u8],
+    case_insensitive: bool8
+) -> u64
+    reaches none
+{
+    // Test once per buffer. Rechecking the CPU on every occurrence is
+    // especially expensive for short, frequent needles.
+    let result_count: u64 = match {
+        needle.length == 0u64 -> haystack.length +| 1u64,
+        needle.length > haystack.length -> 0u64,
+        needle.length == 1u64 && !case_insensitive ->
+            match !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2) {
+                true -> count_byte_avx2(haystack, needle[0u64], 0u64, haystack.length),
+                false -> count_byte(haystack, needle[0u64], 0u64, haystack.length)
+            },
+        _ -> {
+            match !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2) {
+                true -> {
+                    let searcher: LiteralSearcher = prepare_with_features(needle, case_insensitive, true);
+                    count_matches_avx2(haystack, needle, @searcher, 0u64, 0u64)
+                },
+                false -> {
+                    let searcher: LiteralSearcher = prepare_with_features(needle, case_insensitive, false);
+                    count_matches(haystack, needle, @searcher, 0u64, 0u64)
+                }
+            }
+        }
+    };
+    result_count
+
+    machine count_matches_avx2(
+        haystack: @[u8],
+        needle: @[u8],
+        searcher: @LiteralSearcher,
+        start: u64,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires start <= haystack.length && needle.length > 0u64
+        reaches none
+        terminates by haystack.length - start
+    {
+        let found_result: |types|::FindOffsetResult = find_literal_precomputed_avx2(haystack, needle, start, searcher);
+        let has_match: bool8 = match found_result {
+            |types|::FindOffsetResult::Found { offset } -> start <= offset && offset <= haystack.length && needle.length <= haystack.length - offset,
+            _ -> false
+        };
+        let matched_offset: u64 = match found_result {
+            |types|::FindOffsetResult::Found { offset } -> offset,
+            _ -> start
+        };
+        transition has_match && start <= matched_offset && matched_offset <= haystack.length && needle.length <= haystack.length - matched_offset {
+            true -> count_matches_avx2(haystack, needle, searcher, matched_offset + needle.length, total +| 1u64),
+            false -> total
+        }
+    }
+
+    machine count_matches(
+        haystack: @[u8],
+        needle: @[u8],
+        searcher: @LiteralSearcher,
+        start: u64,
+        total: u64
+    ) -> u64
+        requires start <= haystack.length && needle.length > 0u64
+        reaches none
+        terminates by haystack.length - start
+    {
+        let found_result: |types|::FindOffsetResult = find_literal_precomputed_ref(haystack, needle, start, searcher);
+        let has_match: bool8 = match found_result {
+            |types|::FindOffsetResult::Found { offset } -> start <= offset && offset <= haystack.length && needle.length <= haystack.length - offset,
+            _ -> false
+        };
+        let matched_offset: u64 = match found_result {
+            |types|::FindOffsetResult::Found { offset } -> offset,
+            _ -> start
+        };
+        transition has_match && start <= matched_offset && matched_offset <= haystack.length && needle.length <= haystack.length - matched_offset {
+            true -> count_matches(haystack, needle, searcher, matched_offset + needle.length, total +| 1u64),
+            false -> total
+        }
+    }
+}
+
+machine fail_literal_trap()
+    crashes? Trap
+{
+    crash Trap;
+}
+
+machine expect_offset(
+    actual: |types|::FindOffsetResult,
+    expected: u64
+)
+    terminates?
+    crashes? Trap
+{
+    let matched: bool8 = match actual {
+        |types|::FindOffsetResult::Found { offset } -> offset == expected,
+        _ -> false
+    };
+    transition matched {
+        true -> {},
+        false -> fail_literal_trap()
+    }
+}
+
+machine expect_missing(
+    actual: |types|::FindOffsetResult
+)
+    terminates?
+    crashes? Trap
+{
+    transition actual {
+        |types|::FindOffsetResult::NotFound -> {},
+        _ -> fail_literal_trap()
+    }
+}
+
+machine expect(
+    condition: bool8
+)
+    terminates?
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail_literal_trap()
+    }
+}
+
+machine expect_line(
+    bytes: @[u8],
+    offset: u64,
+    null_data: bool8,
+    start: u64,
+    end: u64
+)
+    terminates?
+    crashes? Trap
+{
+    let span: |types|::MatchSpan = find_line_bounds(bytes, offset, null_data);
+    expect(span.start == start && span.end == end);
+}
+
+public machine test_literal()
+    terminates?
+    crashes? Trap
+{
+    // X at 0, 14, 31, 32, 33, 63, 64 and 76.
+    let markers: @[u8] = "X.............X................XXX.............................XX...........X";
+    expect_offset(find_byte(markers, 88u8, 0u64), 0u64);
+    expect_offset(find_byte(markers, 88u8, 1u64), 14u64);
+    expect_offset(find_byte(markers, 88u8, 15u64), 31u64);
+    expect_offset(find_byte(markers, 88u8, 32u64), 32u64);
+    expect_offset(find_byte(markers, 88u8, 33u64), 33u64);
+    expect_offset(find_byte(markers, 88u8, 34u64), 63u64);
+    expect_offset(find_byte(markers, 88u8, 64u64), 64u64);
+    expect_offset(find_byte(markers, 88u8, 65u64), 76u64);
+    expect_missing(find_byte(markers, 90u8, 0u64));
+    expect_missing(find_byte(markers, 88u8, 77u64));
+    expect_missing(find_byte(markers, 88u8, 78u64));
+    expect_missing(find_byte("", 0u8, 0u64));
+    expect_offset(find_byte("...............................X", 88u8, 0u64), 31u64);
+    expect_offset(find_byte("................................X", 88u8, 0u64), 32u64);
+    expect_offset(find_byte(".................................X", 88u8, 0u64), 33u64);
+    expect_offset(find_byte("...............................................................X", 88u8, 0u64), 63u64);
+    expect_offset(find_byte("................................................................X", 88u8, 0u64), 64u64);
+
+    let groups: @[u8] = "...............................X...............................Y...............................Z...............................W................!";
+    expect_offset(find_byte(groups, 88u8, 0u64), 31u64);
+    expect_offset(find_byte(groups, 89u8, 0u64), 63u64);
+    expect_offset(find_byte(groups, 90u8, 0u64), 95u64);
+    expect_offset(find_byte(groups, 87u8, 0u64), 127u64);
+    expect_offset(find_byte(groups, 33u8, 0u64), 144u64);
+    expect_offset(find_byte(groups, 46u8, 0u64), 0u64);
+    expect(!contains_nul_byte(groups));
+
+    let breaks: @[u8] = "...............................\r\n...............................\n\r";
+    expect_offset(find_two_bytes(breaks, 10u8, 13u8, 0u64), 31u64);
+    expect_offset(find_two_bytes(breaks, 13u8, 10u8, 32u64), 32u64);
+    expect_offset(find_two_bytes(breaks, 13u8, 10u8, 33u64), 64u64);
+    expect_missing(find_two_bytes(markers, 13u8, 10u8, 0u64));
+    expect_offset(find_byte_reverse(markers, 88u8, 99u64), 76u64);
+    expect_offset(find_byte_reverse(markers, 88u8, 65u64), 64u64);
+    expect_offset(find_byte_reverse(markers, 88u8, 64u64), 63u64);
+    expect_offset(find_byte_reverse(markers, 88u8, 63u64), 33u64);
+    expect_offset(find_byte_reverse(markers, 88u8, 33u64), 32u64);
+    expect_offset(find_byte_reverse(markers, 88u8, 32u64), 31u64);
+    expect_offset(find_byte_reverse(markers, 88u8, 31u64), 14u64);
+    expect_offset(find_byte_reverse("X...............................", 88u8, 32u64), 0u64);
+    expect_offset(find_byte_reverse(markers, 88u8, 1u64), 0u64);
+    expect_missing(find_byte_reverse(markers, 88u8, 0u64));
+    expect_missing(find_byte_reverse(markers, 90u8, 77u64));
+
+    expect(contains_nul_byte("\0abc"));
+    expect(contains_nul_byte("a\0b"));
+    expect(contains_nul_byte("abc\0"));
+    expect(contains_nul_byte(".................................\0..............................."));
+    expect(!contains_nul_byte(markers));
+    expect(!contains_nul_byte(""));
+    expect(count_byte(markers, 88u8, 0u64, 77u64) == 8u64);
+    expect(count_byte(markers, 88u8, 1u64, 64u64) == 5u64);
+    expect(count_byte(markers, 88u8, 64u64, 76u64) == 1u64);
+    expect(count_byte(markers, 46u8, 0u64, 99u64) == 69u64);
+    expect(count_byte(markers, 90u8, 0u64, 77u64) == 0u64);
+    expect(count_byte(markers, 88u8, 9u64, 8u64) == 0u64);
+
+    expect_line("single", 2u64, false, 0u64, 6u64);
+    expect_line("one\ntwo\nlast", 0u64, false, 0u64, 3u64);
+    expect_line("one\ntwo\nlast", 5u64, false, 4u64, 7u64);
+    expect_line("one\ntwo\nlast", 7u64, false, 4u64, 7u64);
+    expect_line("one\ntwo\nlast", 9u64, false, 8u64, 12u64);
+    expect_line("ab\0c\nd\0", 4u64, true, 3u64, 6u64);
+    expect_line("a\n\nb", 2u64, false, 2u64, 2u64);
+    expect_line("a\n", 2u64, false, 2u64, 2u64);
+    expect_line("", 0u64, false, 0u64, 0u64);
+
+    expect_offset(find_literal("", "", 0u64, false), 0u64);
+    expect_offset(find_literal("abc", "", 3u64, true), 3u64);
+    expect_missing(find_literal("abc", "", 4u64, false));
+    expect_missing(find_literal("abc", "abcd", 0u64, true));
+    expect_missing(find_literal("abc", "bc", 2u64, false));
+    expect_offset(find_literal("aAb", "A", 0u64, false), 1u64);
+    expect_offset(find_literal("aAb", "A", 0u64, true), 0u64);
+    expect_offset(find_literal("abAB", "Ab", 1u64, true), 2u64);
+    expect_offset(find_literal("ababababac", "abababac", 0u64, false), 2u64);
+    expect_offset(find_literal("xyz xyz", "xyz", 1u64, false), 4u64);
+    expect_missing(find_literal("hello", "world", 0u64, false));
+    expect_missing(find_literal("Hello", "hello", 0u64, false));
+    expect_offset(find_literal("Hello", "hello", 0u64, true), 0u64);
+    expect_offset(find_literal("...............................abcd", "abcd", 0u64, false), 31u64);
+    expect_offset(find_literal(".................................................................AbCd", "aBcD", 0u64, true), 65u64);
+    expect_offset(find_literal("..................xYz", "XYZ", 1u64, true), 18u64);
+    expect_offset(find_literal("..............xYz..", "XYZ", 0u64, true), 14u64);
+    expect_offset(find_literal_precomputed("..A", "a", 1u64, prepare_literal_searcher("a", true)), 2u64);
+    expect_offset(find_literal_precomputed("ab", "", 2u64, prepare_literal_searcher("", false)), 2u64);
+    let common: LiteralSearcher = prepare_literal_searcher("machine ", false);
+    expect(common.rare1_index == 0u64 && common.rare2_index == 2u64);
+    let long_text: @[u8] = "................................0123456789abcdefghijklmnopqrstuvwxyz";
+    expect_offset(find_literal(long_text, "0123456789abcdefghijklmnopqrstuvwxyz", 0u64, false), 32u64);
+    expect_offset(find_literal(long_text, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0u64, true), 32u64);
+    expect_offset(
+        find_literal("..0123456789abcdefghijklmnopqrstuvwxyz................................", "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0u64, true),
+        2u64
+    );
+    // Both rare ends survive at lane zero. Verify the later hit in the same mask.
+    let collisions: @[u8] = "qbbbz...qaaaz...............................";
+    let searcher: LiteralSearcher = prepare_literal_searcher("qaaaz", false);
+    expect(searcher.rare1_index == 4u64 && searcher.rare2_index == 0u64);
+    expect_offset(find_literal_precomputed(collisions, "qaaaz", 0u64, searcher), 8u64);
+    expect_missing(find_literal_precomputed("qbbbz...............................", "qaaaz", 0u64, searcher));
+    // Exercise every high bit of the four packed masks and the following tail.
+    expect_offset(find_literal(groups, "X.", 0u64, false), 31u64);
+    expect_offset(find_literal(groups, "y.", 0u64, true), 63u64);
+    expect_offset(find_literal(groups, "Z.", 0u64, false), 95u64);
+    expect_offset(find_literal(groups, "w.", 0u64, true), 127u64);
+    expect_offset(find_literal(groups, ".!", 0u64, false), 143u64);
+    expect_offset(find_literal(groups, ".!", 1u64, false), 143u64);
+    expect_offset(find_literal(groups, "w.", 1u64, true), 127u64);
+    let packed: @[u8] = "qbbbz...........................qbbbz...........................qbbbz...........................qbbbz..........................qaaaz";
+    expect_offset(find_literal_precomputed(packed, "qaaaz", 0u64, searcher), 127u64);
+    expect_missing(find_literal_precomputed(packed, "qaaaz", 128u64, searcher));
+    expect_offset(find_literal_precomputed(groups, "w", 0u64, prepare_literal_searcher("w", true)), 127u64);
+    expect_offset(find_literal_precomputed(groups, "W", 0u64, prepare_literal_searcher("W", false)), 127u64);
+    expect_offset(find_literal("QbbbZ...QAAAz...............................", "qaaaz", 0u64, true), 8u64);
+    expect_offset(find_literal("...............................Xa", "xa", 0u64, true), 31u64);
+    expect_missing(find_literal("...............................[a", "{a", 0u64, true));
+    // Exercise both stream orders in the 128-byte loop, then resume
+    // at later offsets to force both matches into the scalar tail.
+    let exact_first: LiteralSearcher = prepare_literal_searcher("e!", true);
+    let folded_first: LiteralSearcher = prepare_literal_searcher("x8", true);
+    let mixed_text: @[u8] = "...............................X8..............................E!...............................................................x8......e!";
+    let wide: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    match wide {
+        true -> {
+            // Exercise collisions in both halves of the 128-byte loop even
+            // when the portable dispatcher prefers 16-byte vectors.
+            expect_offset(find_literal_precomputed_avx2(packed, "qaaaz", 0u64, @searcher), 127u64);
+            expect_offset(find_literal_precomputed_avx2(collisions, "qaaaz", 0u64, @searcher), 8u64);
+            let after_block: @[u8] = "qbbbz...........................................................................................................................qaaaz";
+            expect_offset(find_literal_precomputed_avx2(after_block, "qaaaz", 0u64, @searcher), 128u64);
+            let folded_pair: LiteralSearcher = prepare_literal_searcher("QAAAZ", true);
+            expect_offset(find_literal_precomputed_avx2(packed, "QAAAZ", 0u64, @folded_pair), 127u64);
+            expect_offset(find_literal_precomputed_avx2(after_block, "QAAAZ", 0u64, @folded_pair), 128u64);
+            let exact_tail: LiteralSearcher = prepare_literal_searcher(".!", false);
+            expect_offset(find_literal_precomputed_avx2(groups, ".!", 1u64, @exact_tail), 143u64);
+            // Probe both sides, including the first lane outside each vector.
+            let records: @[u8] = "\n................................X................................\n";
+            let outer: |types|::MatchSpan = find_line_bounds_from_avx2(records, 0u64, 33u64, 1u64, false);
+            expect(outer.start == 1u64 && outer.end == 66u64);
+            let inner: |types|::MatchSpan = find_line_bounds_from_avx2(records, 5u64, 32u64, 3u64, false);
+            expect(inner.start == 5u64 && inner.end == 66u64);
+            let nul: @[u8] = "...............................\0X\0...............................";
+            let span: |types|::MatchSpan = find_line_bounds_from_avx2(nul, 0u64, 32u64, 1u64, true);
+            expect(span.start == 32u64 && span.end == 33u64);
+            let newline: |simd|::Lanes<u8, 32> = |u8x32|::splat(10u8);
+            let long_record: @[u8] = "\n................................................................X................................................................\n";
+            let full: |types|::MatchSpan = find_line_bounds_from_avx2_vec(long_record, 0u64, 65u64, 1u64, 10u8, @newline);
+            expect(full.start == 1u64 && full.end == 130u64);
+            let clipped: |types|::MatchSpan = find_line_bounds_from_avx2_vec(long_record, 50u64, 65u64, 1u64, 10u8, @newline);
+            expect(clipped.start == 50u64 && clipped.end == 130u64);
+            let at_end: |types|::MatchSpan = find_line_bounds_from_avx2_vec("a\nlast", 0u64, 99u64, 1u64, 10u8, @newline);
+            expect(at_end.start == 2u64 && at_end.end == 6u64);
+            expect(find_line_end_avx2_vec(long_record, 1u64, 10u8, @newline) == 130u64);
+            expect(find_line_end_avx2_vec(groups, 1u64, 10u8, @newline) == groups.length);
+            let marker: |simd|::Lanes<u8, 32> = |u8x32|::splat(88u8);
+            expect(count_byte_avx2_vec(markers, 88u8, @marker, 0u64, 99u64) == 8u64);
+            expect(count_byte_avx2_vec(markers, 88u8, @marker, 1u64, 64u64) == 5u64);
+            expect(count_byte_avx2_vec(markers, 88u8, @marker, 32u64, 64u64) == 3u64);
+            expect(count_byte_avx2_vec(markers, 88u8, @marker, 64u64, 76u64) == 1u64);
+            expect(count_byte_avx2_vec(markers, 88u8, @marker, 1u64, 15u64) == 1u64);
+            expect(count_byte_avx2_vec(markers, 88u8, @marker, 9u64, 8u64) == 0u64);
+            expect_offset(find_literal_precomputed_avx2(mixed_text, "x8", 0u64, @folded_first), 31u64);
+            expect_offset(find_literal_precomputed_avx2(mixed_text, "e!", 0u64, @exact_first), 63u64);
+            expect_offset(find_literal_precomputed_avx2(mixed_text, "x8", 32u64, @folded_first), 128u64);
+            expect_offset(find_literal_precomputed_avx2(mixed_text, "e!", 64u64, @exact_first), 136u64);
+        },
+        false -> {}
+    };
+    expect(count_literal_in_buffer(packed, "qaaaz", false) == 1u64);
+    expect(count_literal_in_buffer(groups, "x.", true) == 1u64);
+    // All lanes set, including the sign bits of the byte sums.
+    let dense: @[u8] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    expect(count_byte(dense, 120u8, 0u64, 256u64) == 256u64);
+    expect(count_byte(dense, 120u8, 1u64, 255u64) == 254u64);
+    expect(count_byte(dense, 88u8, 0u64, 256u64) == 0u64);
+    expect(count_literal_in_buffer(dense, @dense[0u64..65u64], false) == 3u64);
+    let spaced: LiteralSearcher = prepare_literal_searcher("reaches none", false);
+    expect(spaced.rare1_index == 3u64 && spaced.rare2_index == 0u64);
+    expect_offset(find_literal("ch..reach..reaches none", "reaches none", 0u64, false), 11u64);
+    expect(count_literal_in_buffer("aaaaa", "aa", false) == 2u64);
+    expect(count_literal_in_buffer("aBaBAb", "ab", true) == 3u64);
+    expect(count_literal_in_buffer("abc", "", false) == 4u64);
+    expect(count_literal_in_buffer(markers, "X", false) == 8u64);
+    expect(bytes_equal_fold("aZ-9", "Az-9", true));
+    expect(!bytes_equal_fold("[", "{", true));
+    expect(!bytes_equal_fold("abc", "abcd", true));
+    // Exercise 4-byte and 8-byte SWAR case-folded equality and non-letter 0x20 rejections.
+    expect(bytes_equal_fold("machine ", "MACHINE ", true));
+    expect(bytes_equal_fold("MACHINE ", "machine ", true));
+    expect(bytes_equal_fold("MaChInE ", "mAcHiNe ", true));
+    expect(bytes_equal_fold("TRANSITION", "transition", true));
+    expect(bytes_equal_fold("AbCdEfGhIjKlMnOpQr", "aBcDeFgHiJkLmNoPqR", true));
+    expect(bytes_equal_fold("[aBcDeF]", "[AbCdEf]", true));
+    expect(bytes_equal_fold("abCD", "ABcd", true));
+    expect(bytes_equal_fold("abCDeFg", "ABcdEfG", true));
+    expect(!bytes_equal_fold("[abcdefg", "{abcdefg", true));
+    expect(!bytes_equal_fold("a[bcdefg", "a{bcdefg", true));
+    expect(!bytes_equal_fold("ab[cdefg", "ab{cdefg", true));
+    expect(!bytes_equal_fold("abc[defg", "abc{defg", true));
+    expect(!bytes_equal_fold("abcd[efg", "abcd{efg", true));
+    expect(!bytes_equal_fold("abcde[fg", "abcde{fg", true));
+    expect(!bytes_equal_fold("abcdef[g", "abcdef{g", true));
+    expect(!bytes_equal_fold("abcdefg[", "abcdefg{", true));
+    expect(!bytes_equal_fold("abcdefgh[", "abcdefgh{", true));
+    expect(!bytes_equal_fold("abcdefghijklmno[", "abcdefghijklmno{", true));
+    expect(!bytes_equal_fold("abcdefghijklmnop[", "abcdefghijklmnop{", true));
+    expect(!bytes_equal_fold("@abcdefg", "`abcdefg", true));
+    expect(!bytes_equal_fold("abcdefg\\", "abcdefg|", true));
+    expect(!bytes_equal_fold("abcdefg]", "abcdefg}", true));
+    expect(!bytes_equal_fold("abcdefg^", "abcdefg~", true));
+    expect(!bytes_equal_fold("abcd[ef", "abcd{ef", true));
+    expect(!bytes_equal_fold("[abc", "{abc", true));
+    expect(!bytes_equal_fold("abc[", "abc{", true));
+    let high_left: [u8; 8] = [193u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8];
+    let high_right: [u8; 8] = [225u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8];
+    expect(!bytes_equal_fold(@high_left[..], @high_right[..], true));
+    let del_left: [u8; 8] = [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 95u8];
+    let del_right: [u8; 8] = [65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 127u8];
+    expect(!bytes_equal_fold(@del_left[..], @del_right[..], true));
+    let nul_left: [u8; 8] = [0u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8];
+    let nul_right: [u8; 8] = [32u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8];
+    expect(!bytes_equal_fold(@nul_left[..], @nul_right[..], true));
+    expect(ascii_to_lower(192u8) == 192u8);
+    expect(check_word_boundary("word", 0u64, 4u64));
+    expect(check_word_boundary(".word!", 1u64, 5u64));
+    expect(!check_word_boundary("_word", 1u64, 5u64));
+    expect(!check_word_boundary("word2", 0u64, 4u64));
+    expect(!check_word_boundary("sword", 1u64, 5u64));
+    expect(!check_word_boundary("word", 2u64, 5u64));
+}
