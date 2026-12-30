@@ -5,7 +5,7 @@
 
 use support.omg;
 use {omega}/language/core/collections/slice.omg as slices;
-use {strings}/search.omg as strings_search;
+use {strings}/operations/search.omg as strings_search;
 
 public const CANON_PLAIN: u64 = 0u64;
 public const CANON_DIR: u64 = 1u64;

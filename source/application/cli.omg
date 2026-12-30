@@ -6,8 +6,8 @@
 use source/foundation/types.omg;
 use source/subsystems/traversal/glob.omg;
 use {omega}/language/core/collections/slice.omg;
-use {strings}/ascii.omg as strings_ascii;
-use {strings}/integer.omg as strings_integer;
+use {strings}/encodings/ascii.omg as strings_ascii;
+use {strings}/operations/integer.omg as strings_integer;
 
 public machine version_text(
 ) -> @[u8]

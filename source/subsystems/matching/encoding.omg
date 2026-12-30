@@ -1,6 +1,6 @@
 // Non-UTF-8 input encoding resolution and caller-buffered UTF-8 transcoding for `ogrep`.
 //
-// Uses `CathedralOS/Strings` (`{strings}/encoding/*`) to detect BOM prefixes
+// Uses `CathedralOS/Strings` (`{strings}/encodings/*`) to detect BOM prefixes
 // (`UTF-8`, `UTF-16LE`, `UTF-16BE`, `UTF-32LE`, `UTF-32BE`) and transcode
 // explicit or BOM-detected `Utf16Le`, `Utf16Be`, `Windows1252`, `Latin1`, and
 // `ShiftJis` inputs into caller-provided UTF-8 buffers with zero heap allocation
@@ -13,10 +13,11 @@ use source/foundation/types.omg;
 use source/subsystems/matching/literal.omg;
 use source/subsystems/matching/regex.omg;
 use {omega}/language/core/collections/slice.omg as slices;
-use {strings}/encoding/domains.omg as strings_domains;
-use {strings}/encoding/japanese.omg as strings_japanese;
-use {strings}/encoding/single_byte.omg as strings_single_byte;
-use {strings}/encoding/utf16.omg as strings_utf16;
+use {strings}/encodings/domains.omg as strings_domains;
+use {strings}/encodings/latin1.omg as strings_latin1;
+use {strings}/encodings/shift_jis.omg as strings_shift_jis;
+use {strings}/encodings/utf16.omg as strings_utf16;
+use {strings}/encodings/windows1252.omg as strings_windows1252;
 
 public data ResolvedEncoding [copy] {
     case Utf8;
@@ -208,9 +209,9 @@ public machine decode_to_utf8(
         ResolvedEncoding::Utf8 -> DecodeToUtf8Outcome::Passthrough { offset: resolved.bom_bytes },
         ResolvedEncoding::Utf16Le -> map_transcode_result(|strings_utf16|::utf16_le_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes),
         ResolvedEncoding::Utf16Be -> map_transcode_result(|strings_utf16|::utf16_be_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes),
-        ResolvedEncoding::Windows1252 -> map_transcode_result(|strings_single_byte|::windows1252_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes),
-        ResolvedEncoding::Latin1 -> map_transcode_result(|strings_single_byte|::latin1_to_utf8(payload, utf8_buffer), resolved.bom_bytes),
-        ResolvedEncoding::ShiftJis -> map_transcode_result(|strings_japanese|::shift_jis_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes)
+        ResolvedEncoding::Windows1252 -> map_transcode_result(|strings_windows1252|::windows1252_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes),
+        ResolvedEncoding::Latin1 -> map_transcode_result(|strings_latin1|::latin1_to_utf8(payload, utf8_buffer), resolved.bom_bytes),
+        ResolvedEncoding::ShiftJis -> map_transcode_result(|strings_shift_jis|::shift_jis_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes)
     };
     outcome
 }
