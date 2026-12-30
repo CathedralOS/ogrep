@@ -9,6 +9,8 @@
 // (skip an empty match immediately after a nonempty one, and skip a trailing
 // empty match past the last byte of an unterminated record).
 
+use {strings}/encodings/domains.omg as strings_domains;
+
 public data OutputMode [copy] {
     case Lines;
     case CountLines;
@@ -38,12 +40,7 @@ public data CaseMode [copy] {
 
 public data InputEncoding [copy] {
     case Auto;
-    case Utf8;
-    case Utf16Le;
-    case Utf16Be;
-    case Windows1252;
-    case Latin1;
-    case ShiftJis;
+    case Explicit(encoding: |strings_domains|::EncodingId);
 }
 
 public data CliAction [copy] {

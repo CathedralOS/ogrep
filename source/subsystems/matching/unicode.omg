@@ -13,7 +13,7 @@ use {hardware}/simd/u8x32.omg;
 use {hardware}/simd/mask.omg;
 use {omega}/language/core/hardware/x86_64.omg as x86;
 use {strings}/encodings/ascii.omg as strings_ascii;
-use {strings}/encodings/utf8.omg as strings_utf8;
+use {strings}/encodings/unicode/utf8.omg as strings_utf8;
 
 public data DecodedCodepoint [copy] {
     codepoint: u32; // Decoded Unicode scalar value when valid; raw byte when invalid (0 at EOF/empty).
