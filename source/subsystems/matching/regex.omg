@@ -51,7 +51,7 @@ use source/foundation/types.omg;
 use source/subsystems/matching/literal.omg as prefilter;
 use source/subsystems/matching/unicode.omg;
 use {omega}/language/core/collections/slice.omg;
-use {strings}/ascii.omg as strings_ascii;
+use {strings}/encodings/ascii.omg as strings_ascii;
 
 public data CompileResult [copy] {
     case Ok;
