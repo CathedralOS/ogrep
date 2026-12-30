@@ -1,10 +1,10 @@
-// Non-UTF-8 input encoding resolution and caller-buffered UTF-8 transcoding for `ogrep`.
+// Non-UTF-8 input encoding resolution and chunked streaming UTF-8 transcoding for `ogrep`.
 //
-// Uses `CathedralOS/Strings` (`{strings}/encodings/registry.omg` and `domains.omg`)
-// to detect BOM prefixes (`UTF-8`, `UTF-16LE`, `UTF-16BE`, `UTF-32LE`, `UTF-32BE`),
-// resolve all 44 WHATWG encoding labels, and transcode explicit or BOM-detected
-// inputs into caller-provided UTF-8 buffers with zero heap allocation and
-// `reaches none`.
+// Uses `CathedralOS/Strings` (`{strings}/encodings/stream.omg`, `registry.omg`,
+// and `domains.omg`) to detect BOM prefixes (`UTF-8`, `UTF-16LE`, `UTF-16BE`,
+// `UTF-32LE`, `UTF-32BE`), resolve all 44 WHATWG encoding labels, and stream-decode
+// explicit or BOM-detected inputs through `StreamDecoder` into bounded caller-provided
+// UTF-8 buffers with zero heap allocation and `reaches none`.
 //
 // Provenance: unit tests live in `test_encoding()` below, registered under
 // `test_encoding_suite` in `source/tests.omg`.
@@ -16,6 +16,7 @@ use {omega}/language/core/collections/slice.omg as slices;
 use {strings}/encodings/ascii.omg as strings_ascii;
 use {strings}/encodings/domains.omg as strings_domains;
 use {strings}/encodings/registry.omg as strings_registry;
+use {strings}/encodings/stream.omg as strings_stream;
 
 public data ParseEncodingResult [copy] {
     case Valid(encoding: |types|::InputEncoding);
@@ -26,6 +27,15 @@ public data ResolvedInput [copy] {
     encoding: |strings_domains|::EncodingId;
     bom_bytes: u64;
     needs_transcode: bool8;
+}
+
+public data InputStreamDecoder [copy] {
+    decoder: |strings_stream|::StreamDecoder;
+    encoding: |strings_domains|::EncodingId;
+    mode: |strings_domains|::TranscodeMode;
+    bom_bytes: u64;
+    needs_transcode: bool8;
+    had_replacements: bool8;
 }
 
 public data DecodeToUtf8Outcome [copy] {
@@ -221,21 +231,36 @@ public machine utf8_output_capacity_bound(
     }
 }
 
-machine map_transcode_result(
-    transcoded: |strings_domains|::TranscodeResult,
-    bom_bytes: u64
-) -> DecodeToUtf8Outcome
+public machine stream_decoder_start(
+    requested: |types|::InputEncoding,
+    mode: |strings_domains|::TranscodeMode,
+    initial_bytes: @[u8]
+) -> InputStreamDecoder
+    reaches none
+    ensures result.bom_bytes <= initial_bytes.length
+{
+    let resolved: ResolvedInput = resolve_input_encoding(requested, initial_bytes);
+    InputStreamDecoder {
+        decoder: |strings_stream|::decoder_new(resolved.encoding),
+        encoding: resolved.encoding,
+        mode: mode,
+        bom_bytes: resolved.bom_bytes,
+        needs_transcode: resolved.needs_transcode,
+        had_replacements: false
+    }
+}
+
+public machine stream_decode_chunk(
+    stream: @mutable InputStreamDecoder,
+    input: @[u8],
+    is_last: bool8,
+    output: @mutable [u8]
+) -> |strings_stream|::StreamStep
     reaches none
 {
-    transition transcoded {
-        |strings_domains|::TranscodeResult::Ok { written_length, had_replacements } ->
-            DecodeToUtf8Outcome::Transcoded {
-                written_length: written_length,
-                had_replacements: had_replacements
-            },
-        |strings_domains|::TranscodeResult::InvalidInput { byte_offset } -> DecodeToUtf8Outcome::InvalidInput { byte_offset: bom_bytes +| byte_offset },
-        |strings_domains|::TranscodeResult::BufferTooSmall -> DecodeToUtf8Outcome::BufferTooSmall
-    }
+    let step: |strings_stream|::StreamStep = |strings_stream|::decode_chunk(@mutable stream.decoder, input, is_last, stream.mode, output);
+    stream.had_replacements = stream.had_replacements || step.had_replacements;
+    step
 }
 
 public machine decode_to_utf8(
@@ -246,11 +271,22 @@ public machine decode_to_utf8(
 ) -> DecodeToUtf8Outcome
     reaches none
 {
-    let resolved: ResolvedInput = resolve_input_encoding(requested, raw_bytes);
-    let payload: @[u8] = @raw_bytes[resolved.bom_bytes..raw_bytes.length];
-    let outcome: DecodeToUtf8Outcome = match resolved.encoding in |strings_domains|::EncodingId::Utf8 {
-        true -> DecodeToUtf8Outcome::Passthrough { offset: resolved.bom_bytes },
-        false -> map_transcode_result(|strings_registry|::decode_to_utf8_by_encoding(resolved.encoding, payload, mode, utf8_buffer), resolved.bom_bytes)
+    mutable stream: InputStreamDecoder = stream_decoder_start(requested, mode, raw_bytes);
+    let payload: @[u8] = @raw_bytes[stream.bom_bytes..raw_bytes.length];
+    let outcome: DecodeToUtf8Outcome = match !stream.needs_transcode {
+        true -> DecodeToUtf8Outcome::Passthrough { offset: stream.bom_bytes },
+        false -> {
+            let step: |strings_stream|::StreamStep = stream_decode_chunk(@mutable stream, payload, true, utf8_buffer);
+            match step.status {
+                |strings_stream|::StreamStatus::InputEmpty ->
+                    DecodeToUtf8Outcome::Transcoded {
+                        written_length: step.bytes_written,
+                        had_replacements: stream.had_replacements
+                    },
+                |strings_stream|::StreamStatus::OutputFull -> DecodeToUtf8Outcome::BufferTooSmall,
+                |strings_stream|::StreamStatus::InvalidInput -> DecodeToUtf8Outcome::InvalidInput { byte_offset: stream.bom_bytes +| step.bytes_read }
+            }
+        }
     };
     outcome
 }
@@ -501,16 +537,29 @@ public machine test_encoding()
         }
     );
 
-    // 8. Negative Strict-mode cases: odd UTF-16, lone surrogate, undefined Win-1252, invalid Shift-JIS
+    // 8. WHATWG Windows-1252 C1 control pass-through + Strict-mode negative cases
+    //    (odd UTF-16, lone surrogate, unmapped Windows-1253 slot 0xAA, invalid Shift-JIS)
     let odd_utf16le: [u8; 3] = [0x41u8, 0x00u8, 0x42u8];
     check_encoding(decode_to_utf8(explicit_utf16le, |strings_domains|::TranscodeMode::Strict, @odd_utf16le[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
 
     let lone_surrogate_be: [u8; 4] = [0xD8u8, 0x00u8, 0x00u8, 0x41u8];
     check_encoding(decode_to_utf8(explicit_utf16be, |strings_domains|::TranscodeMode::Strict, @lone_surrogate_be[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
 
-    let undefined_win1252: [u8; 3] = [0x41u8, 0x81u8, 0x42u8];
+    // Per WHATWG Encoding Standard, windows-1252 maps 0x81 to C1 control U+0081 (C2 81).
+    let win1252_c1: [u8; 3] = [0x41u8, 0x81u8, 0x42u8];
+    let win1252_c1_expected: [u8; 4] = [0x41u8, 0xC2u8, 0x81u8, 0x42u8];
     check_encoding(
-        match decode_to_utf8(explicit_win1252, |strings_domains|::TranscodeMode::Strict, @undefined_win1252[..], @mutable utf8_output[..]) {
+        match decode_to_utf8(explicit_win1252, |strings_domains|::TranscodeMode::Strict, @win1252_c1[..], @mutable utf8_output[..]) {
+            DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
+                !had_replacements && written_length == 4u64 && |slices|::bytes_equal(@utf8_output[0u64..4u64], @win1252_c1_expected[..]),
+            _ -> false
+        }
+    );
+
+    let explicit_win1253: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Windows1253 };
+    let undefined_win1253: [u8; 3] = [0x41u8, 0xAAu8, 0x42u8];
+    check_encoding(
+        match decode_to_utf8(explicit_win1253, |strings_domains|::TranscodeMode::Strict, @undefined_win1253[..], @mutable utf8_output[..]) {
             DecodeToUtf8Outcome::InvalidInput { byte_offset } -> byte_offset == 1u64,
             _ -> false
         }
@@ -524,7 +573,7 @@ public machine test_encoding()
 
     // 9. Negative/recovery Lossy mode: replaces malformed input with U+FFFD and preserves surrounding text
     let replacement_utf8: [u8; 3] = [0xEFu8, 0xBFu8, 0xBDu8];
-    let lossy_len: u64 = match decode_to_utf8(explicit_win1252, |strings_domains|::TranscodeMode::Lossy, @undefined_win1252[..], @mutable utf8_output[..]) {
+    let lossy_len: u64 = match decode_to_utf8(explicit_win1253, |strings_domains|::TranscodeMode::Lossy, @undefined_win1253[..], @mutable utf8_output[..]) {
         DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
             match had_replacements && written_length <= 256u64 {
                 true -> written_length,
@@ -538,4 +587,232 @@ public machine test_encoding()
     // 10. Negative capacity case: caller buffer too small returns BufferTooSmall
     mutable tiny_buffer: [u8; 4];
     check_encoding(decode_to_utf8(explicit_sjis, |strings_domains|::TranscodeMode::Strict, @sjis_input[..], @mutable tiny_buffer[..]) in DecodeToUtf8Outcome::BufferTooSmall);
+
+    // 11. Chunked streaming decoding across arbitrary split boundaries (1-byte / 3-byte / 7-byte
+    //     input chunks and small bounded output buffers that trigger OutputFull + pending_out drain).
+    let explicit_iso2022jp: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Iso2022Jp };
+
+    // 11a. UTF-16LE with BOM + surrogate pair (U+1F600) split across 1-byte input chunks and 2-byte output chunks
+    let utf16le_surrogate_input: [u8; 16] = [
+        0xFFu8, 0xFEu8, 0x68u8, 0x00u8, 0x69u8, 0x00u8, 0xACu8, 0x20u8, 0x3Du8, 0xD8u8, 0x00u8, 0xDEu8, 0x0Du8, 0x00u8, 0x0Au8, 0x00u8
+    ];
+    let utf16_surrogate_expected: [u8; 11] = [
+        0x68u8, 0x69u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0x0Du8, 0x0Au8
+    ];
+    let stream_le_res: ChunkedTestResult = decode_chunked_for_test(
+        |types|::InputEncoding::Auto,
+        |strings_domains|::TranscodeMode::Strict,
+        @utf16le_surrogate_input[..],
+        1u64,
+        2u64,
+        @mutable utf8_output[..]
+    );
+    check_encoding(stream_le_res.ok && !stream_le_res.had_replacements && stream_le_res.written_length == 11u64 && stream_le_res.output_full_events > 0u64
+        && |slices|::bytes_equal(@utf8_output[0u64..11u64], @utf16_surrogate_expected[..]));
+
+    // 11b. UTF-16BE with BOM + surrogate pair split across 3-byte input chunks and 2-byte output chunks
+    let utf16be_surrogate_input: [u8; 16] = [
+        0xFEu8, 0xFFu8, 0x00u8, 0x68u8, 0x00u8, 0x69u8, 0x20u8, 0xACu8, 0xD8u8, 0x3Du8, 0xDEu8, 0x00u8, 0x00u8, 0x0Du8, 0x00u8, 0x0Au8
+    ];
+    let stream_be_res: ChunkedTestResult = decode_chunked_for_test(
+        |types|::InputEncoding::Auto,
+        |strings_domains|::TranscodeMode::Strict,
+        @utf16be_surrogate_input[..],
+        3u64,
+        2u64,
+        @mutable utf8_output[..]
+    );
+    check_encoding(stream_be_res.ok && !stream_be_res.had_replacements && stream_be_res.written_length == 11u64 && stream_be_res.output_full_events > 0u64
+        && |slices|::bytes_equal(@utf8_output[0u64..11u64], @utf16_surrogate_expected[..]));
+
+    // 11c. Shift-JIS ("title:ゼルダの伝説") split across 1-byte input chunks (2-byte output) and 7-byte input chunks (4-byte output)
+    let stream_sjis_res: ChunkedTestResult = decode_chunked_for_test(
+        explicit_sjis,
+        |strings_domains|::TranscodeMode::Strict,
+        @sjis_input[..],
+        1u64,
+        2u64,
+        @mutable utf8_output[..]
+    );
+    check_encoding(stream_sjis_res.ok && !stream_sjis_res.had_replacements && stream_sjis_res.written_length == 24u64 && stream_sjis_res.output_full_events > 0u64);
+    check_encoding(
+        match |literal|::find_literal(@utf8_output[0u64..24u64], @zelda_utf8[..], 0u64, false) {
+            |types|::FindOffsetResult::Found { offset } -> offset == 6u64,
+            |types|::FindOffsetResult::NotFound -> false
+        }
+    );
+    let stream_sjis_mid_res: ChunkedTestResult = decode_chunked_for_test(
+        explicit_sjis,
+        |strings_domains|::TranscodeMode::Strict,
+        @sjis_input[..],
+        7u64,
+        4u64,
+        @mutable utf8_output[..]
+    );
+    check_encoding(stream_sjis_mid_res.ok && !stream_sjis_mid_res.had_replacements && stream_sjis_mid_res.written_length == 24u64 && stream_sjis_mid_res.output_full_events > 0u64
+        && |slices|::bytes_equal(@utf8_output[6u64..24u64], @zelda_utf8[..]));
+
+    // 11d. GB18030 2-byte ("中文") + 4-byte (U+1F600 = 94 39 FC 36) split across 1-byte input chunks and 3-byte output chunks
+    let gb18030_mixed: [u8; 8] = [0xD6u8, 0xD0u8, 0xCEu8, 0xC4u8, 0x94u8, 0x39u8, 0xFCu8, 0x36u8];
+    let gb18030_mixed_expected: [u8; 10] = [
+        0xE4u8, 0xB8u8, 0xADu8, 0xE6u8, 0x96u8, 0x87u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8
+    ];
+    let stream_gb_res: ChunkedTestResult = decode_chunked_for_test(
+        explicit_gb18030,
+        |strings_domains|::TranscodeMode::Strict,
+        @gb18030_mixed[..],
+        1u64,
+        3u64,
+        @mutable utf8_output[..]
+    );
+    check_encoding(stream_gb_res.ok && !stream_gb_res.had_replacements && stream_gb_res.written_length == 10u64 && stream_gb_res.output_full_events > 0u64
+        && |slices|::bytes_equal(@utf8_output[0u64..10u64], @gb18030_mixed_expected[..]));
+
+    // 11e. ISO-2022-JP stateful escape sequence ("hi" + ESC $ B + 24 22 ("あ") + ESC ( B + "!") split 1 byte at a time
+    let iso2022jp_input: [u8; 11] = [
+        0x68u8, 0x69u8, 0x1Bu8, 0x24u8, 0x42u8, 0x24u8, 0x22u8, 0x1Bu8, 0x28u8, 0x42u8, 0x21u8
+    ];
+    let iso2022jp_expected: [u8; 6] = [0x68u8, 0x69u8, 0xE3u8, 0x81u8, 0x82u8, 0x21u8];
+    let stream_iso_res: ChunkedTestResult = decode_chunked_for_test(
+        explicit_iso2022jp,
+        |strings_domains|::TranscodeMode::Strict,
+        @iso2022jp_input[..],
+        1u64,
+        2u64,
+        @mutable utf8_output[..]
+    );
+    check_encoding(stream_iso_res.ok && !stream_iso_res.had_replacements && stream_iso_res.written_length == 6u64 && stream_iso_res.output_full_events > 0u64
+        && |slices|::bytes_equal(@utf8_output[0u64..6u64], @iso2022jp_expected[..]));
+
+    // 11f. Streaming Lossy vs Strict EOF flush on truncated trailing multi-byte sequence
+    let stream_trunc_lossy: ChunkedTestResult = decode_chunked_for_test(
+        explicit_sjis,
+        |strings_domains|::TranscodeMode::Lossy,
+        @truncated_sjis[..],
+        1u64,
+        4u64,
+        @mutable utf8_output[..]
+    );
+    check_encoding(stream_trunc_lossy.ok && stream_trunc_lossy.had_replacements && stream_trunc_lossy.written_length == 5u64 && utf8_output[0u64] == 0x41u8
+        && utf8_output[1u64] == 0x42u8 && |slices|::bytes_equal(@utf8_output[2u64..5u64], @replacement_utf8[..]));
+
+    let stream_trunc_strict: ChunkedTestResult = decode_chunked_for_test(
+        explicit_sjis,
+        |strings_domains|::TranscodeMode::Strict,
+        @truncated_sjis[..],
+        1u64,
+        4u64,
+        @mutable utf8_output[..]
+    );
+    check_encoding(!stream_trunc_strict.ok);
+}
+
+data ChunkedTestResult [copy] {
+    ok: bool8;
+    written_length: u64;
+    had_replacements: bool8;
+    output_full_events: u64;
+}
+
+machine decode_chunked_for_test(
+    requested: |types|::InputEncoding,
+    mode: |strings_domains|::TranscodeMode,
+    raw_bytes: @[u8],
+    input_chunk_size: u64,
+    output_chunk_size: u64,
+    destination: @mutable [u8]
+) -> ChunkedTestResult
+    requires input_chunk_size > 0u64 && output_chunk_size > 0u64 && output_chunk_size <= 16u64
+    terminates?
+    reaches none
+{
+    mutable stream: InputStreamDecoder = stream_decoder_start(requested, mode, raw_bytes);
+    mutable chunk_buf: [u8; 16];
+    let bom_bytes: u64 = stream.bom_bytes;
+    feed_chunks(@mutable stream, raw_bytes, bom_bytes, input_chunk_size, @mutable chunk_buf[0u64..output_chunk_size], destination, 0u64, 0u64)
+
+    machine feed_chunks(
+        stream: @mutable InputStreamDecoder,
+        raw_bytes: @[u8],
+        chunk_start: u64,
+        input_chunk_size: u64,
+        chunk_buf: @mutable [u8],
+        destination: @mutable [u8],
+        written: u64,
+        full_events: u64
+    ) -> ChunkedTestResult
+        requires chunk_start <= raw_bytes.length && input_chunk_size > 0u64 && chunk_buf.length > 0u64 && written <= destination.length
+        terminates?
+        reaches none
+    {
+        let remaining: u64 = raw_bytes.length - chunk_start;
+        let slice_len: u64 = match remaining <= input_chunk_size {
+            true -> remaining,
+            false -> input_chunk_size
+        };
+        let chunk_end: u64 = chunk_start + slice_len;
+        let is_last: bool8 = chunk_end == raw_bytes.length;
+        drain_one_chunk(stream, raw_bytes, chunk_start, chunk_end, is_last, input_chunk_size, chunk_buf, destination, written, full_events)
+    }
+
+    machine drain_one_chunk(
+        stream: @mutable InputStreamDecoder,
+        raw_bytes: @[u8],
+        cursor: u64,
+        chunk_end: u64,
+        is_last: bool8,
+        input_chunk_size: u64,
+        chunk_buf: @mutable [u8],
+        destination: @mutable [u8],
+        written: u64,
+        full_events: u64
+    ) -> ChunkedTestResult
+        requires cursor <= chunk_end && chunk_end <= raw_bytes.length && input_chunk_size > 0u64 && chunk_buf.length > 0u64 && written <= destination.length
+        terminates?
+        reaches none
+    {
+        let input_len: u64 = chunk_end - cursor;
+        let step: |strings_stream|::StreamStep = stream_decode_chunk(stream, @raw_bytes[cursor..chunk_end], is_last, chunk_buf);
+        let consumed: u64 = match step.bytes_read <= input_len {
+            true -> step.bytes_read,
+            false -> input_len
+        };
+        let produced: u64 = match step.bytes_written <= chunk_buf.length {
+            true -> step.bytes_written,
+            false -> chunk_buf.length
+        };
+        let copied_ok: bool8 = match produced == 0u64 {
+            true -> true,
+            false -> produced <= destination.length - written && |slices|::copy_bytes_range(@chunk_buf[0u64..produced], destination, 0u64, written, produced)
+        };
+        let next_cursor: u64 = cursor + consumed;
+        let next_written: u64 = match copied_ok {
+            true -> written + produced,
+            false -> written
+        };
+        transition {
+            !copied_ok -> ChunkedTestResult {
+                    ok: false,
+                    written_length: written,
+                    had_replacements: stream.had_replacements,
+                    output_full_events: full_events
+                },
+            step.status in |strings_stream|::StreamStatus::InvalidInput ->
+                ChunkedTestResult {
+                    ok: false,
+                    written_length: next_written,
+                    had_replacements: stream.had_replacements,
+                    output_full_events: full_events
+                },
+            step.status in |strings_stream|::StreamStatus::OutputFull ->
+                drain_one_chunk(stream, raw_bytes, next_cursor, chunk_end, is_last, input_chunk_size, chunk_buf, destination, next_written, full_events +| 1u64),
+            is_last -> ChunkedTestResult {
+                    ok: true,
+                    written_length: next_written,
+                    had_replacements: stream.had_replacements,
+                    output_full_events: full_events
+                },
+            _ -> feed_chunks(stream, raw_bytes, chunk_end, input_chunk_size, chunk_buf, destination, next_written, full_events)
+        }
+    }
 }

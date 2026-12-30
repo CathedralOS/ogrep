@@ -72,6 +72,7 @@ use {omega}/language/core/hardware/x86_64.omg as x86;
 use {omega}/language/core/numeric/integer.omg;
 use {omega}/language/core/process/process_exit.omg as proc_exit;
 use {strings}/encodings/domains.omg as strings_domains;
+use {strings}/encodings/stream.omg as strings_stream;
 use {system}/arguments/arguments.omg as args_svc;
 use {system}/console/console.omg;
 use {system}/console/terminal.omg;
@@ -91,6 +92,9 @@ const MULTILINE_CAP: u64 = 67108864u64;
 const READ_BUFFER_CAP: u64 = 8388608u64;
 const STDIN_BUFFER_CAP: u64 = 16777216u64;
 const STDOUT_BUFFER_CAP: u64 = 262144u64;
+const TRANSCODE_RAW_CHUNK_CAP: u64 = 65536u64;
+const TRANSCODE_UTF8_CHUNK_CAP: u64 = 262144u64;
+const TRANSCODE_SLICE_BUFFER_CAP: u64 = 1048576u64;
 const BINARY_CHECK_BYTES: u64 = 8192u64;
 
 data ArgvTable {
@@ -4365,6 +4369,260 @@ machine search_utf8_buffer(
     };
 }
 
+machine shift_left_bytes(
+    buffer: @mutable [u8],
+    source_offset: u64,
+    destination_offset: u64,
+    remaining: u64
+)
+    terminates by remaining
+    reaches none
+{
+    match remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length {
+        false -> {},
+        true -> {
+            buffer[destination_offset] = buffer[source_offset];
+        }
+    };
+    transition remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length {
+        false -> {},
+        true -> shift_left_bytes(buffer, source_offset + 1u64, destination_offset + 1u64, remaining - 1u64)
+    }
+}
+
+machine can_stream_line_search(
+    config: @|types|::SearchConfig,
+    matcher: @CompiledMatcher,
+    run_state: @RunState
+) -> bool8
+    reaches none
+{
+    let is_teddy: bool8 = (matcher.kind in MatcherKind::TeddyPureMulti) || (matcher.kind in MatcherKind::TeddyPrefiltered);
+    !run_state.detailed && !config.invert_match && config.context_before == 0u64 && config.context_after == 0u64 && (matcher.literal_len > 0u64
+        || is_teddy || (matcher.kind in MatcherKind::RegexDirect)) && !(config.output_mode in |types|::OutputMode::ListNonMatchingFiles)
+}
+
+machine stream_transcoded_slice(
+    content: @[u8],
+    path: @[u8],
+    config: @|types|::SearchConfig,
+    pattern: @[u8],
+    matcher: @mutable CompiledMatcher,
+    writer: @mutable |output|::OutputWriter,
+    output_buffer: @mutable [u8],
+    run_state: @mutable RunState
+)
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory
+{
+    match |pages|::allocate_bytes(TRANSCODE_SLICE_BUFFER_CAP) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> {
+            run_state.had_error = true;
+            match !config.suppress_errors {
+                true -> |output|::write_error_line("out of memory while transcoding input"),
+                false -> {}
+            };
+        },
+        |pages|::ZeroedAllocation::<u8>::Ready { storage as utf8_page } -> {
+            mutable decoded_page: |pages|::PageBuffer<u8> = move utf8_page;
+            let utf8_buffer: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable decoded_page);
+            mutable stream: |encoding|::InputStreamDecoder = |encoding|::stream_decoder_start(
+                config.input_encoding,
+                |strings_domains|::TranscodeMode::Lossy,
+                content
+            );
+            mutable state: FileContextState = FileContextState {
+                lines_matched: 0u64,
+                matches_found: 0u64,
+                last_printed_line: 0u64,
+                printed_any: false,
+                matched_any: false
+            };
+            let delimiter: u8 = delimiter_byte(config.null_delimited);
+            let start_offset: u64 = stream.bom_bytes;
+            let stream_ok: bool8 = transcode_slice_loop(
+                content,
+                start_offset,
+                @mutable stream,
+                utf8_buffer,
+                0u64,
+                1u64,
+                false,
+                delimiter,
+                path,
+                config,
+                pattern,
+                matcher,
+                writer,
+                output_buffer,
+                @mutable state
+            );
+            |pages|::release_plain::<u8>(move decoded_page);
+            match stream_ok {
+                true -> finalize_file_output(path, config, writer, output_buffer, @state, run_state),
+                false -> {
+                    run_state.had_error = true;
+                    match !config.suppress_errors {
+                        true -> |output|::write_error_line("failed to stream-decode input"),
+                        false -> {}
+                    };
+                }
+            };
+        }
+    };
+
+    machine transcode_slice_loop(
+        raw_bytes: @[u8],
+        raw_offset: u64,
+        stream: @mutable |encoding|::InputStreamDecoder,
+        utf8_buffer: @mutable [u8],
+        carry: u64,
+        base_line_number: u64,
+        binary_checked: bool8,
+        delimiter: u8,
+        path: @[u8],
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        matcher: @mutable CompiledMatcher,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        state: @mutable FileContextState
+    ) -> bool8
+        requires raw_offset <= raw_bytes.length && carry <= utf8_buffer.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (config.has_max_matches && state.lines_matched >= config.max_matches) || (state.matched_any && (config.quiet || (config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable result_ok: bool8 = true;
+        mutable next_raw_offset: u64 = raw_offset;
+        mutable next_carry: u64 = carry;
+        mutable next_base_line_number: u64 = base_line_number;
+        mutable next_binary_checked: bool8 = binary_checked;
+        match stop_early {
+            true -> {},
+            false -> {
+                match carry >= utf8_buffer.length {
+                    true -> {
+                        result_ok = false;
+                    },
+                    false -> {
+                        let remaining_room: u64 = utf8_buffer.length - carry;
+                        let input_length: u64 = raw_bytes.length - raw_offset;
+                        let output_capacity: u64 = min_u64(remaining_room, TRANSCODE_UTF8_CHUNK_CAP);
+                        let decode_end: u64 = carry + output_capacity;
+                        let step: |strings_stream|::StreamStep = |encoding|::stream_decode_chunk(
+                            stream,
+                            @raw_bytes[raw_offset..raw_bytes.length],
+                            true,
+                            @mutable utf8_buffer[carry..decode_end]
+                        );
+                        let consumed: u64 = min_u64(step.bytes_read, input_length);
+                        let produced: u64 = min_u64(step.bytes_written, output_capacity);
+                        next_raw_offset = raw_offset +| consumed;
+                        let filled: u64 = carry +| produced;
+                        let step_ok: bool8 = match step.status {
+                            |strings_stream|::StreamStatus::InputEmpty -> true,
+                            |strings_stream|::StreamStatus::OutputFull -> consumed > 0u64 || produced > 0u64,
+                            |strings_stream|::StreamStatus::InvalidInput -> false
+                        };
+                        let stream_done: bool8 = next_raw_offset == raw_bytes.length && (step.status in |strings_stream|::StreamStatus::InputEmpty);
+                        match {
+                            !step_ok || filled > utf8_buffer.length -> {
+                                result_ok = false;
+                            },
+                            filled == 0u64 -> {
+                                should_continue = !stream_done;
+                                next_carry = 0u64;
+                            },
+                            !binary_checked && is_binary_buffer(@utf8_buffer[0u64..filled], config) -> {},
+                            stream_done -> {
+                                _ = search_chunk(
+                                    @utf8_buffer[0u64..filled],
+                                    path,
+                                    config,
+                                    pattern,
+                                    matcher,
+                                    writer,
+                                    output_buffer,
+                                    state,
+                                    true,
+                                    base_line_number
+                                );
+                            },
+                            _ -> {
+                                next_binary_checked = true;
+                                let decoded_slice: @[u8] = @utf8_buffer[0u64..filled];
+                                let last_delimiter: |types|::FindOffsetResult = |literal|::find_byte_reverse(decoded_slice, delimiter, decoded_slice.length);
+                                match last_delimiter {
+                                    |types|::FindOffsetResult::Found { offset } -> {
+                                        let cut: u64 = offset +| 1u64;
+                                        match cut <= filled {
+                                            true -> {
+                                                let next_line: u64 = search_chunk(
+                                                    @utf8_buffer[0u64..cut],
+                                                    path,
+                                                    config,
+                                                    pattern,
+                                                    matcher,
+                                                    writer,
+                                                    output_buffer,
+                                                    state,
+                                                    true,
+                                                    base_line_number
+                                                );
+                                                let computed_carry: u64 = filled - cut;
+                                                match computed_carry > 0u64 {
+                                                    true -> shift_left_bytes(utf8_buffer, cut, 0u64, computed_carry),
+                                                    false -> {}
+                                                };
+                                                should_continue = true;
+                                                next_carry = computed_carry;
+                                                next_base_line_number = next_line;
+                                            },
+                                            false -> {
+                                                result_ok = false;
+                                            }
+                                        };
+                                    },
+                                    |types|::FindOffsetResult::NotFound -> {
+                                        should_continue = true;
+                                        next_carry = filled;
+                                        next_base_line_number = base_line_number;
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition {
+            !should_continue -> result_ok,
+            next_raw_offset > raw_bytes.length -> result_ok,
+            next_carry > utf8_buffer.length -> result_ok,
+            _ ->
+                transcode_slice_loop(
+                    raw_bytes,
+                    next_raw_offset,
+                    stream,
+                    utf8_buffer,
+                    next_carry,
+                    next_base_line_number,
+                    next_binary_checked,
+                    delimiter,
+                    path,
+                    config,
+                    pattern,
+                    matcher,
+                    writer,
+                    output_buffer,
+                    state
+                )
+        }
+    }
+}
+
 machine search_buffer(
     content: @[u8],
     path: @[u8],
@@ -4383,79 +4641,84 @@ machine search_buffer(
     match resolved.needs_transcode {
         false -> search_utf8_buffer(content, path, config, pattern, template, matcher, writer, output_buffer, run_state),
         true -> {
-            let utf8_capacity: u64 = |encoding|::utf8_output_capacity_bound(content.length);
-            match |pages|::allocate_bytes(utf8_capacity) {
-                |pages|::ZeroedAllocation::<u8>::Failed -> {
-                    run_state.had_error = true;
-                    match !config.suppress_errors {
-                        true -> |output|::write_error_line("out of memory while transcoding input"),
-                        false -> {}
-                    };
-                },
-                |pages|::ZeroedAllocation::<u8>::Ready { storage as utf8_page } -> {
-                    mutable decoded_page: |pages|::PageBuffer<u8> = move utf8_page;
-                    let decoded_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable decoded_page);
-                    let transcode_outcome: |encoding|::DecodeToUtf8Outcome = |encoding|::decode_to_utf8(
-                        config.input_encoding,
-                        |strings_domains|::TranscodeMode::Lossy,
-                        content,
-                        decoded_slice
-                    );
-                    match transcode_outcome {
-                        |encoding|::DecodeToUtf8Outcome::Transcoded { written_length, had_replacements as _ } -> {
-                            match written_length <= decoded_slice.length {
-                                true ->
-                                    search_utf8_buffer(
-                                        @decoded_slice[0u64..written_length],
-                                        path,
-                                        config,
-                                        pattern,
-                                        template,
-                                        matcher,
-                                        writer,
-                                        output_buffer,
-                                        run_state
-                                    ),
-                                false -> {
-                                    run_state.had_error = true;
-                                }
-                            };
-                        },
-                        |encoding|::DecodeToUtf8Outcome::Passthrough { offset } -> {
-                            match offset <= content.length {
-                                true ->
-                                    search_utf8_buffer(
-                                        @content[offset..content.length],
-                                        path,
-                                        config,
-                                        pattern,
-                                        template,
-                                        matcher,
-                                        writer,
-                                        output_buffer,
-                                        run_state
-                                    ),
-                                false -> {
-                                    run_state.had_error = true;
-                                }
-                            };
-                        },
-                        |encoding|::DecodeToUtf8Outcome::InvalidInput { byte_offset as _ } -> {
+            match can_stream_line_search(config, matcher, run_state) {
+                true -> stream_transcoded_slice(content, path, config, pattern, matcher, writer, output_buffer, run_state),
+                false -> {
+                    let utf8_capacity: u64 = |encoding|::utf8_output_capacity_bound(content.length);
+                    match |pages|::allocate_bytes(utf8_capacity) {
+                        |pages|::ZeroedAllocation::<u8>::Failed -> {
                             run_state.had_error = true;
                             match !config.suppress_errors {
-                                true -> |output|::write_error_line("invalid input byte sequence for encoding"),
+                                true -> |output|::write_error_line("out of memory while transcoding input"),
                                 false -> {}
                             };
                         },
-                        |encoding|::DecodeToUtf8Outcome::BufferTooSmall -> {
-                            run_state.had_error = true;
-                            match !config.suppress_errors {
-                                true -> |output|::write_error_line("transcode buffer exceeded capacity"),
-                                false -> {}
+                        |pages|::ZeroedAllocation::<u8>::Ready { storage as utf8_page } -> {
+                            mutable decoded_page: |pages|::PageBuffer<u8> = move utf8_page;
+                            let decoded_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable decoded_page);
+                            let transcode_outcome: |encoding|::DecodeToUtf8Outcome = |encoding|::decode_to_utf8(
+                                config.input_encoding,
+                                |strings_domains|::TranscodeMode::Lossy,
+                                content,
+                                decoded_slice
+                            );
+                            match transcode_outcome {
+                                |encoding|::DecodeToUtf8Outcome::Transcoded { written_length, had_replacements as _ } -> {
+                                    match written_length <= decoded_slice.length {
+                                        true ->
+                                            search_utf8_buffer(
+                                                @decoded_slice[0u64..written_length],
+                                                path,
+                                                config,
+                                                pattern,
+                                                template,
+                                                matcher,
+                                                writer,
+                                                output_buffer,
+                                                run_state
+                                            ),
+                                        false -> {
+                                            run_state.had_error = true;
+                                        }
+                                    };
+                                },
+                                |encoding|::DecodeToUtf8Outcome::Passthrough { offset } -> {
+                                    match offset <= content.length {
+                                        true ->
+                                            search_utf8_buffer(
+                                                @content[offset..content.length],
+                                                path,
+                                                config,
+                                                pattern,
+                                                template,
+                                                matcher,
+                                                writer,
+                                                output_buffer,
+                                                run_state
+                                            ),
+                                        false -> {
+                                            run_state.had_error = true;
+                                        }
+                                    };
+                                },
+                                |encoding|::DecodeToUtf8Outcome::InvalidInput { byte_offset as _ } -> {
+                                    run_state.had_error = true;
+                                    match !config.suppress_errors {
+                                        true -> |output|::write_error_line("invalid input byte sequence for encoding"),
+                                        false -> {}
+                                    };
+                                },
+                                |encoding|::DecodeToUtf8Outcome::BufferTooSmall -> {
+                                    run_state.had_error = true;
+                                    match !config.suppress_errors {
+                                        true -> |output|::write_error_line("transcode buffer exceeded capacity"),
+                                        false -> {}
+                                    };
+                                }
                             };
+                            |pages|::release_plain::<u8>(move decoded_page);
                         }
                     };
-                    |pages|::release_plain::<u8>(move decoded_page);
                 }
             };
         }
@@ -4949,25 +5212,322 @@ machine stream_file(
                 )
         }
     }
+}
 
-    machine shift_left_bytes(
-        buffer: @mutable [u8],
-        source_offset: u64,
-        destination_offset: u64,
-        remaining: u64
-    )
-        terminates by remaining
-        reaches none
+data InitialRawRead [copy] {
+    filled: u64;
+    eof: bool8;
+    ok: bool8;
+}
+
+machine stream_transcoded_file(
+    handle: @mutable |fast_io|::FastFileHandle,
+    path: @[u8],
+    utf8_buffer: @mutable [u8],
+    config: @|types|::SearchConfig,
+    pattern: @[u8],
+    matcher: @mutable CompiledMatcher,
+    writer: @mutable |output|::OutputWriter,
+    output_buffer: @mutable [u8],
+    run_state: @mutable RunState
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead
+{
+    match |pages|::allocate_bytes(TRANSCODE_RAW_CHUNK_CAP) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> {
+            run_state.had_error = true;
+            match !config.suppress_errors {
+                true -> |output|::write_error_line("out of memory while transcoding input"),
+                false -> {}
+            };
+        },
+        |pages|::ZeroedAllocation::<u8>::Ready { storage as raw_page } -> {
+            mutable raw_buffer_page: |pages|::PageBuffer<u8> = move raw_page;
+            let raw_buffer: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable raw_buffer_page);
+            let initial: InitialRawRead = blocks? read_initial_raw(handle, raw_buffer, 0u64);
+            mutable state: FileContextState = FileContextState {
+                lines_matched: 0u64,
+                matches_found: 0u64,
+                last_printed_line: 0u64,
+                printed_any: false,
+                matched_any: false
+            };
+            let stream_ok: bool8 = match !initial.ok {
+                true -> false,
+                false -> {
+                    let initial_filled: u64 = min_u64(initial.filled, raw_buffer.length);
+                    mutable stream: |encoding|::InputStreamDecoder = |encoding|::stream_decoder_start(
+                        config.input_encoding,
+                        |strings_domains|::TranscodeMode::Lossy,
+                        @raw_buffer[0u64..initial_filled]
+                    );
+                    let start_offset: u64 = stream.bom_bytes;
+                    let delimiter: u8 = delimiter_byte(config.null_delimited);
+                    blocks? transcode_file_loop(
+                        handle,
+                        path,
+                        raw_buffer,
+                        start_offset,
+                        initial_filled,
+                        initial.eof,
+                        @mutable stream,
+                        utf8_buffer,
+                        0u64,
+                        1u64,
+                        false,
+                        delimiter,
+                        config,
+                        pattern,
+                        matcher,
+                        writer,
+                        output_buffer,
+                        @mutable state
+                    )
+                }
+            };
+            |pages|::release_plain::<u8>(move raw_buffer_page);
+            match stream_ok {
+                true -> finalize_file_output(path, config, writer, output_buffer, @state, run_state),
+                false -> {
+                    run_state.had_error = true;
+                }
+            };
+        }
+    };
+
+    machine read_initial_raw(
+        handle: @mutable |fast_io|::FastFileHandle,
+        raw_buffer: @mutable [u8],
+        filled: u64
+    ) -> InitialRawRead
+        requires filled <= raw_buffer.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead
     {
-        match remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length {
+        let need_more: bool8 = filled < 4u64 && filled < raw_buffer.length;
+        mutable should_continue: bool8 = false;
+        mutable next_filled: u64 = filled;
+        mutable result_value: InitialRawRead = InitialRawRead { filled: filled, eof: false, ok: true };
+        match need_more {
             false -> {},
             true -> {
-                buffer[destination_offset] = buffer[source_offset];
+                match blocks? |fast_io|::PlatformFastIo::fast_read_chunk_nt(handle, @mutable raw_buffer[filled..raw_buffer.length]) {
+                    |fs|::IoResult::Error { kind as _ } -> {
+                        result_value = InitialRawRead { filled: filled, eof: false, ok: false };
+                    },
+                    |fs|::IoResult::Ok { count } -> {
+                        match count == 0u64 {
+                            true -> {
+                                result_value = InitialRawRead { filled: filled, eof: true, ok: true };
+                            },
+                            false -> {
+                                next_filled = min_u64(filled +| count, raw_buffer.length);
+                                result_value = InitialRawRead { filled: next_filled, eof: false, ok: true };
+                                should_continue = next_filled < 4u64 && next_filled < raw_buffer.length;
+                            }
+                        };
+                    }
+                };
             }
         };
-        transition remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length {
-            false -> {},
-            true -> shift_left_bytes(buffer, source_offset + 1u64, destination_offset + 1u64, remaining - 1u64)
+        transition {
+            !should_continue -> result_value,
+            next_filled > raw_buffer.length -> result_value,
+            _ -> blocks? read_initial_raw(handle, raw_buffer, next_filled)
+        }
+    }
+
+    machine transcode_file_loop(
+        handle: @mutable |fast_io|::FastFileHandle,
+        path: @[u8],
+        raw_buffer: @mutable [u8],
+        raw_offset: u64,
+        raw_filled: u64,
+        eof: bool8,
+        stream: @mutable |encoding|::InputStreamDecoder,
+        utf8_buffer: @mutable [u8],
+        carry: u64,
+        base_line_number: u64,
+        binary_checked: bool8,
+        delimiter: u8,
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        matcher: @mutable CompiledMatcher,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        state: @mutable FileContextState
+    ) -> bool8
+        requires raw_offset <= raw_filled && raw_filled <= raw_buffer.length && carry <= utf8_buffer.length
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead
+    {
+        let stop_early: bool8 = (config.has_max_matches && state.lines_matched >= config.max_matches) || (state.matched_any && (config.quiet || (config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable result_ok: bool8 = true;
+        mutable active_raw_offset: u64 = raw_offset;
+        mutable active_raw_filled: u64 = raw_filled;
+        mutable active_eof: bool8 = eof;
+        mutable next_carry: u64 = carry;
+        mutable next_base_line_number: u64 = base_line_number;
+        mutable next_binary_checked: bool8 = binary_checked;
+        match stop_early {
+            true -> {},
+            false -> {
+                mutable refill_ok: bool8 = true;
+                match active_raw_offset == active_raw_filled && !active_eof {
+                    false -> {},
+                    true -> {
+                        match blocks? |fast_io|::PlatformFastIo::fast_read_chunk_nt(handle, raw_buffer) {
+                            |fs|::IoResult::Error { kind as _ } -> {
+                                refill_ok = false;
+                            },
+                            |fs|::IoResult::Ok { count } -> {
+                                active_raw_offset = 0u64;
+                                match count == 0u64 {
+                                    true -> {
+                                        active_raw_filled = 0u64;
+                                        active_eof = true;
+                                    },
+                                    false -> {
+                                        active_raw_filled = min_u64(count, raw_buffer.length);
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+                match {
+                    !refill_ok -> {
+                        result_ok = false;
+                    },
+                    carry >= utf8_buffer.length -> {
+                        // Never search a partial record as a complete line.
+                        result_ok = false;
+                    },
+                    active_raw_offset > active_raw_filled || active_raw_filled > raw_buffer.length -> {
+                        result_ok = false;
+                    },
+                    _ -> {
+                        let remaining_room: u64 = utf8_buffer.length - carry;
+                        let input_length: u64 = active_raw_filled - active_raw_offset;
+                        let output_capacity: u64 = min_u64(remaining_room, TRANSCODE_UTF8_CHUNK_CAP);
+                        let decode_end: u64 = carry + output_capacity;
+                        let step: |strings_stream|::StreamStep = |encoding|::stream_decode_chunk(
+                            stream,
+                            @raw_buffer[active_raw_offset..active_raw_filled],
+                            active_eof,
+                            @mutable utf8_buffer[carry..decode_end]
+                        );
+                        let consumed: u64 = min_u64(step.bytes_read, input_length);
+                        let produced: u64 = min_u64(step.bytes_written, output_capacity);
+                        active_raw_offset = active_raw_offset +| consumed;
+                        let filled: u64 = carry +| produced;
+                        let step_ok: bool8 = match step.status {
+                            |strings_stream|::StreamStatus::InputEmpty -> true,
+                            |strings_stream|::StreamStatus::OutputFull -> consumed > 0u64 || produced > 0u64,
+                            |strings_stream|::StreamStatus::InvalidInput -> false
+                        };
+                        let stream_done: bool8 = active_eof && active_raw_offset == active_raw_filled && (step.status in |strings_stream|::StreamStatus::InputEmpty);
+                        match {
+                            !step_ok || filled > utf8_buffer.length -> {
+                                result_ok = false;
+                            },
+                            filled == 0u64 -> {
+                                should_continue = !stream_done;
+                                next_carry = 0u64;
+                            },
+                            !binary_checked && is_binary_buffer(@utf8_buffer[0u64..filled], config) -> {},
+                            stream_done -> {
+                                _ = search_chunk(
+                                    @utf8_buffer[0u64..filled],
+                                    path,
+                                    config,
+                                    pattern,
+                                    matcher,
+                                    writer,
+                                    output_buffer,
+                                    state,
+                                    true,
+                                    base_line_number
+                                );
+                            },
+                            _ -> {
+                                next_binary_checked = true;
+                                let decoded_slice: @[u8] = @utf8_buffer[0u64..filled];
+                                let last_delimiter: |types|::FindOffsetResult = |literal|::find_byte_reverse(decoded_slice, delimiter, decoded_slice.length);
+                                match last_delimiter {
+                                    |types|::FindOffsetResult::Found { offset } -> {
+                                        let cut: u64 = offset +| 1u64;
+                                        match cut <= filled {
+                                            true -> {
+                                                let next_line: u64 = search_chunk(
+                                                    @utf8_buffer[0u64..cut],
+                                                    path,
+                                                    config,
+                                                    pattern,
+                                                    matcher,
+                                                    writer,
+                                                    output_buffer,
+                                                    state,
+                                                    true,
+                                                    base_line_number
+                                                );
+                                                let computed_carry: u64 = filled - cut;
+                                                match computed_carry > 0u64 {
+                                                    true -> shift_left_bytes(utf8_buffer, cut, 0u64, computed_carry),
+                                                    false -> {}
+                                                };
+                                                should_continue = true;
+                                                next_carry = computed_carry;
+                                                next_base_line_number = next_line;
+                                            },
+                                            false -> {
+                                                result_ok = false;
+                                            }
+                                        };
+                                    },
+                                    |types|::FindOffsetResult::NotFound -> {
+                                        should_continue = true;
+                                        next_carry = filled;
+                                        next_base_line_number = base_line_number;
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition {
+            !should_continue -> result_ok,
+            active_raw_offset > active_raw_filled -> result_ok,
+            active_raw_filled > raw_buffer.length -> result_ok,
+            next_carry > utf8_buffer.length -> result_ok,
+            _ ->
+                blocks? transcode_file_loop(
+                    handle,
+                    path,
+                    raw_buffer,
+                    active_raw_offset,
+                    active_raw_filled,
+                    active_eof,
+                    stream,
+                    utf8_buffer,
+                    next_carry,
+                    next_base_line_number,
+                    next_binary_checked,
+                    delimiter,
+                    config,
+                    pattern,
+                    matcher,
+                    writer,
+                    output_buffer,
+                    state
+                )
         }
     }
 }
@@ -5001,9 +5561,8 @@ machine search_one_file(
             // With no shared prefix the empty literal selects every line for
             // regex verification. The scan advances by record, not hit length.
             let explicit_transcode: bool8 = |encoding|::requires_explicit_transcode(config.input_encoding);
-            let is_teddy: bool8 = (matcher.kind in MatcherKind::TeddyPureMulti) || (matcher.kind in MatcherKind::TeddyPrefiltered);
-            let can_stream: bool8 = !explicit_transcode && !run_state.detailed && !config.invert_match && config.context_before == 0u64 && config.context_after == 0u64
-                && (matcher.literal_len > 0u64 || is_teddy || (matcher.kind in MatcherKind::RegexDirect)) && !(config.output_mode in |types|::OutputMode::ListNonMatchingFiles);
+            let can_stream_search: bool8 = can_stream_line_search(config, matcher, run_state);
+            let can_stream: bool8 = !explicit_transcode && can_stream_search;
             mutable fast_handle: |fast_io|::FastFileHandle = blocks? |fast_io|::PlatformFastIo::fast_open_file_read(path);
             match fast_handle.valid {
                 true -> {
@@ -5013,6 +5572,10 @@ machine search_one_file(
                         false -> 0i64
                     };
                     match {
+                        can_stream_search && explicit_transcode -> {
+                            blocks? stream_transcoded_file(@mutable fast_handle, path, read_buffer, config, pattern, matcher, writer, output_buffer, run_state);
+                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
+                        },
                         file_size >= (|parallel_file|::CHUNK_MIN_FILE_BYTES as i64) -> {
                             _ = |output|::flush_buffer(@mutable writer.buffer_pos, output_buffer);
                             let literal_length: u64 = min_u64(matcher.literal_len, 64u64);
@@ -5056,6 +5619,7 @@ machine search_one_file(
                                     };
                                 },
                                 false -> {
+                                    _ = blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable fast_handle, 0i64);
                                     let needs_transcode: bool8 = blocks? stream_file(
                                         @mutable fast_handle,
                                         path,
@@ -5069,19 +5633,35 @@ machine search_one_file(
                                     );
                                     match needs_transcode {
                                         true -> {
-                                            let read_result: |fs|::IoResult = blocks? |walker|::read_file(path, read_buffer);
-                                            blocks? search_read_buffer(
-                                                read_result,
-                                                path,
-                                                read_buffer,
-                                                config,
-                                                pattern,
-                                                template,
-                                                matcher,
-                                                writer,
-                                                output_buffer,
-                                                run_state
-                                            );
+                                            match blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable fast_handle, 0i64) {
+                                                true ->
+                                                    blocks? stream_transcoded_file(
+                                                        @mutable fast_handle,
+                                                        path,
+                                                        read_buffer,
+                                                        config,
+                                                        pattern,
+                                                        matcher,
+                                                        writer,
+                                                        output_buffer,
+                                                        run_state
+                                                    ),
+                                                false -> {
+                                                    let read_result: |fs|::IoResult = blocks? |walker|::read_file(path, read_buffer);
+                                                    blocks? search_read_buffer(
+                                                        read_result,
+                                                        path,
+                                                        read_buffer,
+                                                        config,
+                                                        pattern,
+                                                        template,
+                                                        matcher,
+                                                        writer,
+                                                        output_buffer,
+                                                        run_state
+                                                    );
+                                                }
+                                            };
                                         },
                                         false -> {}
                                     };
@@ -5101,24 +5681,44 @@ machine search_one_file(
                                 output_buffer,
                                 run_state
                             );
-                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
                             match needs_transcode {
                                 true -> {
-                                    let read_result: |fs|::IoResult = blocks? |walker|::read_file(path, read_buffer);
-                                    blocks? search_read_buffer(
-                                        read_result,
-                                        path,
-                                        read_buffer,
-                                        config,
-                                        pattern,
-                                        template,
-                                        matcher,
-                                        writer,
-                                        output_buffer,
-                                        run_state
-                                    );
+                                    match blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable fast_handle, 0i64) {
+                                        true -> {
+                                            blocks? stream_transcoded_file(
+                                                @mutable fast_handle,
+                                                path,
+                                                read_buffer,
+                                                config,
+                                                pattern,
+                                                matcher,
+                                                writer,
+                                                output_buffer,
+                                                run_state
+                                            );
+                                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
+                                        },
+                                        false -> {
+                                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
+                                            let read_result: |fs|::IoResult = blocks? |walker|::read_file(path, read_buffer);
+                                            blocks? search_read_buffer(
+                                                read_result,
+                                                path,
+                                                read_buffer,
+                                                config,
+                                                pattern,
+                                                template,
+                                                matcher,
+                                                writer,
+                                                output_buffer,
+                                                run_state
+                                            );
+                                        }
+                                    };
                                 },
-                                false -> {}
+                                false -> {
+                                    blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
+                                }
                             };
                         },
                         _ -> {
