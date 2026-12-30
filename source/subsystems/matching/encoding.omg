@@ -1,10 +1,10 @@
 // Non-UTF-8 input encoding resolution and caller-buffered UTF-8 transcoding for `ogrep`.
 //
-// Uses `CathedralOS/Strings` (`{strings}/encodings/*`) to detect BOM prefixes
-// (`UTF-8`, `UTF-16LE`, `UTF-16BE`, `UTF-32LE`, `UTF-32BE`) and transcode
-// explicit or BOM-detected `Utf16Le`, `Utf16Be`, `Windows1252`, `Latin1`, and
-// `ShiftJis` inputs into caller-provided UTF-8 buffers with zero heap allocation
-// and `reaches none`.
+// Uses `CathedralOS/Strings` (`{strings}/encodings/registry.omg` and `domains.omg`)
+// to detect BOM prefixes (`UTF-8`, `UTF-16LE`, `UTF-16BE`, `UTF-32LE`, `UTF-32BE`),
+// resolve all 44 WHATWG encoding labels, and transcode explicit or BOM-detected
+// inputs into caller-provided UTF-8 buffers with zero heap allocation and
+// `reaches none`.
 //
 // Provenance: unit tests live in `test_encoding()` below, registered under
 // `test_encoding_suite` in `source/tests.omg`.
@@ -13,23 +13,17 @@ use source/foundation/types.omg;
 use source/subsystems/matching/literal.omg;
 use source/subsystems/matching/regex.omg;
 use {omega}/language/core/collections/slice.omg as slices;
+use {strings}/encodings/ascii.omg as strings_ascii;
 use {strings}/encodings/domains.omg as strings_domains;
-use {strings}/encodings/latin1.omg as strings_latin1;
-use {strings}/encodings/shift_jis.omg as strings_shift_jis;
-use {strings}/encodings/utf16.omg as strings_utf16;
-use {strings}/encodings/windows1252.omg as strings_windows1252;
+use {strings}/encodings/registry.omg as strings_registry;
 
-public data ResolvedEncoding [copy] {
-    case Utf8;
-    case Utf16Le;
-    case Utf16Be;
-    case Windows1252;
-    case Latin1;
-    case ShiftJis;
+public data ParseEncodingResult [copy] {
+    case Valid(encoding: |types|::InputEncoding);
+    case Unknown;
 }
 
 public data ResolvedInput [copy] {
-    encoding: ResolvedEncoding;
+    encoding: |strings_domains|::EncodingId;
     bom_bytes: u64;
     needs_transcode: bool8;
 }
@@ -41,6 +35,48 @@ public data DecodeToUtf8Outcome [copy] {
     case BufferTooSmall;
 }
 
+// Parse `--encoding NAME`: handles `auto`, preserves `ogrep`'s historical shorthand
+// aliases (including strict ISO-8859-1 for `latin1`/`latin-1`/`iso-8859-1`), and
+// delegates all other labels to `{strings}/encodings/registry.omg` (44 WHATWG encodings).
+public machine parse_encoding_name(
+    value: @[u8]
+) -> ParseEncodingResult
+    reaches none
+{
+    let resolved: ParseEncodingResult = match {
+        |strings_ascii|::ascii_equal_ignore_case(value, "auto") -> ParseEncodingResult::Valid { encoding: |types|::InputEncoding::Auto },
+        |strings_ascii|::ascii_equal_ignore_case(value, "utf16le") ->
+            ParseEncodingResult::Valid {
+                encoding: |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Utf16Le }
+            },
+        |strings_ascii|::ascii_equal_ignore_case(value, "utf16be") ->
+            ParseEncodingResult::Valid {
+                encoding: |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Utf16Be }
+            },
+        |strings_ascii|::ascii_equal_ignore_case(value, "windows1252") ->
+            ParseEncodingResult::Valid {
+                encoding: |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Windows1252 }
+            },
+        |strings_ascii|::ascii_equal_ignore_case(value, "latin1") || |strings_ascii|::ascii_equal_ignore_case(value, "latin-1") || |strings_ascii|::ascii_equal_ignore_case(value, "iso-8859-1") ->
+            ParseEncodingResult::Valid {
+                encoding: |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Latin1 }
+            },
+        |strings_ascii|::ascii_equal_ignore_case(value, "shiftjis") ->
+            ParseEncodingResult::Valid {
+                encoding: |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::ShiftJis }
+            },
+        _ ->
+            match |strings_registry|::encoding_for_label(value) {
+                |strings_registry|::EncodingLookup::Found { encoding } ->
+                    ParseEncodingResult::Valid {
+                        encoding: |types|::InputEncoding::Explicit { encoding: encoding }
+                    },
+                |strings_registry|::EncodingLookup::Unknown -> ParseEncodingResult::Unknown
+            }
+    };
+    resolved
+}
+
 public machine requires_explicit_transcode(
     requested: |types|::InputEncoding
 ) -> bool8
@@ -48,12 +84,7 @@ public machine requires_explicit_transcode(
 {
     transition requested {
         |types|::InputEncoding::Auto -> false,
-        |types|::InputEncoding::Utf8 -> false,
-        |types|::InputEncoding::Utf16Le -> true,
-        |types|::InputEncoding::Utf16Be -> true,
-        |types|::InputEncoding::Windows1252 -> true,
-        |types|::InputEncoding::Latin1 -> true,
-        |types|::InputEncoding::ShiftJis -> true
+        |types|::InputEncoding::Explicit { encoding } -> !(encoding in |strings_domains|::EncodingId::Utf8)
     }
 }
 
@@ -86,86 +117,98 @@ public machine resolve_input_encoding(
             match detected.kind {
                 |strings_domains|::BomKind::Utf16Le ->
                     ResolvedInput {
-                        encoding: ResolvedEncoding::Utf16Le,
+                        encoding: |strings_domains|::EncodingId::Utf16Le,
                         bom_bytes: detected.byte_length,
                         needs_transcode: true
                     },
                 |strings_domains|::BomKind::Utf16Be ->
                     ResolvedInput {
-                        encoding: ResolvedEncoding::Utf16Be,
+                        encoding: |strings_domains|::EncodingId::Utf16Be,
                         bom_bytes: detected.byte_length,
                         needs_transcode: true
                     },
                 |strings_domains|::BomKind::Utf8 -> ResolvedInput {
-                        encoding: ResolvedEncoding::Utf8,
+                        encoding: |strings_domains|::EncodingId::Utf8,
                         bom_bytes: 0u64,
                         needs_transcode: false
                     },
                 |strings_domains|::BomKind::Utf32Le -> ResolvedInput {
-                        encoding: ResolvedEncoding::Utf8,
+                        encoding: |strings_domains|::EncodingId::Utf8,
                         bom_bytes: 0u64,
                         needs_transcode: false
                     },
                 |strings_domains|::BomKind::Utf32Be -> ResolvedInput {
-                        encoding: ResolvedEncoding::Utf8,
+                        encoding: |strings_domains|::EncodingId::Utf8,
                         bom_bytes: 0u64,
                         needs_transcode: false
                     },
                 |strings_domains|::BomKind::None -> ResolvedInput {
-                        encoding: ResolvedEncoding::Utf8,
+                        encoding: |strings_domains|::EncodingId::Utf8,
                         bom_bytes: 0u64,
                         needs_transcode: false
                     }
             },
-        |types|::InputEncoding::Utf8 -> ResolvedInput {
-                encoding: ResolvedEncoding::Utf8,
-                bom_bytes: 0u64,
-                needs_transcode: false
-            },
-        |types|::InputEncoding::Utf16Le -> {
-            let bom_length: u64 = match detected.kind in |strings_domains|::BomKind::Utf16Le {
-                true -> detected.byte_length,
-                false -> 0u64
-            };
-            ResolvedInput {
-                encoding: ResolvedEncoding::Utf16Le,
-                bom_bytes: bom_length,
-                needs_transcode: true
-            }
-        },
-        |types|::InputEncoding::Utf16Be -> {
-            let bom_length: u64 = match detected.kind in |strings_domains|::BomKind::Utf16Be {
-                true -> detected.byte_length,
-                false -> 0u64
-            };
-            ResolvedInput {
-                encoding: ResolvedEncoding::Utf16Be,
-                bom_bytes: bom_length,
-                needs_transcode: true
-            }
-        },
-        |types|::InputEncoding::Windows1252 -> ResolvedInput {
-                encoding: ResolvedEncoding::Windows1252,
-                bom_bytes: 0u64,
-                needs_transcode: true
-            },
-        |types|::InputEncoding::Latin1 -> ResolvedInput {
-                encoding: ResolvedEncoding::Latin1,
-                bom_bytes: 0u64,
-                needs_transcode: true
-            },
-        |types|::InputEncoding::ShiftJis -> ResolvedInput {
-                encoding: ResolvedEncoding::ShiftJis,
-                bom_bytes: 0u64,
-                needs_transcode: true
+        |types|::InputEncoding::Explicit { encoding } ->
+            match encoding {
+                |strings_domains|::EncodingId::Utf8 -> ResolvedInput {
+                        encoding: |strings_domains|::EncodingId::Utf8,
+                        bom_bytes: 0u64,
+                        needs_transcode: false
+                    },
+                |strings_domains|::EncodingId::Utf16Le -> {
+                    let bom_length: u64 = match detected.kind in |strings_domains|::BomKind::Utf16Le {
+                        true -> detected.byte_length,
+                        false -> 0u64
+                    };
+                    ResolvedInput {
+                        encoding: |strings_domains|::EncodingId::Utf16Le,
+                        bom_bytes: bom_length,
+                        needs_transcode: true
+                    }
+                },
+                |strings_domains|::EncodingId::Utf16Be -> {
+                    let bom_length: u64 = match detected.kind in |strings_domains|::BomKind::Utf16Be {
+                        true -> detected.byte_length,
+                        false -> 0u64
+                    };
+                    ResolvedInput {
+                        encoding: |strings_domains|::EncodingId::Utf16Be,
+                        bom_bytes: bom_length,
+                        needs_transcode: true
+                    }
+                },
+                |strings_domains|::EncodingId::Utf32Le -> {
+                    let bom_length: u64 = match detected.kind in |strings_domains|::BomKind::Utf32Le {
+                        true -> detected.byte_length,
+                        false -> 0u64
+                    };
+                    ResolvedInput {
+                        encoding: |strings_domains|::EncodingId::Utf32Le,
+                        bom_bytes: bom_length,
+                        needs_transcode: true
+                    }
+                },
+                |strings_domains|::EncodingId::Utf32Be -> {
+                    let bom_length: u64 = match detected.kind in |strings_domains|::BomKind::Utf32Be {
+                        true -> detected.byte_length,
+                        false -> 0u64
+                    };
+                    ResolvedInput {
+                        encoding: |strings_domains|::EncodingId::Utf32Be,
+                        bom_bytes: bom_length,
+                        needs_transcode: true
+                    }
+                },
+                _ -> ResolvedInput { encoding: encoding, bom_bytes: 0u64, needs_transcode: true }
             }
     };
     resolved
 }
 
 // Every supported non-UTF-8 encoding expands at most 3 UTF-8 bytes per input byte
-// (Windows-1252 0x80 -> U+20AC is 3 B; Shift-JIS half-width Katakana 1 B -> 3 B;
-// UTF-16 BMP 2 B -> 3 B; UTF-16 surrogate pair 4 B -> 4 B; U+FFFD replacement is 3 B).
+// (single-byte BMP 1 B -> at most 3 B; Shift-JIS half-width Katakana 1 B -> 3 B;
+// UTF-16 BMP 2 B -> 3 B; UTF-16 surrogate pair 4 B -> 4 B; UTF-32 4 B -> at most 4 B;
+// U+FFFD replacement is 3 B per invalid byte).
 public machine utf8_output_capacity_bound(
     input_length: u64
 ) -> u64
@@ -205,13 +248,9 @@ public machine decode_to_utf8(
 {
     let resolved: ResolvedInput = resolve_input_encoding(requested, raw_bytes);
     let payload: @[u8] = @raw_bytes[resolved.bom_bytes..raw_bytes.length];
-    let outcome: DecodeToUtf8Outcome = match resolved.encoding {
-        ResolvedEncoding::Utf8 -> DecodeToUtf8Outcome::Passthrough { offset: resolved.bom_bytes },
-        ResolvedEncoding::Utf16Le -> map_transcode_result(|strings_utf16|::utf16_le_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes),
-        ResolvedEncoding::Utf16Be -> map_transcode_result(|strings_utf16|::utf16_be_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes),
-        ResolvedEncoding::Windows1252 -> map_transcode_result(|strings_windows1252|::windows1252_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes),
-        ResolvedEncoding::Latin1 -> map_transcode_result(|strings_latin1|::latin1_to_utf8(payload, utf8_buffer), resolved.bom_bytes),
-        ResolvedEncoding::ShiftJis -> map_transcode_result(|strings_shift_jis|::shift_jis_to_utf8(payload, mode, utf8_buffer), resolved.bom_bytes)
+    let outcome: DecodeToUtf8Outcome = match resolved.encoding in |strings_domains|::EncodingId::Utf8 {
+        true -> DecodeToUtf8Outcome::Passthrough { offset: resolved.bom_bytes },
+        false -> map_transcode_result(|strings_registry|::decode_to_utf8_by_encoding(resolved.encoding, payload, mode, utf8_buffer), resolved.bom_bytes)
     };
     outcome
 }
@@ -251,15 +290,26 @@ public machine test_encoding()
     check_encoding(!has_transcodable_bom(@plain_ascii[..]));
 
     let resolved_le: ResolvedInput = resolve_input_encoding(|types|::InputEncoding::Auto, @utf16le_bom_hello[..]);
-    check_encoding((resolved_le.encoding in ResolvedEncoding::Utf16Le) && resolved_le.bom_bytes == 2u64 && resolved_le.needs_transcode);
+    check_encoding((resolved_le.encoding in |strings_domains|::EncodingId::Utf16Le) && resolved_le.bom_bytes == 2u64 && resolved_le.needs_transcode);
 
     let resolved_be: ResolvedInput = resolve_input_encoding(|types|::InputEncoding::Auto, @utf16be_bom_hello[..]);
-    check_encoding((resolved_be.encoding in ResolvedEncoding::Utf16Be) && resolved_be.bom_bytes == 2u64 && resolved_be.needs_transcode);
+    check_encoding((resolved_be.encoding in |strings_domains|::EncodingId::Utf16Be) && resolved_be.bom_bytes == 2u64 && resolved_be.needs_transcode);
 
     let resolved_plain: ResolvedInput = resolve_input_encoding(|types|::InputEncoding::Auto, @plain_ascii[..]);
-    check_encoding((resolved_plain.encoding in ResolvedEncoding::Utf8) && resolved_plain.bom_bytes == 0u64 && !resolved_plain.needs_transcode);
+    check_encoding((resolved_plain.encoding in |strings_domains|::EncodingId::Utf8) && resolved_plain.bom_bytes == 0u64 && !resolved_plain.needs_transcode);
 
     // Passthrough for UTF-8 (both Auto and explicit Utf8)
+    let explicit_utf8: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Utf8 };
+    let explicit_utf16le: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Utf16Le };
+    let explicit_utf16be: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Utf16Be };
+    let explicit_utf32le: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Utf32Le };
+    let explicit_win1252: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Windows1252 };
+    let explicit_latin1: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Latin1 };
+    let explicit_sjis: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::ShiftJis };
+    let explicit_koi8r: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Koi8R };
+    let explicit_eucjp: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::EucJp };
+    let explicit_gb18030: |types|::InputEncoding = |types|::InputEncoding::Explicit { encoding: |strings_domains|::EncodingId::Gb18030 };
+
     check_encoding(
         match decode_to_utf8(|types|::InputEncoding::Auto, |strings_domains|::TranscodeMode::Strict, @plain_ascii[..], @mutable utf8_output[..]) {
             DecodeToUtf8Outcome::Passthrough { offset } -> offset == 0u64,
@@ -267,7 +317,7 @@ public machine test_encoding()
         }
     );
     check_encoding(
-        match decode_to_utf8(|types|::InputEncoding::Utf8, |strings_domains|::TranscodeMode::Strict, @plain_ascii[..], @mutable utf8_output[..]) {
+        match decode_to_utf8(explicit_utf8, |strings_domains|::TranscodeMode::Strict, @plain_ascii[..], @mutable utf8_output[..]) {
             DecodeToUtf8Outcome::Passthrough { offset } -> offset == 0u64,
             _ -> false
         }
@@ -302,12 +352,7 @@ public machine test_encoding()
 
     // Explicit UTF-16LE without BOM
     check_encoding(
-        match decode_to_utf8(
-                |types|::InputEncoding::Utf16Le,
-                |strings_domains|::TranscodeMode::Strict,
-                @utf16le_bom_hello[2u64..16u64],
-                @mutable utf8_output[..]
-            ) {
+        match decode_to_utf8(explicit_utf16le, |strings_domains|::TranscodeMode::Strict, @utf16le_bom_hello[2u64..16u64], @mutable utf8_output[..]) {
             DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
                 !had_replacements && written_length == 9u64 && |slices|::bytes_equal(@utf8_output[0u64..9u64], @expected_hello_euro[..]),
             _ -> false
@@ -323,12 +368,7 @@ public machine test_encoding()
         }
     );
     check_encoding(
-        match decode_to_utf8(
-                |types|::InputEncoding::Utf16Be,
-                |strings_domains|::TranscodeMode::Strict,
-                @utf16be_bom_hello[2u64..16u64],
-                @mutable utf8_output[..]
-            ) {
+        match decode_to_utf8(explicit_utf16be, |strings_domains|::TranscodeMode::Strict, @utf16be_bom_hello[2u64..16u64], @mutable utf8_output[..]) {
             DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
                 !had_replacements && written_length == 9u64 && |slices|::bytes_equal(@utf8_output[0u64..9u64], @expected_hello_euro[..]),
             _ -> false
@@ -338,12 +378,7 @@ public machine test_encoding()
     // 4. Positive Windows-1252: "café €5" (0xE9 -> é, 0x80 -> €)
     let win1252_input: [u8; 7] = [0x63u8, 0x61u8, 0x66u8, 0xE9u8, 0x20u8, 0x80u8, 0x35u8];
     let cafe_utf8: [u8; 5] = [0x63u8, 0x61u8, 0x66u8, 0xC3u8, 0xA9u8];
-    let win_len: u64 = match decode_to_utf8(
-            |types|::InputEncoding::Windows1252,
-            |strings_domains|::TranscodeMode::Strict,
-            @win1252_input[..],
-            @mutable utf8_output[..]
-        ) {
+    let win_len: u64 = match decode_to_utf8(explicit_win1252, |strings_domains|::TranscodeMode::Strict, @win1252_input[..], @mutable utf8_output[..]) {
         DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
             match !had_replacements && written_length <= 256u64 {
                 true -> written_length,
@@ -369,12 +404,7 @@ public machine test_encoding()
     // 5. Positive Latin-1: 0xE9 -> é, 0xFC -> ü, and 0x80 maps to U+0080 (NOT Euro)
     let latin1_input: [u8; 6] = [0x63u8, 0x61u8, 0x66u8, 0xE9u8, 0x80u8, 0xFCu8];
     let u_umlaut_utf8: [u8; 2] = [0xC3u8, 0xBCu8];
-    let latin_len: u64 = match decode_to_utf8(
-            |types|::InputEncoding::Latin1,
-            |strings_domains|::TranscodeMode::Strict,
-            @latin1_input[..],
-            @mutable utf8_output[..]
-        ) {
+    let latin_len: u64 = match decode_to_utf8(explicit_latin1, |strings_domains|::TranscodeMode::Strict, @latin1_input[..], @mutable utf8_output[..]) {
         DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
             match !had_replacements && written_length <= 256u64 {
                 true -> written_length,
@@ -400,12 +430,7 @@ public machine test_encoding()
     let zelda_utf8: [u8; 18] = [
         0xE3u8, 0x82u8, 0xBCu8, 0xE3u8, 0x83u8, 0xABu8, 0xE3u8, 0x83u8, 0x80u8, 0xE3u8, 0x81u8, 0xAEu8, 0xE4u8, 0xBCu8, 0x9Du8, 0xE8u8, 0xAAu8, 0xACu8
     ];
-    let sjis_len: u64 = match decode_to_utf8(
-            |types|::InputEncoding::ShiftJis,
-            |strings_domains|::TranscodeMode::Strict,
-            @sjis_input[..],
-            @mutable utf8_output[..]
-        ) {
+    let sjis_len: u64 = match decode_to_utf8(explicit_sjis, |strings_domains|::TranscodeMode::Strict, @sjis_input[..], @mutable utf8_output[..]) {
         DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
             match !had_replacements && written_length <= 256u64 {
                 true -> written_length,
@@ -431,35 +456,75 @@ public machine test_encoding()
         }
     );
 
-    // 7. Negative Strict-mode cases: odd UTF-16, lone surrogate, undefined Win-1252, invalid Shift-JIS
+    // 7. Expanded WHATWG encodings via registry dispatch: KOI8-R, EUC-JP, GB18030, and UTF-32LE with BOM
+    let koi8r_privet: [u8; 6] = [0xF0u8, 0xD2u8, 0xC9u8, 0xD7u8, 0xC5u8, 0xD4u8];
+    let utf8_privet: [u8; 12] = [
+        0xD0u8, 0x9Fu8, 0xD1u8, 0x80u8, 0xD0u8, 0xB8u8, 0xD0u8, 0xB2u8, 0xD0u8, 0xB5u8, 0xD1u8, 0x82u8
+    ];
+    check_encoding(
+        match decode_to_utf8(explicit_koi8r, |strings_domains|::TranscodeMode::Strict, @koi8r_privet[..], @mutable utf8_output[..]) {
+            DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
+                !had_replacements && written_length == 12u64 && |slices|::bytes_equal(@utf8_output[0u64..12u64], @utf8_privet[..]),
+            _ -> false
+        }
+    );
+
+    let eucjp_input: [u8; 6] = [0x68u8, 0x69u8, 0xA4u8, 0xA2u8, 0xA4u8, 0xA4u8];
+    let eucjp_expected: [u8; 8] = [0x68u8, 0x69u8, 0xE3u8, 0x81u8, 0x82u8, 0xE3u8, 0x81u8, 0x84u8];
+    check_encoding(
+        match decode_to_utf8(explicit_eucjp, |strings_domains|::TranscodeMode::Strict, @eucjp_input[..], @mutable utf8_output[..]) {
+            DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
+                !had_replacements && written_length == 8u64 && |slices|::bytes_equal(@utf8_output[0u64..8u64], @eucjp_expected[..]),
+            _ -> false
+        }
+    );
+
+    let gb18030_input: [u8; 4] = [0xD6u8, 0xD0u8, 0xCEu8, 0xC4u8];
+    let gb18030_expected: [u8; 6] = [0xE4u8, 0xB8u8, 0xADu8, 0xE6u8, 0x96u8, 0x87u8];
+    check_encoding(
+        match decode_to_utf8(explicit_gb18030, |strings_domains|::TranscodeMode::Strict, @gb18030_input[..], @mutable utf8_output[..]) {
+            DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
+                !had_replacements && written_length == 6u64 && |slices|::bytes_equal(@utf8_output[0u64..6u64], @gb18030_expected[..]),
+            _ -> false
+        }
+    );
+
+    let utf32le_bom_input: [u8; 16] = [
+        0xFFu8, 0xFEu8, 0x00u8, 0x00u8, 0x41u8, 0x00u8, 0x00u8, 0x00u8, 0xACu8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0xF6u8, 0x01u8, 0x00u8
+    ];
+    let utf32le_expected: [u8; 8] = [0x41u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8];
+    check_encoding(
+        match decode_to_utf8(explicit_utf32le, |strings_domains|::TranscodeMode::Strict, @utf32le_bom_input[..], @mutable utf8_output[..]) {
+            DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
+                !had_replacements && written_length == 8u64 && |slices|::bytes_equal(@utf8_output[0u64..8u64], @utf32le_expected[..]),
+            _ -> false
+        }
+    );
+
+    // 8. Negative Strict-mode cases: odd UTF-16, lone surrogate, undefined Win-1252, invalid Shift-JIS
     let odd_utf16le: [u8; 3] = [0x41u8, 0x00u8, 0x42u8];
-    check_encoding(decode_to_utf8(|types|::InputEncoding::Utf16Le, |strings_domains|::TranscodeMode::Strict, @odd_utf16le[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
+    check_encoding(decode_to_utf8(explicit_utf16le, |strings_domains|::TranscodeMode::Strict, @odd_utf16le[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
 
     let lone_surrogate_be: [u8; 4] = [0xD8u8, 0x00u8, 0x00u8, 0x41u8];
-    check_encoding(decode_to_utf8(|types|::InputEncoding::Utf16Be, |strings_domains|::TranscodeMode::Strict, @lone_surrogate_be[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
+    check_encoding(decode_to_utf8(explicit_utf16be, |strings_domains|::TranscodeMode::Strict, @lone_surrogate_be[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
 
     let undefined_win1252: [u8; 3] = [0x41u8, 0x81u8, 0x42u8];
     check_encoding(
-        match decode_to_utf8(|types|::InputEncoding::Windows1252, |strings_domains|::TranscodeMode::Strict, @undefined_win1252[..], @mutable utf8_output[..]) {
+        match decode_to_utf8(explicit_win1252, |strings_domains|::TranscodeMode::Strict, @undefined_win1252[..], @mutable utf8_output[..]) {
             DecodeToUtf8Outcome::InvalidInput { byte_offset } -> byte_offset == 1u64,
             _ -> false
         }
     );
 
     let truncated_sjis: [u8; 3] = [0x41u8, 0x42u8, 0x81u8];
-    check_encoding(decode_to_utf8(|types|::InputEncoding::ShiftJis, |strings_domains|::TranscodeMode::Strict, @truncated_sjis[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
+    check_encoding(decode_to_utf8(explicit_sjis, |strings_domains|::TranscodeMode::Strict, @truncated_sjis[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
 
-    let invalid_sjis_lead: [u8; 2] = [0x80u8, 0x41u8];
-    check_encoding(decode_to_utf8(|types|::InputEncoding::ShiftJis, |strings_domains|::TranscodeMode::Strict, @invalid_sjis_lead[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
+    let invalid_sjis_lead: [u8; 2] = [0xA0u8, 0x41u8];
+    check_encoding(decode_to_utf8(explicit_sjis, |strings_domains|::TranscodeMode::Strict, @invalid_sjis_lead[..], @mutable utf8_output[..]) in DecodeToUtf8Outcome::InvalidInput);
 
-    // 8. Negative/recovery Lossy mode: replaces malformed input with U+FFFD and preserves surrounding text
+    // 9. Negative/recovery Lossy mode: replaces malformed input with U+FFFD and preserves surrounding text
     let replacement_utf8: [u8; 3] = [0xEFu8, 0xBFu8, 0xBDu8];
-    let lossy_len: u64 = match decode_to_utf8(
-            |types|::InputEncoding::Windows1252,
-            |strings_domains|::TranscodeMode::Lossy,
-            @undefined_win1252[..],
-            @mutable utf8_output[..]
-        ) {
+    let lossy_len: u64 = match decode_to_utf8(explicit_win1252, |strings_domains|::TranscodeMode::Lossy, @undefined_win1252[..], @mutable utf8_output[..]) {
         DecodeToUtf8Outcome::Transcoded { written_length, had_replacements } ->
             match had_replacements && written_length <= 256u64 {
                 true -> written_length,
@@ -470,7 +535,7 @@ public machine test_encoding()
     check_encoding(lossy_len == 5u64 && utf8_output[0u64] == 0x41u8 && utf8_output[4u64] == 0x42u8);
     check_encoding(|slices|::bytes_equal(@utf8_output[1u64..4u64], @replacement_utf8[..]));
 
-    // 9. Negative capacity case: caller buffer too small returns BufferTooSmall
+    // 10. Negative capacity case: caller buffer too small returns BufferTooSmall
     mutable tiny_buffer: [u8; 4];
-    check_encoding(decode_to_utf8(|types|::InputEncoding::ShiftJis, |strings_domains|::TranscodeMode::Strict, @sjis_input[..], @mutable tiny_buffer[..]) in DecodeToUtf8Outcome::BufferTooSmall);
+    check_encoding(decode_to_utf8(explicit_sjis, |strings_domains|::TranscodeMode::Strict, @sjis_input[..], @mutable tiny_buffer[..]) in DecodeToUtf8Outcome::BufferTooSmall);
 }

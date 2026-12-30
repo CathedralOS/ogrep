@@ -4,9 +4,10 @@
 // @Volatile[ 2026-12-27]: Flag names, value syntax, `usage_text`, and flag
 // precedence/rejection rules must stay in sync with `tools/oracle.py` and `README.md`.
 use source/foundation/types.omg;
+use source/subsystems/matching/encoding.omg;
 use source/subsystems/traversal/glob.omg;
 use {omega}/language/core/collections/slice.omg;
-use {strings}/encodings/ascii.omg as strings_ascii;
+use {strings}/encodings/domains.omg as strings_domains;
 use {strings}/operations/integer.omg as strings_integer;
 
 public machine version_text(
@@ -20,7 +21,7 @@ public machine usage_text(
 ) -> @[u8]
     reaches none
 {
-    "Usage: ogrep [OPTIONS] PATTERN [PATH ...]\n       ogrep [OPTIONS] --pattern PATTERN ... [PATH ...]\n       ogrep [OPTIONS] --pattern-file PATH ... [PATH ...]\n       ogrep --list-files [OPTIONS] [PATH ...]\n       ogrep --list-types\n\nExplicit full-word flags only (single-letter flags are rejected).\nPass values as --flag VALUE or --flag=VALUE. Use -- to stop parsing options.\n\nPattern matching:\n  --pattern PATTERN           Search for PATTERN (repeatable)\n  --pattern-file PATH         Read one pattern per line from PATH (repeatable)\n  --literal                   Treat patterns as literal text instead of regex\n  --ignore-case               Ignore ASCII case\n  --case-sensitive            Match case exactly (default)\n  --smart-case                Ignore case unless any pattern contains uppercase A-Z\n  --invert-match              Select lines that do not match\n  --whole-word                Match whole words only\n  --whole-line                Match entire lines only\n  --unicode                   Enable Unicode-aware regex matching (default)\n  --no-unicode                Disable Unicode-aware regex matching (ASCII byte mode)\n  --multiline                 Allow matches to span lines\n  --dot-matches-newline       Let . match newline, also across lines\n\nOutput formatting:\n  --show-line-numbers         Show 1-based line numbers\n  --hide-line-numbers         Hide line numbers\n  --show-columns              Show 1-based byte columns (implies line numbers unless hidden)\n  --show-byte-offset          Show 0-based byte offsets of lines or individual matches\n  --show-paths                Show file paths before matches\n  --hide-paths                Hide file paths\n  --heading                   Group results under each file path (default on terminals)\n  --no-heading                Show paths on individual records when enabled\n  --count-lines               Print the count of matching lines per file\n  --count-matches             Print the total count of individual matches per file\n  --list-matching-files       Print only paths of files with at least one match\n  --list-non-matching-files   Print only paths of files with no matches\n  --list-files                List searchable file paths without searching\n  --only-matches              Print only the matched substring of each match\n  --replace TEMPLATE          Replace matches in output ($0, ${0}, $&, $$)\n  --json                      Emit newline-delimited JSON search events\n  --stats                     Print search totals\n  --passthrough               Include non-matching lines in output\n  --context-after NUM         Show NUM lines after each match\n  --context-before NUM        Show NUM lines before each match\n  --context NUM               Show NUM lines before and after each match\n  --max-matches NUM           Stop searching each file after NUM matching lines\n  --quiet                     Suppress output and exit immediately on first match\n  --color MODE                Color output: never, always, or auto\n\nInput and traversal:\n  --stdin                     Read input from standard input\n  --include-hidden            Include hidden files and directories\n  --glob PATTERN              Include matching paths, or exclude with ! (repeatable)\n  --exclude-glob PATTERN      Exclude matching paths (repeatable)\n  --glob-case-insensitive PATTERN\n                              Apply a case-insensitive glob (repeatable, ! excludes)\n  --type NAME                 Include a built-in file type (repeatable)\n  --exclude-type NAME         Exclude a built-in file type (repeatable)\n  --list-types                List built-in file types and their globs\n  --no-ignore-vcs             Skip .gitignore rules only\n  --no-ignore                 Skip .gitignore, .ignore and .rgignore rules\n  --follow-symlinks           Follow symbolic links during traversal\n  --sort-paths                Search files in path order\n  --max-depth NUM             Limit directory traversal depth\n  --threads NUM               Use NUM worker threads (0 selects automatically)\n  --binary-as-text            Search binary files and print matches as text\n  --binary-detect             Search binary files and stop on first match\n  --null-delimited            Use NUL (0x00) instead of newline to delimit records\n  --encoding NAME             Decode input as auto, utf-8, utf-16le, utf-16be, windows-1252, latin1, or shift-jis\n  --suppress-errors           Suppress file and directory error messages\n\nGeneral:\n  --                          Treat remaining arguments as positional\n  --help                      Show this help message\n  --version                   Show version information\n"
+    "Usage: ogrep [OPTIONS] PATTERN [PATH ...]\n       ogrep [OPTIONS] --pattern PATTERN ... [PATH ...]\n       ogrep [OPTIONS] --pattern-file PATH ... [PATH ...]\n       ogrep --list-files [OPTIONS] [PATH ...]\n       ogrep --list-types\n\nExplicit full-word flags only (single-letter flags are rejected).\nPass values as --flag VALUE or --flag=VALUE. Use -- to stop parsing options.\n\nPattern matching:\n  --pattern PATTERN           Search for PATTERN (repeatable)\n  --pattern-file PATH         Read one pattern per line from PATH (repeatable)\n  --literal                   Treat patterns as literal text instead of regex\n  --ignore-case               Ignore ASCII case\n  --case-sensitive            Match case exactly (default)\n  --smart-case                Ignore case unless any pattern contains uppercase A-Z\n  --invert-match              Select lines that do not match\n  --whole-word                Match whole words only\n  --whole-line                Match entire lines only\n  --unicode                   Enable Unicode-aware regex matching (default)\n  --no-unicode                Disable Unicode-aware regex matching (ASCII byte mode)\n  --multiline                 Allow matches to span lines\n  --dot-matches-newline       Let . match newline, also across lines\n\nOutput formatting:\n  --show-line-numbers         Show 1-based line numbers\n  --hide-line-numbers         Hide line numbers\n  --show-columns              Show 1-based byte columns (implies line numbers unless hidden)\n  --show-byte-offset          Show 0-based byte offsets of lines or individual matches\n  --show-paths                Show file paths before matches\n  --hide-paths                Hide file paths\n  --heading                   Group results under each file path (default on terminals)\n  --no-heading                Show paths on individual records when enabled\n  --count-lines               Print the count of matching lines per file\n  --count-matches             Print the total count of individual matches per file\n  --list-matching-files       Print only paths of files with at least one match\n  --list-non-matching-files   Print only paths of files with no matches\n  --list-files                List searchable file paths without searching\n  --only-matches              Print only the matched substring of each match\n  --replace TEMPLATE          Replace matches in output ($0, ${0}, $&, $$)\n  --json                      Emit newline-delimited JSON search events\n  --stats                     Print search totals\n  --passthrough               Include non-matching lines in output\n  --context-after NUM         Show NUM lines after each match\n  --context-before NUM        Show NUM lines before each match\n  --context NUM               Show NUM lines before and after each match\n  --max-matches NUM           Stop searching each file after NUM matching lines\n  --quiet                     Suppress output and exit immediately on first match\n  --color MODE                Color output: never, always, or auto\n\nInput and traversal:\n  --stdin                     Read input from standard input\n  --include-hidden            Include hidden files and directories\n  --glob PATTERN              Include matching paths, or exclude with ! (repeatable)\n  --exclude-glob PATTERN      Exclude matching paths (repeatable)\n  --glob-case-insensitive PATTERN\n                              Apply a case-insensitive glob (repeatable, ! excludes)\n  --type NAME                 Include a built-in file type (repeatable)\n  --exclude-type NAME         Exclude a built-in file type (repeatable)\n  --list-types                List built-in file types and their globs\n  --no-ignore-vcs             Skip .gitignore rules only\n  --no-ignore                 Skip .gitignore, .ignore and .rgignore rules\n  --follow-symlinks           Follow symbolic links during traversal\n  --sort-paths                Search files in path order\n  --max-depth NUM             Limit directory traversal depth\n  --threads NUM               Use NUM worker threads (0 selects automatically)\n  --binary-as-text            Search binary files and print matches as text\n  --binary-detect             Search binary files and stop on first match\n  --null-delimited            Use NUL (0x00) instead of newline to delimit records\n  --encoding NAME             Decode input using auto or any WHATWG encoding label (utf-8, utf-16le, windows-1252, shift-jis, koi8-r, euc-jp, gb18030, ...)\n  --suppress-errors           Suppress file and directory error messages\n\nGeneral:\n  --                          Treat remaining arguments as positional\n  --help                      Show this help message\n  --version                   Show version information\n"
 }
 
 public machine is_version_flag(
@@ -591,29 +592,11 @@ machine take_value(
     )
         reaches none
     {
-        match {
-            |strings_ascii|::ascii_equal_ignore_case(value, "auto") -> {
-                state.outcome.config.input_encoding = |types|::InputEncoding::Auto;
+        match |encoding|::parse_encoding_name(value) {
+            |encoding|::ParseEncodingResult::Valid { encoding as parsed_encoding } -> {
+                state.outcome.config.input_encoding = parsed_encoding;
             },
-            |strings_ascii|::ascii_equal_ignore_case(value, "utf-8") || |strings_ascii|::ascii_equal_ignore_case(value, "utf8") -> {
-                state.outcome.config.input_encoding = |types|::InputEncoding::Utf8;
-            },
-            |strings_ascii|::ascii_equal_ignore_case(value, "utf-16le") || |strings_ascii|::ascii_equal_ignore_case(value, "utf16le") -> {
-                state.outcome.config.input_encoding = |types|::InputEncoding::Utf16Le;
-            },
-            |strings_ascii|::ascii_equal_ignore_case(value, "utf-16be") || |strings_ascii|::ascii_equal_ignore_case(value, "utf16be") -> {
-                state.outcome.config.input_encoding = |types|::InputEncoding::Utf16Be;
-            },
-            |strings_ascii|::ascii_equal_ignore_case(value, "windows-1252") || |strings_ascii|::ascii_equal_ignore_case(value, "windows1252") || |strings_ascii|::ascii_equal_ignore_case(value, "cp1252") -> {
-                state.outcome.config.input_encoding = |types|::InputEncoding::Windows1252;
-            },
-            |strings_ascii|::ascii_equal_ignore_case(value, "latin1") || |strings_ascii|::ascii_equal_ignore_case(value, "latin-1") || |strings_ascii|::ascii_equal_ignore_case(value, "iso-8859-1") -> {
-                state.outcome.config.input_encoding = |types|::InputEncoding::Latin1;
-            },
-            |strings_ascii|::ascii_equal_ignore_case(value, "shift-jis") || |strings_ascii|::ascii_equal_ignore_case(value, "shift_jis") || |strings_ascii|::ascii_equal_ignore_case(value, "shiftjis") || |strings_ascii|::ascii_equal_ignore_case(value, "sjis") -> {
-                state.outcome.config.input_encoding = |types|::InputEncoding::ShiftJis;
-            },
-            _ -> invalid(state)
+            |encoding|::ParseEncodingResult::Unknown -> invalid(state)
         };
     }
 
@@ -1117,26 +1100,75 @@ public machine test_cli()
     expect_invalid("--context=18446744073709551616");
     expect_invalid("--max-depth=99999999999999999999999");
 
-    // --encoding accepts auto, utf-8, utf-16le, utf-16be, windows-1252, latin1, and shift-jis (case-insensitive).
+    // --encoding accepts auto and all 44 WHATWG encodings + legacy aliases (case-insensitive).
     state = new_arguments();
     parse_argument_step(@mutable state, 1u64, "--encoding=UTF-16LE");
     parse_argument_step(@mutable state, 2u64, "pattern");
     parsed = finish_arguments(@state);
-    check_cli((parsed.action in |types|::CliAction::Search) && (parsed.config.input_encoding in |types|::InputEncoding::Utf16Le));
+    check_cli(
+        (parsed.action in |types|::CliAction::Search) && match parsed.config.input_encoding {
+            |types|::InputEncoding::Explicit { encoding } -> encoding in |strings_domains|::EncodingId::Utf16Le,
+            _ -> false
+        }
+    );
     parse_argument_step(@mutable state, 3u64, "--encoding");
     parse_argument_step(@mutable state, 4u64, "shift-jis");
     parsed = finish_arguments(@state);
-    check_cli((parsed.action in |types|::CliAction::Search) && (parsed.config.input_encoding in |types|::InputEncoding::ShiftJis));
+    check_cli(
+        (parsed.action in |types|::CliAction::Search) && match parsed.config.input_encoding {
+            |types|::InputEncoding::Explicit { encoding } -> encoding in |strings_domains|::EncodingId::ShiftJis,
+            _ -> false
+        }
+    );
     parse_argument_step(@mutable state, 5u64, "--encoding=windows-1252");
     parsed = finish_arguments(@state);
-    check_cli((parsed.action in |types|::CliAction::Search) && (parsed.config.input_encoding in |types|::InputEncoding::Windows1252));
+    check_cli(
+        (parsed.action in |types|::CliAction::Search) && match parsed.config.input_encoding {
+            |types|::InputEncoding::Explicit { encoding } -> encoding in |strings_domains|::EncodingId::Windows1252,
+            _ -> false
+        }
+    );
     parse_argument_step(@mutable state, 6u64, "--encoding=latin1");
     parsed = finish_arguments(@state);
-    check_cli((parsed.action in |types|::CliAction::Search) && (parsed.config.input_encoding in |types|::InputEncoding::Latin1));
+    check_cli(
+        (parsed.action in |types|::CliAction::Search) && match parsed.config.input_encoding {
+            |types|::InputEncoding::Explicit { encoding } -> encoding in |strings_domains|::EncodingId::Latin1,
+            _ -> false
+        }
+    );
     parse_argument_step(@mutable state, 7u64, "--encoding=utf-16be");
     parsed = finish_arguments(@state);
-    check_cli((parsed.action in |types|::CliAction::Search) && (parsed.config.input_encoding in |types|::InputEncoding::Utf16Be));
-    parse_argument_step(@mutable state, 8u64, "--encoding=auto");
+    check_cli(
+        (parsed.action in |types|::CliAction::Search) && match parsed.config.input_encoding {
+            |types|::InputEncoding::Explicit { encoding } -> encoding in |strings_domains|::EncodingId::Utf16Be,
+            _ -> false
+        }
+    );
+    parse_argument_step(@mutable state, 8u64, "--encoding=koi8-r");
+    parsed = finish_arguments(@state);
+    check_cli(
+        (parsed.action in |types|::CliAction::Search) && match parsed.config.input_encoding {
+            |types|::InputEncoding::Explicit { encoding } -> encoding in |strings_domains|::EncodingId::Koi8R,
+            _ -> false
+        }
+    );
+    parse_argument_step(@mutable state, 9u64, "--encoding=gb18030");
+    parsed = finish_arguments(@state);
+    check_cli(
+        (parsed.action in |types|::CliAction::Search) && match parsed.config.input_encoding {
+            |types|::InputEncoding::Explicit { encoding } -> encoding in |strings_domains|::EncodingId::Gb18030,
+            _ -> false
+        }
+    );
+    parse_argument_step(@mutable state, 10u64, "--encoding=euc-jp");
+    parsed = finish_arguments(@state);
+    check_cli(
+        (parsed.action in |types|::CliAction::Search) && match parsed.config.input_encoding {
+            |types|::InputEncoding::Explicit { encoding } -> encoding in |strings_domains|::EncodingId::EucJp,
+            _ -> false
+        }
+    );
+    parse_argument_step(@mutable state, 11u64, "--encoding=auto");
     parsed = finish_arguments(@state);
     check_cli((parsed.action in |types|::CliAction::Search) && (parsed.config.input_encoding in |types|::InputEncoding::Auto));
     expect_invalid("--encoding");

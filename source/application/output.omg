@@ -7,7 +7,7 @@ use {system}/filesystem/filesystem.omg;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
 use {strings}/operations/integer.omg as strings_integer;
-use {strings}/encodings/utf8.omg as strings_utf8;
+use {strings}/encodings/unicode/utf8.omg as strings_utf8;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 
