@@ -6,6 +6,8 @@ use source/subsystems/matching/regex.omg;
 use {system}/filesystem/filesystem.omg;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {strings}/integer.omg as strings_integer;
+use {strings}/utf8.omg as strings_utf8;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 
@@ -196,28 +198,16 @@ public machine append_u64_decimal(
     reaches |proc_auth|::StandardOutput
 {
     mutable digits: [u8; 20];
-    let start: u64 = encode(@mutable digits[..], 20u64, value);
-    transition start <= 20u64 {
-        true -> append_bytes(writer, buffer, @digits[start..20u64]),
-        false -> false
-    }
-
-    machine encode(
-        digits: @mutable [u8],
-        end: u64,
-        value: u64
-    ) -> u64
-        requires end > 0u64, end <= digits.length
-        terminates by end
-        reaches none
-    {
-        let index: u64 = end - 1u64;
-        digits[index] = (48u64 + value % 10u64) as u8;
-        transition value >= 10u64 && index > 0u64 {
-            true -> encode(digits, index, value / 10u64),
-            false -> index
-        }
-    }
+    let formatted: |strings_integer|::FormatResult = |strings_integer|::format_u64(value, @mutable digits[..]);
+    let written: bool8 = match formatted {
+        |strings_integer|::FormatResult::Ok { length } ->
+            match length <= 20u64 {
+                true -> append_bytes(writer, buffer, @digits[0u64..length]),
+                false -> false
+            },
+        |strings_integer|::FormatResult::BufferTooSmall -> false
+    };
+    written
 }
 
 machine style(
@@ -360,43 +350,28 @@ public machine format_match_line(
         reaches |proc_auth|::StandardOutput
     {
         mutable digits: [u8; 20];
-        let digit_start: u64 = encode_u64_digits(@mutable digits[..], 20u64, line_number);
-        let digit_length: u64 = 20u64 -| digit_start;
+        let digit_length: u64 = match |strings_integer|::format_u64(line_number, @mutable digits[..]) {
+            |strings_integer|::FormatResult::Ok { length } -> length,
+            |strings_integer|::FormatResult::BufferTooSmall -> 21u64
+        };
         let text_length: u64 = text.length;
         let needed: u64 = digit_length +| text_length +| 2u64;
         let buffer_capacity: u64 = writer.buffer_cap;
         let fast_written: bool8 = match {
-            digit_start > 20u64 || buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 18446744073709551593u64 -> false,
+            digit_length > 20u64 || buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 18446744073709551593u64 -> false,
             needed <= buffer_capacity - writer.buffer_pos ->
-                write_numbered_contiguous(writer, buffer, @digits[digit_start..20u64], text, writer.buffer_pos, needed),
+                write_numbered_contiguous(writer, buffer, @digits[0u64..digit_length], text, writer.buffer_pos, needed),
             needed <= buffer_capacity -> {
                 match flush_buffer(@mutable writer.buffer_pos, buffer) {
-                    true -> write_numbered_contiguous(writer, buffer, @digits[digit_start..20u64], text, 0u64, needed),
+                    true -> write_numbered_contiguous(writer, buffer, @digits[0u64..digit_length], text, 0u64, needed),
                     false -> false
                 }
             },
             _ ->
-                append_bytes(writer, buffer, @digits[digit_start..20u64]) && append_byte(writer, buffer, 58u8) && append_bytes(writer, buffer, text)
+                append_bytes(writer, buffer, @digits[0u64..digit_length]) && append_byte(writer, buffer, 58u8) && append_bytes(writer, buffer, text)
                     && append_byte(writer, buffer, 10u8)
         };
         fast_written
-
-        machine encode_u64_digits(
-            digits: @mutable [u8],
-            end: u64,
-            value: u64
-        ) -> u64
-            requires end > 0u64, end <= digits.length
-            terminates by end
-            reaches none
-        {
-            let index: u64 = end - 1u64;
-            digits[index] = (48u64 + value % 10u64) as u8;
-            transition value >= 10u64 && index > 0u64 {
-                true -> encode_u64_digits(digits, index, value / 10u64),
-                false -> index
-            }
-        }
 
         machine write_numbered_contiguous(
             writer: @mutable OutputWriter,
@@ -709,7 +684,7 @@ machine replacement_fragment(
     };
     let end: u64 = match start < bytes.length && prefix_ok {
         false -> start,
-        true -> find_end(bytes, delimiter, start)
+        true -> |slice|::find_byte(bytes, delimiter, start)
     };
     let fragment_written: bool8 = match start < bytes.length && prefix_ok && end >= start && end <= bytes.length {
         false -> false,
@@ -742,20 +717,6 @@ machine replacement_fragment(
         !prefix_ok || end < start || end > bytes.length || !fragment_written -> false,
         end == bytes.length -> true,
         _ -> replacement_fragment(writer, buffer, path, state, bytes, highlight, end + 1)
-    }
-
-    machine find_end(
-        bytes: @[u8],
-        delimiter: u8,
-        index: u64
-    ) -> u64
-        terminates?
-        reaches none
-    {
-        transition index < bytes.length && bytes[index] != delimiter {
-            true -> find_end(bytes, delimiter, index + 1),
-            false -> (index)
-        }
     }
 }
 
@@ -910,53 +871,11 @@ machine utf8_width(
 ) -> u64
     reaches none
 {
-    let width_value: u64 = match index >= bytes.length {
-        true -> 0,
-        false -> {
-            let first: u8 = bytes[index];
-            match {
-                first < 128 -> 1,
-                first < 194 || first > 244 -> 0,
-                _ -> {
-                    let second: u8 = octet(bytes, index + 1);
-                    match {
-                        !continuation(second) -> 0,
-                        first < 224 -> 2,
-                        // Reject overlong encodings and UTF-16 surrogates.
-                        first == 224 && second < 160 || first == 237 && second >= 160 -> 0,
-                        !continuation(octet(bytes, index +| 2)) -> 0,
-                        first < 240 -> 3,
-                        // The largest scalar is U+10FFFF.
-                        first == 240 && second < 144 || first == 244 && second >= 144 -> 0,
-                        !continuation(octet(bytes, index +| 3)) -> 0,
-                        _ -> 4
-                    }
-                }
-            }
-        }
+    let width_value: u64 = match |strings_utf8|::decode_utf8_scalar(bytes, index) {
+        |strings_utf8|::DecodeScalarResult::Ok { byte_length,.. } -> byte_length,
+        _ -> 0u64
     };
     width_value
-
-    // NUL cannot be a continuation byte, including on truncated input.
-    machine octet(
-        bytes: @[u8],
-        index: u64
-    ) -> u8
-        reaches none
-    {
-        transition index < bytes.length {
-            true -> (bytes[index]),
-            false -> 0
-        }
-    }
-
-    machine continuation(
-        byte: u8
-    ) -> bool8
-        reaches none
-    {
-        byte >= 128 && byte < 192
-    }
 }
 
 machine json_escape_byte(

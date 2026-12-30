@@ -135,9 +135,9 @@ machine allocate_output_blocks(
                     |pages|::ZeroedAllocation::<OutputBlock>::Failed
                 },
                 true -> {
-                    let backing: |backing|::AcquiredRegion<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, |vm|::OsPageTicket> = |vm|::forget_zeroed(move mapping);
+                    let backing: |backing|::AcquiredRegion<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, |vm|::OsPageTicket> = |vm|::forget_zeroed(move mapping);
                     let { base, length as capacity, region as storage, ticket } = move backing;
-                    let empty: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, 4096u64, 0u64, 0u64> in |each|::EachAt::Custody = |each|::empty_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, 4096u64, 0u64>();
+                    let empty: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, 4096u64, 0u64, 0u64> in |each|::EachAt::Custody = |each|::empty_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, 4096u64, 0u64>();
                     let buffer: |pages|::PageBuffer<OutputBlock> = |pages|::PageBuffer::<OutputBlock> {
                         base: base,
                         count: 0u64,
@@ -180,9 +180,9 @@ machine init_last_block(
     let rest: u64 = tail_length - stride;
     let used: u64 = live_bytes + stride;
     block_extent(count, next, stride, live_bytes, used, tail_length, rest, byte_length);
-    let parts: |region|::VacantRegionParts<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, tail_base, stride, tail_base, rest> = |region|::split_vacant::<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, tail_base, tail_length, stride, tail_base, rest>(move tail);
+    let parts: |region|::VacantRegionParts<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, tail_base, stride, tail_base, rest> = |region|::split_vacant::<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, tail_base, tail_length, stride, tail_base, rest>(move tail);
     let { left, right } = move parts;
-    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, stride, 0u64, next> in |each|::EachAt::Custody = append_block::<base, count, tail_base, next, stride>(
+    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, stride, 0u64, next> in |each|::EachAt::Custody = append_block::<base, count, tail_base, next, stride>(
         tail_base,
         move live,
         move left
@@ -251,9 +251,9 @@ machine extend_blocks(
     let used: u64 = live_bytes + stride;
     let following: address = advance_address(base, tail_base, live_bytes, used, stride, tail_length);
     block_extent(count, next, stride, live_bytes, used, tail_length, rest, byte_length);
-    let parts: |region|::VacantRegionParts<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, tail_base, stride, following, rest> = |region|::split_vacant::<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, tail_base, tail_length, stride, following, rest>(move tail);
+    let parts: |region|::VacantRegionParts<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, tail_base, stride, following, rest> = |region|::split_vacant::<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, tail_base, tail_length, stride, following, rest>(move tail);
     let { left, right } = move parts;
-    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, stride, 0u64, next> in |each|::EachAt::Custody = append_block::<base, count, tail_base, next, stride>(
+    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, stride, 0u64, next> in |each|::EachAt::Custody = append_block::<base, count, tail_base, next, stride>(
         tail_base,
         move live,
         move left
@@ -306,20 +306,20 @@ machine block_extent(
 
 machine append_block<base: address, index: u64, cursor: address, next: u64, width: u64>(
     current: address,
-    live: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, index> in |each|::EachAt::Custody,
-    left: |region|::Region<|region|::ActiveVirtual, |region|::ReadWrite, |region|::UnknownFill, cursor, width> in |region|::Region::Backed & |region|::Region::Vacant
-) -> |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, next> in |each|::EachAt::Custody
+    live: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, index> in |each|::EachAt::Custody,
+    left: |region|::Region<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, cursor, width> in |region|::Region::Backed & |region|::Region::Vacant
+) -> |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, next> in |each|::EachAt::Custody
     requires current == cursor, width == OUTPUT_BLOCK_BYTES, embed(next) == embed(index) + 1, embed(cursor) == embed(base) + embed(index) * embed(width), embed(base) % embed(align_of::<OutputBlock>()) == 0, size_of::<OutputBlock>() == OUTPUT_BLOCK_BYTES, align_of::<OutputBlock>() == 8u64
     reaches none
 {
     mutable block: OutputBlock;
-    let item: |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, cursor> in |resident|::Resident::Live<|resident|::Movable> = |resident|::initialize::<|region|::UnknownFill, OutputBlock, cursor, width>(
+    let item: |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, cursor> in |resident|::Resident::Live<|resident|::Movable> = |resident|::initialize::<|region|::UnknownFill, OutputBlock, cursor, width>(
         current,
         move left,
         move block
     );
-    let one: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, index, next> in |each|::EachAt::Custody = |each|::from_one_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, cursor> in |resident|::Resident::Live<|resident|::Movable>, base, width, index, next>(move item);
-    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, next> in |each|::EachAt::Custody = |each|::merge_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, index, index, next, 0u64, next>(
+    let one: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, index, next> in |each|::EachAt::Custody = |each|::from_one_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, cursor> in |resident|::Resident::Live<|resident|::Movable>, base, width, index, next>(move item);
+    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, next> in |each|::EachAt::Custody = |each|::merge_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, index, index, next, 0u64, next>(
         move live,
         move one
     );

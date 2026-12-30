@@ -11,7 +11,7 @@ Deep design narratives, hardware causal chains, scope boundaries, and measured j
 | Build plan & 6-target native bindings | [build.omg](../build.omg) | [tests.omg](tests.omg) |
 | Shared POD contracts & search options | [foundation/types.omg](foundation/types.omg) | — |
 | CLI parsing, matcher compilation & top-level dispatch | [application/application.omg](application/application.omg) | [cli.omg](application/cli.omg), [output.omg](application/output.omg), [records.omg](application/records.omg) |
-| Literal, Teddy multi-literal & UTF-8 regex matching | [literal.omg](subsystems/matching/literal.omg), [teddy.omg](subsystems/matching/teddy.omg), [regex.omg](subsystems/matching/regex.omg) | [unicode.omg](subsystems/matching/unicode.omg) |
+| Literal, Teddy multi-literal & UTF-8 regex matching | [literal.omg](subsystems/matching/literal.omg), [teddy.omg](subsystems/matching/teddy.omg), [regex.omg](subsystems/matching/regex.omg) | [unicode.omg](subsystems/matching/unicode.omg), [encoding.omg](subsystems/matching/encoding.omg) |
 | Directory traversal, `.gitignore` rules & type filters | [traversal/walker.omg](subsystems/traversal/walker.omg) | [glob.omg](subsystems/traversal/glob.omg) |
 | Multi-core directory & large-file parallel execution | [parallel_directory.omg](subsystems/execution/parallel_directory.omg), [parallel_file.omg](subsystems/execution/parallel_file.omg) | — |
 | OS-native batch I/O, relative open/read & worker pools | [fast_io.omg](subsystems/platform/fast_io.omg), [threads.omg](subsystems/platform/threads.omg) | [windows_io.omg](subsystems/platform/windows_io.omg), [posix_io.omg](subsystems/platform/posix_io.omg) |

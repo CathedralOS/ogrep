@@ -36,6 +36,16 @@ public data CaseMode [copy] {
     case Smart;
 }
 
+public data InputEncoding [copy] {
+    case Auto;
+    case Utf8;
+    case Utf16Le;
+    case Utf16Be;
+    case Windows1252;
+    case Latin1;
+    case ShiftJis;
+}
+
 public data CliAction [copy] {
     case Search;
     case Help;
@@ -83,7 +93,8 @@ public machine report_occurrence(
     previous_end: u64,
     content_length: u64
 ) -> bool8
-    reaches none {
+    reaches none
+{
     start < end || previous_end > content_length || (end > previous_end && end < content_length)
 }
 
@@ -156,11 +167,13 @@ public data SearchConfig [copy] {
     null_delimited: bool8; // Use NUL (0x00) instead of LF (0x0A) as the record delimiter; also disables NUL binary skip.
     list_files: bool8; // Enumerate searchable paths without compiling a pattern or reading file contents.
     read_stdin: bool8; // Explicitly read standard input (--stdin); invalid alongside --list-files.
+    input_encoding: InputEncoding; // Input text encoding (--encoding; Auto detects BOMs and defaults to UTF-8).
 }
 
 public machine default_search_config(
 ) -> SearchConfig
-    reaches none {
+    reaches none
+{
     SearchConfig {
         max_matches: 0u64,
         has_max_matches: false,
@@ -201,13 +214,15 @@ public machine default_search_config(
         binary_detect: false,
         null_delimited: false,
         list_files: false,
-        read_stdin: false
+        read_stdin: false,
+        input_encoding: InputEncoding::Auto
     }
 }
 
 public machine empty_stats(
 ) -> FileSearchStats
-    reaches none {
+    reaches none
+{
     FileSearchStats {
         files_searched: 0u64,
         files_matched: 0u64,

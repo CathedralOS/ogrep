@@ -6,7 +6,10 @@ use platform.omg as host_platform;
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
 use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/collections/slice.omg as slices;
 use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {strings}/ascii.omg as strings_ascii;
+use {strings}/integer.omg as strings_integer;
 use {system}/arguments/arguments.omg as args_svc;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
@@ -48,10 +51,7 @@ public machine ascii_lower(
 ) -> u8
     reaches none
 {
-    transition byte >= 65u8 && byte <= 90u8 {
-        true -> byte + 32u8,
-        false -> byte
-    }
+    |strings_ascii|::to_ascii_lower(byte)
 }
 
 public machine copy_slice<'dst, 'src>(
@@ -62,27 +62,8 @@ public machine copy_slice<'dst, 'src>(
     ensures result <= destination.length && result <= source.length
 {
     let count: u64 = min_u64(destination.length, source.length);
-    step(destination, source, 0u64, count);
+    _ = |slices|::copy_bytes_range(source, destination, 0u64, 0u64, count);
     count
-
-    machine step<'dst, 'src>(
-        destination: @'dst mutable [u8],
-        source: @'src [u8],
-        offset: u64,
-        total: u64
-    )
-        requires total <= destination.length && total <= source.length && offset <= total
-        reaches none
-        terminates by total - offset
-    {
-        match offset < total {
-            true -> {
-                destination[offset] = source[offset];
-                step(destination, source, offset + 1u64, total)
-            },
-            false -> {}
-        };
-    }
 }
 
 public machine append_bytes(
@@ -97,9 +78,14 @@ public machine append_bytes(
     let result_value: bool8 = match position <= capacity && bytes.length <= capacity - position {
         false -> false,
         true -> {
-            _ = copy_slice(@mutable buffer[position..capacity], bytes);
-            $cursor = position + bytes.length;
-            true
+            let copied: bool8 = |slices|::copy_bytes_range(bytes, buffer, 0u64, position, bytes.length);
+            match copied {
+                true -> {
+                    $cursor = position + bytes.length;
+                    true
+                },
+                false -> false
+            }
         }
     };
     result_value
@@ -136,31 +122,12 @@ public machine append_repeated_byte(
     let result_value: bool8 = match position <= buffer.length && count <= buffer.length - position {
         false -> false,
         true -> {
-            fill(buffer, position, position + count, value);
+            |slices|::fill_bytes(@mutable buffer[position..position + count], value);
             $cursor = position + count;
             true
         }
     };
     result_value
-
-    machine fill(
-        buffer: @mutable [u8],
-        index: u64,
-        end: u64,
-        value: u8
-    )
-        requires index <= end && end <= buffer.length
-        reaches none
-        terminates by end - index
-    {
-        match index < end {
-            true -> {
-                buffer[index] = value;
-                fill(buffer, index + 1u64, end, value)
-            },
-            false -> {}
-        };
-    }
 }
 
 public machine append_u64(
@@ -170,50 +137,17 @@ public machine append_u64(
 ) -> bool8
     reaches none
 {
-    mutable digits: [u8; 24];
-    let digit_count: u64 = format_digits(number, @mutable digits[..], 0u64);
-    append_reversed(buffer, cursor, @digits[0u64..digit_count], digit_count)
-
-    machine format_digits(
-        value: u64,
-        digits: @mutable [u8],
-        written: u64
-    ) -> u64
-        requires digits.length >= 24u64 && written < 24u64
-        ensures result <= 24u64
-        reaches none
-        terminates by 24u64 - written
-    {
-        let remainder: u64 = value % 10u64;
-        digits[written] = (48u64 + remainder) as u8;
-        let next_value: u64 = value / 10u64;
-        transition next_value > 0u64 && written + 1u64 < 24u64 {
-            true -> format_digits(next_value, digits, written + 1u64),
-            false -> written + 1u64
-        }
-    }
-
-    machine append_reversed(
-        buffer: @mutable [u8],
-        cursor: @mutable u64,
-        digits: @[u8],
-        remaining: u64
-    ) -> bool8
-        requires remaining <= digits.length
-        reaches none
-        terminates by remaining
-    {
-        let can_step: bool8 = remaining > 0u64;
-        let wrote_ok: bool8 = match can_step {
-            false -> true,
-            true -> append_byte(buffer, cursor, digits[remaining - 1u64])
-        };
-        transition {
-            !can_step -> true,
-            !wrote_ok -> false,
-            _ -> append_reversed(buffer, cursor, digits, remaining - 1u64)
-        }
-    }
+    mutable digits: [u8; 20];
+    let formatted: |strings_integer|::FormatResult = |strings_integer|::format_u64(number, @mutable digits[..]);
+    let written: bool8 = match formatted {
+        |strings_integer|::FormatResult::Ok { length } ->
+            match length <= 20u64 {
+                true -> append_bytes(buffer, cursor, @digits[0u64..length]),
+                false -> false
+            },
+        |strings_integer|::FormatResult::BufferTooSmall -> false
+    };
+    written
 }
 
 public machine bytes_equal(
@@ -222,31 +156,7 @@ public machine bytes_equal(
 ) -> bool8
     reaches none
 {
-    transition left.length == right.length {
-        false -> false,
-        true -> compare(left, right, 0u64)
-    }
-
-    machine compare(
-        left: @[u8],
-        right: @[u8],
-        index: u64
-    ) -> bool8
-        requires left.length == right.length && index <= left.length
-        reaches none
-        terminates by left.length - index
-    {
-        let more: bool8 = index < left.length;
-        let eq: bool8 = match more {
-            false -> true,
-            true -> left[index] == right[index]
-        };
-        transition {
-            !more -> true,
-            !eq -> false,
-            _ -> compare(left, right, index + 1u64)
-        }
-    }
+    |slices|::bytes_equal(left, right)
 }
 
 public machine starts_with(
@@ -255,10 +165,7 @@ public machine starts_with(
 ) -> bool8
     reaches none
 {
-    transition text.length >= prefix.length {
-        false -> false,
-        true -> bytes_equal(@text[0u64..prefix.length], prefix)
-    }
+    |slices|::bytes_starts_with(text, prefix)
 }
 
 public machine ends_with(
@@ -267,10 +174,7 @@ public machine ends_with(
 ) -> bool8
     reaches none
 {
-    transition text.length >= suffix.length {
-        false -> false,
-        true -> bytes_equal(@text[text.length - suffix.length..text.length], suffix)
-    }
+    |slices|::bytes_ends_with(text, suffix)
 }
 
 public machine contains_ignore_case(
@@ -297,7 +201,7 @@ public machine contains_ignore_case(
         let can_fit: bool8 = start <= haystack.length - needle.length;
         let hit: bool8 = match can_fit {
             false -> false,
-            true -> match_at(haystack, needle, start, 0u64)
+            true -> |strings_ascii|::ascii_equal_ignore_case(@haystack[start..start + needle.length], needle)
         };
         let can_advance: bool8 = start < haystack.length;
         transition {
@@ -305,28 +209,6 @@ public machine contains_ignore_case(
             hit -> true,
             !can_advance -> false,
             _ -> scan(haystack, needle, start + 1u64)
-        }
-    }
-
-    machine match_at(
-        haystack: @[u8],
-        needle: @[u8],
-        base: u64,
-        offset: u64
-    ) -> bool8
-        requires offset <= needle.length && needle.length <= haystack.length && base <= haystack.length - needle.length
-        reaches none
-        terminates by needle.length - offset
-    {
-        let more: bool8 = offset < needle.length && base <= haystack.length && offset < haystack.length - base;
-        let eq: bool8 = match more {
-            false -> true,
-            true -> ascii_lower(haystack[base + offset]) == ascii_lower(needle[offset])
-        };
-        transition {
-            !more -> true,
-            !eq -> false,
-            _ -> match_at(haystack, needle, base, offset + 1u64)
         }
     }
 }
@@ -339,18 +221,8 @@ public machine find_byte_from(
     requires start <= bytes.length
     ensures result >= start && result <= bytes.length
     reaches none
-    terminates by bytes.length - start
 {
-    let more: bool8 = start < bytes.length;
-    let hit: bool8 = match more {
-        false -> false,
-        true -> bytes[start] == target
-    };
-    transition {
-        !more -> bytes.length,
-        hit -> start,
-        _ -> find_byte_from(bytes, target, start + 1u64)
-    }
+    |slices|::find_byte(bytes, target, start)
 }
 
 public machine has_path_separator(

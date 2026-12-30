@@ -4,6 +4,8 @@
 // timing lines, `--list-types` shared definitions, and `--json` event schemas).
 
 use support.omg;
+use {omega}/language/core/collections/slice.omg as slices;
+use {strings}/search.omg as strings_search;
 
 public const CANON_PLAIN: u64 = 0u64;
 public const CANON_DIR: u64 = 1u64;
@@ -334,35 +336,7 @@ machine sort_lines_by_path(
     ) -> bool8
         reaches none
     {
-        let limit: u64 = |support|::min_u64(left.length, right.length);
-        step(left, right, 0u64, limit)
-
-        machine step(
-            left: @[u8],
-            right: @[u8],
-            index: u64,
-            limit: u64
-        ) -> bool8
-            requires limit <= left.length && limit <= right.length && index <= limit
-            reaches none
-            terminates by limit - index
-        {
-            let more: bool8 = index < limit;
-            let gt: bool8 = match more {
-                false -> left.length > right.length,
-                true -> left[index] > right[index]
-            };
-            let lt: bool8 = match more {
-                false -> false,
-                true -> left[index] < right[index]
-            };
-            transition {
-                !more -> gt,
-                gt -> true,
-                lt -> false,
-                _ -> step(left, right, index + 1u64, limit)
-            }
-        }
+        |slices|::bytes_compare(left, right) > 0i8
     }
 
     machine insertion_sort(
@@ -565,17 +539,10 @@ machine normalize_json(
         requires start <= haystack.length
         ensures result <= haystack.length
         reaches none
-        terminates by haystack.length - start
     {
-        let out_of_range: bool8 = needle.length == 0u64 || needle.length > haystack.length || start > haystack.length - needle.length;
-        let hit: bool8 = match out_of_range {
-            true -> false,
-            false -> |support|::bytes_equal(@haystack[start..start + needle.length], needle)
-        };
-        transition {
-            out_of_range -> haystack.length,
-            hit -> start,
-            _ -> find_subslice(haystack, needle, start + 1u64)
+        transition needle.length == 0u64 {
+            true -> haystack.length,
+            false -> |strings_search|::find_bytes(haystack, needle, start)
         }
     }
 

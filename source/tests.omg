@@ -1,8 +1,9 @@
-// Registers the seven Psi unit test suites (`cli`, `output`, `literal`, `regex`,
-// `walker`, `glob`, and `teddy`) under `Suite::run` for `omega run --tests build.omg`.
+// Registers the eight Psi unit test suites (`cli`, `output`, `literal`, `regex`,
+// `walker`, `glob`, `teddy`, and `encoding`) under `Suite::run` for `omega run --tests build.omg`.
 
 use source/application/cli.omg;
 use source/application/output.omg;
+use source/subsystems/matching/encoding.omg;
 use source/subsystems/matching/literal.omg;
 use source/subsystems/matching/regex.omg;
 use source/subsystems/traversal/walker.omg;
@@ -18,48 +19,63 @@ public trait Suite {
 public machine test_cli_suite()
     satisfies Suite::run
     terminates?
-    crashes? Trap {
+    crashes? Trap
+{
     |cli|::test_cli();
 }
 
 public machine test_output_suite()
     satisfies Suite::run
     terminates?
-    crashes? Trap {
+    crashes? Trap
+{
     |output|::test_output();
 }
 
 public machine test_literal_suite()
     satisfies Suite::run
     terminates?
-    crashes? Trap {
+    crashes? Trap
+{
     |literal|::test_literal();
 }
 
 public machine test_regex_suite()
     satisfies Suite::run
     terminates?
-    crashes? Trap {
+    crashes? Trap
+{
     |regex|::test_regex();
 }
 
 public machine test_walker_suite()
     satisfies Suite::run
     terminates?
-    crashes? Trap {
+    crashes? Trap
+{
     |walker|::test_walker();
 }
 
 public machine test_glob_suite()
     satisfies Suite::run
     terminates?
-    crashes? Trap {
+    crashes? Trap
+{
     |glob|::test_glob();
 }
 
 public machine test_teddy_suite()
     satisfies Suite::run
     terminates?
-    crashes? Trap {
+    crashes? Trap
+{
     |teddy|::test_teddy();
+}
+
+public machine test_encoding_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap
+{
+    |encoding|::test_encoding();
 }
