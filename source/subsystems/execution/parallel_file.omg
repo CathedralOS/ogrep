@@ -62,6 +62,7 @@
 // `ChunkThreadPlatform`.
 
 use source/subsystems/platform/fast_io.omg;
+use source/subsystems/matching/encoding.omg;
 use source/subsystems/matching/literal.omg;
 use source/application/output.omg;
 use source/subsystems/execution/parallel_directory.omg;
@@ -3394,7 +3395,8 @@ public machine run_parallel_single_file(
                                     mutable probe_handle: |fast_io|::FastFileHandle = file_handle;
                                     mutable probe_buf: [u8; 65536];
                                     let inspect: bool8 = !config.binary_as_text && !config.binary_detect && !config.null_delimited;
-                                    let sample: u64 = match inspect {
+                                    let check_bom: bool8 = config.input_encoding in |types|::InputEncoding::Auto;
+                                    let sample: u64 = match inspect || check_bom {
                                         false -> 0u64,
                                         true ->
                                             match blocks? |fast_io|::PlatformFastIo::fast_read_chunk_nt(@mutable probe_handle, @mutable probe_buf[..]) {
@@ -3402,13 +3404,18 @@ public machine run_parallel_single_file(
                                                 _ -> 0u64
                                             }
                                     };
+                                    let detected_bom: bool8 = check_bom && sample > 0u64 && |encoding|::has_transcodable_bom(@probe_buf[0u64..sample]);
                                     let check: u64 = min_u64(sample, CHUNK_BINARY_CHECK_BYTES);
-                                    let is_binary_file: bool8 = check > 0u64 && |literal|::contains_nul_byte_avx2(@probe_buf[0u64..check]);
-                                    match is_binary_file {
-                                        true -> {
+                                    let is_binary_file: bool8 = inspect && !detected_bom && check > 0u64 && |literal|::contains_nul_byte_avx2(@probe_buf[0u64..check]);
+                                    match {
+                                        detected_bom -> {
+                                            let rewound: bool8 = blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable probe_handle, 0i64);
+                                            ChunkOutcome { handled: !rewound, had_match: false, had_error: !rewound }
+                                        },
+                                        is_binary_file -> {
                                             ChunkOutcome { handled: true, had_match: false, had_error: false }
                                         },
-                                        false -> {
+                                        _ -> {
                                             let target: u64 = min_u64(file_size / CHUNK_SLICE_TARGET, CHUNK_MAX_WORKERS);
                                             let slice_count: u64 = match target > workers {
                                                 true -> target,
