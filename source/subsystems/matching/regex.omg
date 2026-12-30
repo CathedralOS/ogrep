@@ -51,6 +51,7 @@ use source/foundation/types.omg;
 use source/subsystems/matching/literal.omg as prefilter;
 use source/subsystems/matching/unicode.omg;
 use {omega}/language/core/collections/slice.omg;
+use {strings}/ascii.omg as strings_ascii;
 
 public data CompileResult [copy] {
     case Ok;
@@ -157,7 +158,7 @@ public machine multi_literal_hint(
 machine ascii_space(
     byte: u8
 ) -> bool8 {
-    byte == 32u8 || (byte >= 9u8 && byte <= 13u8)
+    |strings_ascii|::is_ascii_whitespace(byte)
 }
 
 machine is_unicode_op(
@@ -248,30 +249,25 @@ machine scan_has_unicode(
 machine digit(
     byte: u8
 ) -> bool8 {
-    byte >= 48 && byte <= 57
+    |strings_ascii|::is_ascii_digit(byte)
 }
 
 machine letter(
     byte: u8
 ) -> bool8 {
-    let folded: u8 = byte | 32;
-    folded >= 97 && folded <= 122
+    |strings_ascii|::is_ascii_alpha(byte)
 }
 
 machine word(
     byte: u8
 ) -> bool8 {
-    letter(byte) || digit(byte) || byte == 95
+    |strings_ascii|::is_ascii_alphanumeric(byte) || byte == 95u8
 }
 
 machine fold(
     byte: u8
 ) -> u8 {
-    let is_letter: bool8 = letter(byte);
-    transition is_letter {
-        true -> (byte | 32),
-        false -> (byte)
-    }
+    |strings_ascii|::to_ascii_lower(byte)
 }
 
 machine at(

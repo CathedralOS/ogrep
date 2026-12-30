@@ -73,6 +73,8 @@ use source/foundation/types.omg;
 use source/subsystems/traversal/glob.omg;
 use {omega}/language/core/collections/slice.omg as slices;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {strings}/ascii.omg as strings_ascii;
+use {strings}/encoding/domains.omg as strings_domains;
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
 use {system}/arguments/arguments.omg as env_svc;
@@ -855,7 +857,8 @@ machine has_utf8_bom(
 ) -> bool8
     reaches none
 {
-    buffer.length >= 3 && buffer[0] == 239 && buffer[1] == 187 && buffer[2] == 191
+    let detected: |strings_domains|::BomDetection = |strings_domains|::detect_bom(buffer);
+    detected.kind in |strings_domains|::BomKind::Utf8
 }
 
 machine parse_rule_buffer(
@@ -1225,60 +1228,12 @@ public machine map_file(
     move result_value
 }
 
-machine is_ascii_alpha(
-    byte: u8
-) -> bool8
-    reaches none
-{
-    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
-}
-
-machine to_ascii_lower(
-    byte: u8
-) -> u8
-    reaches none
-{
-    transition byte >= 65 && byte <= 90 {
-        true -> byte + 32,
-        false -> byte
-    }
-}
-
-machine bytes_equal_ascii_case_insensitive(
-    left: @[u8],
-    right: @[u8]
-) -> bool8
-    terminates?
-    reaches none
-{
-    transition left.length == right.length {
-        false -> false,
-        true -> compare_case_insensitive(left, right, 0)
-    }
-
-    machine compare_case_insensitive(
-        first: @[u8],
-        second: @[u8],
-        offset: u64
-    ) -> bool8
-        terminates?
-        reaches none
-    {
-        let bytes_differ: bool8 = offset < first.length && offset < second.length && to_ascii_lower(first[offset]) != to_ascii_lower(second[offset]);
-        transition {
-            offset >= first.length || offset >= second.length -> true,
-            bytes_differ -> false,
-            _ -> compare_case_insensitive(first, second, offset + 1)
-        }
-    }
-}
-
 machine is_absolute_path(
     path: @[u8]
 ) -> bool8
     reaches none
 {
-    (path.length >= 1 && path[0] == 47) || (path.length >= 2 && path[0] == 92 && path[1] == 92) || (path.length >= 3 && is_ascii_alpha(path[0])
+    (path.length >= 1 && path[0] == 47) || (path.length >= 2 && path[0] == 92 && path[1] == 92) || (path.length >= 3 && |strings_ascii|::is_ascii_alpha(path[0])
         && path[1] == 58 && normalize_separator(path[2]) == 47)
 }
 
@@ -1290,7 +1245,7 @@ machine path_root_min_length(
 {
     let result_value: u64 = match {
         |slices|::bytes_starts_with(path, "\\\\?\\") -> volume_length(path),
-        path.length >= 3 && is_ascii_alpha(path[0]) && path[1] == 58 && normalize_separator(path[2]) == 47 -> 3,
+        path.length >= 3 && |strings_ascii|::is_ascii_alpha(path[0]) && path[1] == 58 && normalize_separator(path[2]) == 47 -> 3,
         path.length >= 1 && path[0] == 47 -> 1,
         _ -> 0
     };
@@ -1463,13 +1418,11 @@ machine find_newline(
     cursor: u64
 ) -> u64
     ensures result <= text.length
-    terminates?
     reaches none
 {
-    transition {
-        cursor >= text.length -> text.length,
-        text[cursor] == 10 -> cursor,
-        _ -> find_newline(text, cursor + 1)
+    transition cursor <= text.length {
+        true -> |slices|::find_byte(text, 10u8, cursor),
+        false -> text.length
     }
 }
 
@@ -1590,7 +1543,7 @@ machine parse_gitconfig_excludesfile(
         terminates?
         reaches none
     {
-        let matches_core: bool8 = line.length >= 6 && line[0] == 91 && line[5] == 93 && bytes_equal_ascii_case_insensitive(@line[1..5], "core");
+        let matches_core: bool8 = line.length >= 6 && line[0] == 91 && line[5] == 93 && |strings_ascii|::ascii_equal_ignore_case(@line[1..5], "core");
         transition matches_core {
             false -> false,
             true -> trailing_comment_only(line, 6)
@@ -1609,21 +1562,6 @@ machine parse_gitconfig_excludesfile(
             line[cursor] == 32 || line[cursor] == 9 || line[cursor] == 13 -> trailing_comment_only(line, cursor + 1),
             line[cursor] == 35 || line[cursor] == 59 -> true,
             _ -> false
-        }
-    }
-
-    machine find_equals(
-        line: @[u8],
-        cursor: u64
-    ) -> u64
-        ensures result <= line.length
-        terminates?
-        reaches none
-    {
-        transition {
-            cursor >= line.length -> line.length,
-            line[cursor] == 61 -> cursor,
-            _ -> find_equals(line, cursor + 1)
         }
     }
 
@@ -1754,12 +1692,12 @@ machine parse_gitconfig_excludesfile(
                             },
                             !in_core -> {},
                             _ -> {
-                                let equals_index: u64 = find_equals(line, 0);
+                                let equals_index: u64 = |slices|::find_byte(line, 61u8, 0u64);
                                 match equals_index < line.length {
                                     false -> {},
                                     true -> {
                                         let key_end: u64 = trim_line_space(line, 0, equals_index);
-                                        match key_end <= line.length && bytes_equal_ascii_case_insensitive(@line[0..key_end], "excludesfile") {
+                                        match key_end <= line.length && |strings_ascii|::ascii_equal_ignore_case(@line[0..key_end], "excludesfile") {
                                             false -> {},
                                             true -> {
                                                 let value_start: u64 = equals_index + 1;

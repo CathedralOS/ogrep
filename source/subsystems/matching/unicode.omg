@@ -12,6 +12,8 @@ use {hardware}/simd/u8x16.omg;
 use {hardware}/simd/u8x32.omg;
 use {hardware}/simd/mask.omg;
 use {omega}/language/core/hardware/x86_64.omg as x86;
+use {strings}/ascii.omg as strings_ascii;
+use {strings}/utf8.omg as strings_utf8;
 
 public data DecodedCodepoint [copy] {
     codepoint: u32; // Decoded Unicode scalar value when valid; raw byte when invalid (0 at EOF/empty).
@@ -174,56 +176,14 @@ public machine decode_utf8(
 ) -> DecodedCodepoint
     reaches none
 {
-    let decoded_value: DecodedCodepoint = match offset >= bytes.length {
-        true -> DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false },
-        false -> {
-            let lead: u8 = bytes[offset];
-            match {
-                lead < 128u8 -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: true },
-                lead >= 194u8 && lead <= 223u8 && bytes.length >= 2u64 && offset <= bytes.length - 2u64 -> {
-                    let second: u8 = bytes[offset + 1u64];
-                    match is_continuation(second) {
-                        true -> {
-                            let codepoint: u32 = (((lead & 31u8) as u32) << 6u32) | ((second & 63u8) as u32);
-                            DecodedCodepoint { codepoint: codepoint, width: 2u64, valid: true }
-                        },
-                        false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
-                    }
-                },
-                lead >= 224u8 && lead <= 239u8 && bytes.length >= 3u64 && offset <= bytes.length - 3u64 -> {
-                    let second: u8 = bytes[offset + 1u64];
-                    let third: u8 = bytes[offset + 2u64];
-                    match is_continuation(second) && is_continuation(third) {
-                        true -> {
-                            let codepoint: u32 = (((lead & 15u8) as u32) << 12u32) | (((second & 63u8) as u32) << 6u32) | ((third & 63u8) as u32);
-                            let in_range: bool8 = codepoint >= 0x800u32 && (codepoint < 0xD800u32 || codepoint > 0xDFFFu32);
-                            match in_range {
-                                true -> DecodedCodepoint { codepoint: codepoint, width: 3u64, valid: true },
-                                false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
-                            }
-                        },
-                        false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
-                    }
-                },
-                lead >= 240u8 && lead <= 244u8 && bytes.length >= 4u64 && offset <= bytes.length - 4u64 -> {
-                    let second: u8 = bytes[offset + 1u64];
-                    let third: u8 = bytes[offset + 2u64];
-                    let fourth: u8 = bytes[offset + 3u64];
-                    match is_continuation(second) && is_continuation(third) && is_continuation(fourth) {
-                        true -> {
-                            let codepoint: u32 = (((lead & 7u8) as u32) << 18u32) | (((second & 63u8) as u32) << 12u32) | (((third & 63u8) as u32) << 6u32) | ((fourth & 63u8) as u32);
-                            let in_range: bool8 = codepoint >= 0x10000u32 && codepoint <= 0x10FFFFu32;
-                            match in_range {
-                                true -> DecodedCodepoint { codepoint: codepoint, width: 4u64, valid: true },
-                                false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
-                            }
-                        },
-                        false -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
-                    }
-                },
-                _ -> DecodedCodepoint { codepoint: lead as u32, width: 1u64, valid: false }
+    let decoded_value: DecodedCodepoint = match |strings_utf8|::decode_utf8_scalar(bytes, offset) {
+        |strings_utf8|::DecodeScalarResult::Ok { scalar_value, byte_length } -> DecodedCodepoint { codepoint: scalar_value, width: byte_length, valid: true },
+        |strings_utf8|::DecodeScalarResult::EndOfInput -> DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false },
+        |strings_utf8|::DecodeScalarResult::InvalidSequence { .. } ->
+            match offset < bytes.length {
+                true -> DecodedCodepoint { codepoint: bytes[offset] as u32, width: 1u64, valid: false },
+                false -> DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false }
             }
-        }
     };
     decoded_value
 }
@@ -317,7 +277,7 @@ public machine unicode_is_digit(
     reaches none
 {
     transition codepoint < 128u32 {
-        true -> codepoint >= 48u32 && codepoint <= 57u32,
+        true -> |strings_ascii|::is_ascii_digit(codepoint as u8),
         false ->
             (codepoint >= 0x0660u32 && codepoint <= 0x0669u32) || (codepoint >= 0x06F0u32 && codepoint <= 0x06F9u32) || (codepoint >= 0x07C0u32
                 && codepoint <= 0x07C9u32) || (codepoint >= 0x0966u32 && codepoint <= 0x096Fu32) || (codepoint >= 0x09E6u32 && codepoint <= 0x09EFu32)
@@ -336,7 +296,7 @@ public machine unicode_is_space(
     reaches none
 {
     transition codepoint < 128u32 {
-        true -> codepoint == 32u32 || (codepoint >= 9u32 && codepoint <= 13u32),
+        true -> |strings_ascii|::is_ascii_whitespace(codepoint as u8),
         false ->
             codepoint == 0x0085u32 || codepoint == 0x00A0u32 || codepoint == 0x1680u32 || (codepoint >= 0x2000u32 && codepoint <= 0x200Au32) || codepoint == 0x2028u32
                 || codepoint == 0x2029u32 || codepoint == 0x202Fu32 || codepoint == 0x205Fu32 || codepoint == 0x3000u32
@@ -508,37 +468,6 @@ public machine unicode_fold_simple(
     }
 }
 
-machine fold_ascii_byte(
-    byte: u8
-) -> u8
-    reaches none
-{
-    transition byte >= 65u8 && byte <= 90u8 {
-        true -> byte + 32u8,
-        false -> byte
-    }
-}
-
-machine equal_ascii_fold(
-    left: @[u8],
-    right: @[u8],
-    offset: u64
-) -> bool8
-    requires left.length == right.length && offset <= left.length
-    reaches none
-    terminates by left.length - offset
-{
-    let bytes_match: bool8 = match offset < left.length {
-        true -> fold_ascii_byte(left[offset]) == fold_ascii_byte(right[offset]),
-        false -> true
-    };
-    transition {
-        offset == left.length -> true,
-        !bytes_match -> false,
-        _ -> equal_ascii_fold(left, right, offset + 1u64)
-    }
-}
-
 machine equal_utf8_fold(
     left: @[u8],
     right: @[u8],
@@ -586,7 +515,7 @@ public machine bytes_equal_unicode_fold(
     let result_value: bool8 = match left.length == right.length {
         true ->
             match is_pure_ascii(left) && is_pure_ascii(right) {
-                true -> equal_ascii_fold(left, right, 0u64),
+                true -> |strings_ascii|::ascii_equal_ignore_case(left, right),
                 false -> equal_utf8_fold(left, right, 0u64, 0u64)
             },
         false -> equal_utf8_fold(left, right, 0u64, 0u64)

@@ -60,6 +60,7 @@ use {omega}/language/core/collections/byte_observation.omg as byte_obs;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/numeric/integer.omg;
 use {omega}/language/core/hardware/x86_64.omg as x86;
+use {strings}/ascii.omg as strings_ascii;
 
 data ByteSet [copy] {
     first: u8;
@@ -1152,10 +1153,7 @@ public machine ascii_to_lower(
 ) -> u8
     reaches none
 {
-    transition byte >= 65u8 && byte <= 90u8 {
-        true -> byte | 32u8,
-        false -> byte
-    }
+    |strings_ascii|::to_ascii_lower(byte)
 }
 
 public machine is_word_byte(
@@ -1163,8 +1161,7 @@ public machine is_word_byte(
 ) -> bool8
     reaches none
 {
-    let lower: u8 = ascii_to_lower(byte);
-    (lower >= 97u8 && lower <= 122u8) || (byte >= 48u8 && byte <= 57u8) || byte == 95u8
+    |strings_ascii|::is_ascii_alphanumeric(byte) || byte == 95u8
 }
 
 public machine check_word_boundary(
