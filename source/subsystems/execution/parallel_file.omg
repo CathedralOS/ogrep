@@ -91,29 +91,29 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 const CHUNK_MAX_WORKERS: u64 = 64u64;
 const CHUNK_DEFAULT_MAX_WORKERS: u64 = 12u64; // Default cap for line-output MT so workers stay L2/L3 resident.
 const CHUNK_LARGE_MAX_WORKERS: u64 = 16u64; // Higher worker cap for >= 512 MiB files, count/quiet, or ignore-case.
-const CHUNK_LARGE_FILE_BYTES: u64 = 536870912u64; // 512 MiB threshold for 16 workers and 256 KiB output regions.
-public const CHUNK_MIN_FILE_BYTES: u64 = 2097152u64; // 2 MiB minimum file size to enter parallel single-file search.
+const CHUNK_LARGE_FILE_BYTES: u64 = 0x2000_0000u64; // 512 MiB threshold for 16 workers and 256 KiB output regions.
+public const CHUNK_MIN_FILE_BYTES: u64 = 0x0020_0000u64; // 2 MiB minimum file size to enter parallel single-file search.
 // A long record can extend the normal 256 KiB read window up to the 2 MiB line limit.
-const CHUNK_READ_CAP: u64 = 262144u64; // 256 KiB ordinary read window; must stay a power of two for alignment mask.
-const CHUNK_LINE_CAP: u64 = 2097152u64; // 2 MiB per-worker read buffer & maximum single-record length.
-const CHUNK_OUT_CAP: u64 = 2097152u64; // 2 MiB private staging/output buffer per worker.
-const NUMBERED_FLUSH_BYTES: u64 = 65536u64; // Scratch format window borrowed from read_buf during drain_numbered.
+const CHUNK_READ_CAP: u64 = 0x0004_0000u64; // 256 KiB ordinary read window; must stay a power of two for alignment mask.
+const CHUNK_LINE_CAP: u64 = 0x0020_0000u64; // 2 MiB per-worker read buffer & maximum single-record length.
+const CHUNK_OUT_CAP: u64 = 0x0020_0000u64; // 2 MiB private staging/output buffer per worker.
+const NUMBERED_FLUSH_BYTES: u64 = 0x0001_0000u64; // Scratch format window borrowed from read_buf during drain_numbered.
 // Bound the input per ordered flush so that later workers can keep
 // scanning even on large files with many matching lines.
-const CHUNK_SLICE_TARGET: u64 = 8388608u64; // 8 MiB target slice size (up to 64 slices total).
-const NUMBERED_HEADER_BYTES: u64 = 16u64; // Binary header (relative_line, length); color adds 16 B highlight span.
-const CHUNK_BINARY_CHECK_BYTES: u64 = 8192u64;
-const CHUNK_ALIGN_PROBE_BYTES: u64 = 4096u64;
-const OUTPUT_BLOCK_BYTES: u64 = 4096u64; // One OS page per OutputBlock (512 AtomicU64 words).
-const OUTPUT_BLOCK_WORDS: u64 = 512u64;
-const MAX_OUTPUT_BLOCKS: u64 = 16384u64; // 64 MiB hard ceiling (large-file pool allocates at most 16 MiB).
+const CHUNK_SLICE_TARGET: u64 = 0x0080_0000u64; // 8 MiB target slice size (up to 64 slices total).
+const NUMBERED_HEADER_BYTES: u64 = 0x10u64; // Binary header (relative_line, length); color adds 16 B highlight span.
+const CHUNK_BINARY_CHECK_BYTES: u64 = 0x2000u64;
+const CHUNK_ALIGN_PROBE_BYTES: u64 = 0x1000u64;
+const OUTPUT_BLOCK_BYTES: u64 = 0x1000u64; // One OS page per OutputBlock (512 AtomicU64 words).
+const OUTPUT_BLOCK_WORDS: u64 = 0x0200u64;
+const MAX_OUTPUT_BLOCKS: u64 = 0x4000u64; // 64 MiB hard ceiling (large-file pool allocates at most 16 MiB).
 // @Robustness: Twenty completed slices ahead plus twelve active readers can
 // cover half the 64-slice queue; retiring surplus readers beyond this lead
 // bounds pool pressure without stalling the worker advancing the prefix.
 const OUTPUT_LEAD_LIMIT: u64 = 20u64;
 const OUTPUT_WINDOW_SLICES: u64 = 32u64;
-const BUFFERED_REGION_BYTES: u64 = 131072u64; // 128 KiB standard pool region (256 KiB for >= 512 MiB files).
-const BACKPRESSURE_STALL_LIMIT: u64 = 262144u64; // Watchdog pause batches when next_flush stops advancing.
+const BUFFERED_REGION_BYTES: u64 = 0x0002_0000u64; // 128 KiB standard pool region (256 KiB for >= 512 MiB files).
+const BACKPRESSURE_STALL_LIMIT: u64 = 0x0004_0000u64; // Watchdog pause batches when next_flush stops advancing.
 
 data OutputBlock {
     words: [AtomicU64; 512];
@@ -670,7 +670,7 @@ machine release_regions(
 {
     match regions != 0u64 {
         true -> {
-            _ = shared.occupied.fetch_and(regions ^ 18446744073709551615u64, Publish);
+            _ = shared.occupied.fetch_and(regions ^ 0xFFFF_FFFF_FFFF_FFFFu64, Publish);
         },
         false -> {}
     };
@@ -694,7 +694,7 @@ machine reserve_growth(
             match count > old_count {
                 false -> true,
                 true -> {
-                    let free: u64 = shared.occupied.load(NoOrdering) ^ 18446744073709551615u64;
+                    let free: u64 = shared.occupied.load(NoOrdering) ^ 0xFFFF_FFFF_FFFF_FFFFu64;
                     let acquired: u64 = claim(shared, count - old_count, free, 0u64);
                     state.regions = state.regions | acquired;
                     acquired != 0u64
@@ -1173,7 +1173,7 @@ machine run_chunk_worker(
                 match start < end_offset {
                     false -> {},
                     true -> {
-                        match start <= 9223372036854775807u64 && blocks? |fast_io|::PlatformFastIo::fast_seek_file(handle, start as i64) {
+                        match start <= 0x7FFF_FFFF_FFFF_FFFFu64 && blocks? |fast_io|::PlatformFastIo::fast_seek_file(handle, start as i64) {
                             false -> {
                                 shared.had_error.store(1u64, Publish);
                             },
@@ -6386,7 +6386,7 @@ public machine run_parallel_single_file(
                                             ChunkOutcome { handled: true, had_match: false, had_error: false }
                                         },
                                         _ -> {
-                                            let target: u64 = match file_size >= 67108864u64 && workers > 1u64 {
+                                            let target: u64 = match file_size >= 0x0400_0000u64 && workers > 1u64 {
                                                 true -> CHUNK_MAX_WORKERS,
                                                 false -> min_u64(file_size / CHUNK_SLICE_TARGET, CHUNK_MAX_WORKERS)
                                             };
@@ -6424,16 +6424,16 @@ public machine run_parallel_single_file(
                                                 !is_line_output -> OUTPUT_BLOCK_BYTES,
                                                 sparse ->
                                                     match file_size >= CHUNK_LARGE_FILE_BYTES {
-                                                        true -> 32768u64,
+                                                        true -> 0x8000u64,
                                                         false -> OUTPUT_BLOCK_BYTES
                                                     },
-                                                file_size < 33554432u64 -> 16384u64,
+                                                file_size < 0x0200_0000u64 -> 0x4000u64,
                                                 config.output_mode in |types|::OutputMode::OnlyMatches && !show_line_number ->
                                                     match file_size >= CHUNK_LARGE_FILE_BYTES {
                                                         true -> BUFFERED_REGION_BYTES,
-                                                        false -> 32768u64
+                                                        false -> 0x8000u64
                                                     },
-                                                file_size >= CHUNK_LARGE_FILE_BYTES -> 262144u64,
+                                                file_size >= CHUNK_LARGE_FILE_BYTES -> 0x0004_0000u64,
                                                 _ -> BUFFERED_REGION_BYTES
                                             };
                                             let output_blocks: u64 = match is_line_output {
@@ -6594,7 +6594,7 @@ public machine run_parallel_single_file(
                     true -> file_size,
                     false -> {
                         let next_slice_idx: u64 = index +| 1u64;
-                        let raw_next: u64 = match use_guided && slice_count >= 16u64 && file_size >= 67108864u64 {
+                        let raw_next: u64 = match use_guided && slice_count >= 16u64 && file_size >= 0x0400_0000u64 {
                             true -> {
                                 // Guided 5:1 linear taper: weight(i) = (N - i) + (N / 4).
                                 // Early slices are ~1.7x avg (low seek overhead); tail slices
@@ -6655,7 +6655,7 @@ public machine run_parallel_single_file(
         mutable should_continue: bool8 = false;
         mutable next_offset: u64 = offset;
         mutable result_offset: u64 = file_size;
-        match offset >= file_size || offset > 9223372036854775807u64 {
+        match offset >= file_size || offset > 0x7FFF_FFFF_FFFF_FFFFu64 {
             true -> {},
             false -> {
                 match blocks? |fast_io|::PlatformFastIo::fast_seek_file(handle, offset as i64) {

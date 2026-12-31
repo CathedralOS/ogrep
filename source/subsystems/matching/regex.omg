@@ -4069,7 +4069,7 @@ data DfaRow {
     bytes: [u8; 256];
 }
 
-const ALL_ONES: u64 = 18446744073709551615u64;
+const ALL_ONES: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 
 // A clear bit denotes a reachable position. Bit zero permits a new start,
 // and each consuming instruction gets one more bit. A zero accept mask
@@ -4113,7 +4113,7 @@ public data DfaCache {
 
 // One bit per suffix atom (bits 0..15). Bit 16 (PREFIX_ALLOWED_AFTER) caches
 // whether the byte immediately before a prefix hit satisfies plan.start.
-const PREFIX_ALLOWED_AFTER: u32 = 65536u32;
+const PREFIX_ALLOWED_AFTER: u32 = 0x0001_0000u32;
 
 public const PREFIX_HIT_NO: u8 = 0u8;
 public const PREFIX_HIT_YES: u8 = 1u8;

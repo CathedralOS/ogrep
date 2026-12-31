@@ -20,24 +20,24 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/platforms/windows/x86_64/filesystem_calling.omg as x64_transfer;
 
 // @Volatile: Win32 and NT syscall flag/status constants (`winnt.h`, `ntstatus.h`, `wdm.h`).
-const GENERIC_READ: u32 = 2147483648u32; // 0x80000000
-const FILE_SHARE_ALL: u32 = 7u32; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+const GENERIC_READ: u32 = 0x8000_0000u32;
+const FILE_SHARE_ALL: u32 = 0x0000_0007u32; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 const OPEN_EXISTING: u32 = 3u32;
-const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 134217728u32; // 0x08000000; doubles Windows Cache Manager read-ahead window
-const FILE_LIST_DIRECTORY_SYNC: u32 = 1048577u32; // FILE_LIST_DIRECTORY (1) | SYNCHRONIZE (0x00100000)
-const FILE_READ_DATA_SYNC: u32 = 1048577u32; // FILE_READ_DATA (1) | SYNCHRONIZE (0x00100000)
-const FILE_OPEN_REL_OPTIONS: u32 = 100u32; // FILE_SEQUENTIAL_ONLY (4) | FILE_SYNCHRONOUS_IO_NONALERT (32) | FILE_NON_DIRECTORY_FILE (64)
-const OBJ_CASE_INSENSITIVE: u32 = 64u32; // 0x00000040
-const OBJ_CASE_INSENSITIVE_NO_REPARSE: u32 = 4160u32; // OBJ_CASE_INSENSITIVE (0x40) | OBJ_DONT_REPARSE (0x1000)
-const FILE_FLAG_BACKUP_SEMANTICS_SQOS: u32 = 34603008u32; // FILE_FLAG_BACKUP_SEMANTICS (0x02000000) | SECURITY_SQOS_PRESENT (0x00100000)
-const DIR_BATCH_BYTES: u64 = 65536u64;
-const DIR_BATCH_BYTES_U32: u32 = 65536u32;
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000u32; // Doubles Windows Cache Manager read-ahead window
+const FILE_LIST_DIRECTORY_SYNC: u32 = 0x0010_0001u32; // FILE_LIST_DIRECTORY (0x1) | SYNCHRONIZE (0x0010_0000)
+const FILE_READ_DATA_SYNC: u32 = 0x0010_0001u32; // FILE_READ_DATA (0x1) | SYNCHRONIZE (0x0010_0000)
+const FILE_OPEN_REL_OPTIONS: u32 = 0x0000_0064u32; // FILE_SEQUENTIAL_ONLY (0x4) | FILE_SYNCHRONOUS_IO_NONALERT (0x20) | FILE_NON_DIRECTORY_FILE (0x40)
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040u32;
+const OBJ_CASE_INSENSITIVE_NO_REPARSE: u32 = 0x0000_1040u32; // OBJ_CASE_INSENSITIVE (0x40) | OBJ_DONT_REPARSE (0x1000)
+const FILE_FLAG_BACKUP_SEMANTICS_SQOS: u32 = 0x0210_0000u32; // FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000) | SECURITY_SQOS_PRESENT (0x0010_0000)
+const DIR_BATCH_BYTES: u64 = 0x0001_0000u64;
+const DIR_BATCH_BYTES_U32: u32 = 0x0001_0000u32;
 const FILE_DIRECTORY_INFO_CLASS: u32 = 1u32; // `FileDirectoryInformation` (`FILE_DIRECTORY_INFORMATION`)
-const STATUS_REPARSE: i32 = 260; // 0x00000104
-const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = -1073740533; // 0xC000050B
-const STATUS_NO_MORE_FILES: i32 = -2147483642; // 0x80000006
-const STATUS_NO_SUCH_FILE: i32 = -1073741809; // 0xC000000F
-const STATUS_END_OF_FILE: i32 = -1073741807; // 0xC0000011
+const STATUS_REPARSE: i32 = 0x0000_0104;
+const STATUS_REPARSE_POINT_ENCOUNTERED: i32 = -1073740533; // 0xC000_050B
+const STATUS_NO_MORE_FILES: i32 = -2147483642; // 0x8000_0006
+const STATUS_NO_SUCH_FILE: i32 = -1073741809; // 0xC000_000F
+const STATUS_END_OF_FILE: i32 = -1073741807; // 0xC000_0011
 
 // @Volatile: exact 16-byte Win64 `IO_STATUS_BLOCK` binary layout (`wdm.h`).
 public data FastIoStatus [copy] {
@@ -553,7 +553,7 @@ machine read_tiered_nt(
     total: u64,
     chunk_limit: u64
 ) -> |fs|::IoResult
-    requires handle != 0 && handle != -1 && output.length <= 4294967295u64 && chunk_limit > 0u64 && chunk_limit <= 1048576u64
+    requires handle != 0 && handle != -1 && output.length <= 0xFFFF_FFFFu64 && chunk_limit > 0u64 && chunk_limit <= 0x0010_0000u64
     blocks?
     terminates?
     reaches |fs_auth|::FilesystemContentRead
@@ -594,9 +594,9 @@ machine read_tiered_nt(
                                 },
                                 false -> {
                                     next_total = updated_total;
-                                    next_limit = match chunk_limit <= 262144u64 {
+                                    next_limit = match chunk_limit <= 0x0004_0000u64 {
                                         true -> chunk_limit * 4u64,
-                                        false -> 1048576u64
+                                        false -> 0x0010_0000u64
                                     };
                                     should_continue = true;
                                 }
@@ -607,7 +607,7 @@ machine read_tiered_nt(
             };
         }
     };
-    transition should_continue && next_limit > 0u64 && next_limit <= 1048576u64 {
+    transition should_continue && next_limit > 0u64 && next_limit <= 0x0010_0000u64 {
         true -> blocks? read_tiered_nt(handle, output, next_total, next_limit),
         false -> final_result
     }
@@ -616,10 +616,10 @@ machine read_tiered_nt(
 public WindowsPlatformFastIo satisfies |fast_io|::PlatformFastIo {
     machine stream_chunk_bytes(
     ) -> u64
-        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        ensures result == 0x0004_0000u64 || result == 0x0008_0000u64 || result == 0x0010_0000u64
         reaches none
     {
-        1048576u64
+        0x0010_0000u64
     }
 
     machine fast_open_file_read(
@@ -688,7 +688,7 @@ public WindowsPlatformFastIo satisfies |fast_io|::PlatformFastIo {
         reaches |fs_auth|::FilesystemContentRead
     {
         let raw_handle: i64 = handle.raw;
-        let result_io: |fs|::IoResult = match handle.valid && raw_handle != 0 && raw_handle != -1 && output.length > 0u64 && output.length <= 4294967295u64 {
+        let result_io: |fs|::IoResult = match handle.valid && raw_handle != 0 && raw_handle != -1 && output.length > 0u64 && output.length <= 0xFFFF_FFFFu64 {
             false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
             true -> {
                 mutable io_status: FastIoStatus = FastIoStatus { status: 0i64, information: 0u64 };
@@ -717,7 +717,7 @@ public WindowsPlatformFastIo satisfies |fast_io|::PlatformFastIo {
         reaches |fs_auth|::FilesystemContentRead
     {
         let raw_handle: i64 = handle.raw;
-        transition handle.valid && raw_handle != 0 && raw_handle != -1 && output.length <= 4294967295u64 {
+        transition handle.valid && raw_handle != 0 && raw_handle != -1 && output.length <= 0xFFFF_FFFFu64 {
             true -> blocks? read_tiered_nt(raw_handle, output, 0u64, 65536u64),
             false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other }
         }
@@ -746,7 +746,7 @@ public WindowsPlatformFastIo satisfies |fast_io|::PlatformFastIo {
         terminates?
         reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
     {
-        let result_io: |fs|::IoResult = match output.length > 4294967295u64 {
+        let result_io: |fs|::IoResult = match output.length > 0xFFFF_FFFFu64 {
             true -> blocks? |walker|::read_file_once(path, output),
             false -> {
                 mutable wide: [u16; 512];
@@ -906,7 +906,7 @@ public WindowsPlatformFastIo satisfies |fast_io|::PlatformFastIo {
         terminates?
         reaches |fs_auth|::FilesystemContentRead
     {
-        let result_io: |fs|::IoResult = match output.length > 4294967295u64 {
+        let result_io: |fs|::IoResult = match output.length > 0xFFFF_FFFFu64 {
             true -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
             false -> {
                 let handle: |fast_io|::FastFileHandle = blocks? open_relative_handle(directory_handle, directory_buffer, name_offset, name_bytes, open_state);
@@ -916,8 +916,8 @@ public WindowsPlatformFastIo satisfies |fast_io|::PlatformFastIo {
                     true -> {
                         let initial_limit: u64 = match {
                             file_size == 0u64 -> 4096u64,
-                            file_size < 1048576u64 -> file_size + 1u64,
-                            _ -> 1048576u64
+                            file_size < 0x0010_0000u64 -> file_size + 1u64,
+                            _ -> 0x0010_0000u64
                         };
                         let result: |fs|::IoResult = blocks? read_tiered_nt(raw_handle, output, 0u64, initial_limit);
                         _ = blocks? FastFileScalarIo::nt_close(raw_handle);

@@ -55,16 +55,16 @@ use {omega}/language/core/authority/process_authority.omg as proc_auth;
 use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 
-const WORKER_STACK_BYTES: u64 = 4194304u64; // 4 MiB; covers `WalkState`, 64 KiB `FastDirBuffer`, and per-worker scan scratch.
+const WORKER_STACK_BYTES: u64 = 0x0040_0000u64; // 4 MiB; covers `WalkState`, 64 KiB `FastDirBuffer`, and per-worker scan scratch.
 // @Volatile: Win32, Linux, and Darwin ABI constants; must match OS headers (`winbase.h`, `winnt.h`, `unistd.h`).
-const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 65536u32;
-const INFINITE_WAIT_MILLISECONDS: u32 = 4294967295u32;
+const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x0001_0000u32;
+const INFINITE_WAIT_MILLISECONDS: u32 = 0xFFFF_FFFFu32;
 const LINUX_ONLINE_PROCESSORS: i32 = 84i32; // `_SC_NPROCESSORS_ONLN` on Linux glibc.
 const DARWIN_ONLINE_PROCESSORS: i32 = 58i32; // `_SC_NPROCESSORS_ONLN` on Darwin/macOS.
 const WINDOWS_RELATION_CACHE: u32 = 2u32; // `LOGICAL_PROCESSOR_RELATIONSHIP::RelationCache`.
 const WINDOWS_CACHE_LEVEL_L3: u64 = 3u64;
-const WINDOWS_PROCESSOR_INFO_WORDS: u64 = 1024u64;
-const WINDOWS_PROCESSOR_INFO_BYTES: u32 = 8192u32;
+const WINDOWS_PROCESSOR_INFO_WORDS: u64 = 0x0400u64;
+const WINDOWS_PROCESSOR_INFO_BYTES: u32 = 0x2000u32;
 const WINDOWS_CACHE_RECORD_MIN_BYTES: u64 = 48u64; // Minimum `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` Cache record with `GroupMask.Mask` at word +5.
 const WINDOWS_CACHE_RECORD_GROUP_BYTES: u64 = 56u64; // Includes `GroupMask.Group` (u16) at word +6.
 const WINDOWS_MIN_L3_DOMAINS: u64 = 2u64;

@@ -3414,7 +3414,7 @@ machine pair_mask32(
 // Sentinel returned by verify_lanes_exact / verify_lanes_folded instead of
 // FindOffsetResult so the 128-byte candidate-block hot path avoids stack
 // tagged-union zeroing and copying (13.6% -> < 0.8% in regex 1T profiles).
-public const VERIFY_NOT_FOUND: u64 = 0xffffffffffffffffu64;
+public const VERIFY_NOT_FOUND: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 
 // Keep verification and its call arguments outside the vector scan. A block
 // with no candidates marks the first offset left for the narrow tail.
@@ -6199,7 +6199,7 @@ public machine prepare_motif_filter_plan(
         false -> empty_motif_filter_plan(),
         true -> {
             // Strip LF (10) defensively so motifs never cross a line boundary.
-            let lf_clear: u64 = 18446744073709551615u64 ^ (1u64 << 10u64);
+            let lf_clear: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 ^ (1u64 << 10u64);
             let a0: u64 = a_bits0 & lf_clear;
             let b0: u64 = b_bits0 & lf_clear;
             MotifFilterPlan {

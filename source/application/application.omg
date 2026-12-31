@@ -82,20 +82,20 @@ use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 
 // Reserve a probe byte so oversized pattern files never compile as prefixes.
-const PATTERN_BYTES_CAP: u64 = 1048576u64;
+const PATTERN_BYTES_CAP: u64 = 0x0010_0000u64; // 1 MiB
 
 const MAX_ARGV_COUNT: u64 = 256u64;
-const ARGV_BYTES_CAP: u64 = 65536u64;
-const PATH_STORAGE_CAP: u64 = 67108864u64;
-const FILE_LIST_CAP: u64 = 524288u64;
-const MULTILINE_CAP: u64 = 67108864u64;
-const READ_BUFFER_CAP: u64 = 8388608u64;
-const STDIN_BUFFER_CAP: u64 = 16777216u64;
-const STDOUT_BUFFER_CAP: u64 = 262144u64;
-const TRANSCODE_RAW_CHUNK_CAP: u64 = 65536u64;
-const TRANSCODE_UTF8_CHUNK_CAP: u64 = 262144u64;
-const TRANSCODE_SLICE_BUFFER_CAP: u64 = 1048576u64;
-const BINARY_CHECK_BYTES: u64 = 8192u64;
+const ARGV_BYTES_CAP: u64 = 0x0001_0000u64; // 64 KiB
+const PATH_STORAGE_CAP: u64 = 0x0400_0000u64; // 64 MiB
+const FILE_LIST_CAP: u64 = 0x0008_0000u64; // 512K entries
+const MULTILINE_CAP: u64 = 0x0400_0000u64; // 64 MiB
+const READ_BUFFER_CAP: u64 = 0x0080_0000u64; // 8 MiB
+const STDIN_BUFFER_CAP: u64 = 0x0100_0000u64; // 16 MiB
+const STDOUT_BUFFER_CAP: u64 = 0x0004_0000u64; // 256 KiB
+const TRANSCODE_RAW_CHUNK_CAP: u64 = 0x0001_0000u64; // 64 KiB
+const TRANSCODE_UTF8_CHUNK_CAP: u64 = 0x0004_0000u64; // 256 KiB
+const TRANSCODE_SLICE_BUFFER_CAP: u64 = 0x0010_0000u64; // 1 MiB
+const BINARY_CHECK_BYTES: u64 = 0x2000u64; // 8 KiB
 
 data ArgvTable {
     count: u64; // Populated entries in spans; invariant: count <= MAX_ARGV_COUNT (256).
@@ -6745,7 +6745,7 @@ machine accumulate_stats(
 ) -> bool8
     reaches none
 {
-    let limit: u64 = 18446744073709551615u64;
+    let limit: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
     let accumulated_ok: bool8 = match {
         totals.files_searched > limit - stats.files_searched || totals.files_matched > limit - stats.files_matched || totals.lines_matched > limit - stats.lines_matched || totals.matches_found > limit - stats.matches_found || totals.bytes_searched > limit - stats.bytes_searched ->
             false,
