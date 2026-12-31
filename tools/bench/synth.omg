@@ -1,0 +1,1039 @@
+// Pure-Omega deterministic synthetic corpus generator for structured logs,
+// minified JS bundles, multilingual UTF-8 prose, adversarial false-positive
+// storms, heavy .gitignore monorepo trees, and multi-pattern (-f) files.
+//
+// Zero data is committed into git: corpora are generated on the fly into
+// `<cache_dir>/synth_v1/` (or `<cache_dir>/ephemeral_synth/` and deleted on
+// exit when `--ephemeral` is specified), and scaled down for `--smoke`.
+
+use support.omg;
+use bench/types.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+
+const FLUSH_WATERMARK: u64 = 0x0000_F000u64; // Flush once >= 60 KiB accumulated.
+
+const FULL_LOGS_BYTES: u64 = 0x1000_0000u64; // 256 MiB structured NDJSON logs.
+const FULL_MINIFIED_BYTES: u64 = 0x0400_0000u64; // 64 MiB minified JS (1 MiB lines).
+const FULL_UTF8_BYTES: u64 = 0x0400_0000u64; // 64 MiB multilingual UTF-8 text.
+const FULL_ADVERSARIAL_BYTES: u64 = 0x0800_0000u64; // 128 MiB near-miss + dense storm.
+const FULL_MONOREPO_SRC_FILES: u64 = 2000u64;
+const FULL_MONOREPO_IGNORED_FILES: u64 = 3000u64;
+const FULL_MONOREPO_BIG_BYTES: u64 = 0x0240_0000u64; // 36 MiB mixed big file in dir walk.
+
+const SMOKE_SMALL_BYTES: u64 = 0x0002_0000u64; // 128 KiB per smoke file.
+const SMOKE_MONOREPO_SRC_FILES: u64 = 24u64;
+const SMOKE_MONOREPO_IGNORED_FILES: u64 = 24u64;
+const SMOKE_MONOREPO_BIG_BYTES: u64 = 0x0001_0000u64; // 64 KiB smoke big file.
+
+const PRNG_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15u64;
+const PRNG_MUL1: u64 = 0xBF58_476D_1CE4_E5B9u64;
+const PRNG_MUL2: u64 = 0x94D0_49BB_1331_11EBu64;
+
+data SplitMix64 [copy] {
+    state: u64;
+}
+
+machine next_u64(
+    rng: @mutable SplitMix64
+) -> u64
+    reaches none
+{
+    rng.state = rng.state +% PRNG_GAMMA;
+    let mixed_a: u64 = (rng.state ^ (rng.state >> 30u64)) *% PRNG_MUL1;
+    let mixed_b: u64 = (mixed_a ^ (mixed_a >> 27u64)) *% PRNG_MUL2;
+    mixed_b ^ (mixed_b >> 31u64)
+}
+
+machine write_all_file(
+    handle: |fs|::File,
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= bytes.length
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentWrite
+{
+    mutable keep_going: bool8 = false;
+    mutable next_offset: u64 = offset;
+    mutable ok: bool8 = false;
+    match offset >= bytes.length {
+        true -> {
+            ok = true;
+        },
+        false ->
+            match blocks? |fs|::Filesystem::write(handle, @bytes[offset..bytes.length]) {
+                |fs|::IoResult::Ok { count } ->
+                    match count > 0u64 && count <= bytes.length - offset {
+                        true -> {
+                            next_offset = offset + count;
+                            keep_going = true;
+                        },
+                        false -> {}
+                    },
+                |fs|::IoResult::Error { kind as _ } -> {}
+            }
+    };
+    transition keep_going && next_offset <= bytes.length {
+        true -> blocks? write_all_file(handle, bytes, next_offset),
+        false -> ok
+    }
+}
+
+machine push_hex_digits(
+    dst: @mutable [u8],
+    offset: u64,
+    value: u64,
+    digit_count: u64
+) -> u64
+    requires offset <= dst.length && digit_count <= 16u64
+    ensures result <= dst.length
+    reaches none
+    terminates by digit_count
+{
+    let done: bool8 = digit_count == 0u64 || offset >= dst.length;
+    let shift_bits: u64 = match done {
+        true -> 0u64,
+        false -> (digit_count - 1u64) * 4u64
+    };
+    let nibble: u64 = (value >> shift_bits) & 0x0Fu64;
+    let ascii_digit: u8 = match nibble < 10u64 {
+        true -> (48u64 + nibble) as u8,
+        false -> (87u64 + nibble) as u8
+    };
+    let next_offset: u64 = match done {
+        true -> offset,
+        false -> |support|::push_byte(dst, offset, ascii_digit)
+    };
+    transition done {
+        true -> offset,
+        false -> push_hex_digits(dst, next_offset, value, digit_count - 1u64)
+    }
+}
+
+machine push_two_digits(
+    dst: @mutable [u8],
+    offset: u64,
+    value: u64
+) -> u64
+    requires offset <= dst.length
+    ensures result <= dst.length
+    reaches none
+{
+    let clamped: u64 = value % 100u64;
+    let tens: u8 = (48u64 + (clamped / 10u64)) as u8;
+    let ones: u8 = (48u64 + (clamped % 10u64)) as u8;
+    let pos1: u64 = |support|::push_byte(dst, offset, tens);
+    |support|::push_byte(dst, pos1, ones)
+}
+
+// Generate `logs_256m.ndjson`: structured NDJSON application & HTTP access logs.
+machine generate_logs_file(
+    dest_path: @[u8],
+    target_bytes: u64
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let existing: u64 = blocks? |support|::file_size_of(dest_path);
+    let result_bytes: u64 = match existing >= target_bytes {
+        true -> existing,
+        false ->
+            match !|byte_obs|::no_nul(dest_path) || !blocks? |support|::ensure_parent_dir(dest_path) {
+                true -> 0u64,
+                false ->
+                    match blocks? |fs|::Filesystem::create(dest_path as + |fs_paths|::Path) {
+                        |fs|::OpenResult::Error { kind as _ } -> 0u64,
+                        |fs|::OpenResult::Ok { file as out_handle } -> {
+                            mutable chunk: [u8; 65536];
+                            mutable rng: SplitMix64 = SplitMix64 { state: 0x1065_BEEF_CAFE_0001u64 };
+                            let written: u64 = blocks? fill_logs(out_handle, @mutable chunk[..], 0u64, 0u64, 0u64, target_bytes, @mutable rng);
+                            _ = blocks? |fs|::Filesystem::close(out_handle);
+                            written
+                        }
+                    }
+            }
+    };
+    result_bytes
+
+    machine fill_logs(
+        handle: |fs|::File,
+        chunk: @mutable [u8],
+        buf_len: u64,
+        total_written: u64,
+        line_index: u64,
+        target_bytes: u64,
+        rng: @mutable SplitMix64
+    ) -> u64
+        requires buf_len <= chunk.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let reached_target: bool8 = total_written +| buf_len >= target_bytes;
+        mutable next_total: u64 = total_written;
+        mutable next_buf_len: u64 = buf_len;
+        mutable write_ok: bool8 = true;
+
+        match reached_target {
+            true ->
+                match buf_len > 0u64 {
+                    true -> {
+                        write_ok = blocks? write_all_file(handle, @chunk[0u64..buf_len], 0u64);
+                        next_total = total_written +| buf_len;
+                        next_buf_len = 0u64;
+                    },
+                    false -> {}
+                },
+            false -> {
+                let sample: u64 = next_u64(rng);
+                let second_slot: u64 = (line_index / 4096u64) % 60u64;
+                let minute_slot: u64 = match (line_index & 0x0FFFu64) == 77u64 {
+                    true -> 22u64,
+                    false -> (10u64 + ((line_index / 2048u64) % 45u64))
+                };
+                let is_rare_req: bool8 = line_index == 137u64 || (line_index > 0u64 && (line_index & 0x0007_FFFFu64) == 1337u64);
+                let is_rare_ip: bool8 = line_index == 211u64 || (line_index & 0x0001_FFFFu64) == 409u64;
+                let severity_bucket: u64 = sample & 0x03FFu64;
+                let level_str: @[u8] = match {
+                    severity_bucket == 0u64 -> "FATAL",
+                    severity_bucket <= 12u64 -> "ERROR",
+                    severity_bucket <= 80u64 -> "WARN",
+                    _ -> "INFO"
+                };
+                let status_str: @[u8] = match {
+                    severity_bucket == 0u64 -> "503",
+                    severity_bucket <= 6u64 -> "502",
+                    severity_bucket <= 12u64 -> "500",
+                    severity_bucket <= 60u64 -> "404",
+                    severity_bucket <= 110u64 -> "304",
+                    _ -> "200"
+                };
+                let endpoint_str: @[u8] = match (sample >> 12u64) & 0x03u64 {
+                    0u64 -> "/api/v2/search",
+                    1u64 -> "/api/v2/index/status",
+                    2u64 -> "/api/v2/checkout/confirm",
+                    _ -> "/healthz"
+                };
+
+                let p0: u64 = |support|::push_bytes(chunk, next_buf_len, "{\"ts\":\"2026-12-31T14:");
+                let p1: u64 = push_two_digits(chunk, p0, minute_slot);
+                let p2: u64 = |support|::push_byte(chunk, p1, 58u8);
+                let p3: u64 = push_two_digits(chunk, p2, second_slot);
+                let p4: u64 = |support|::push_bytes(chunk, p3, ".125Z\",\"level\":\"");
+                let p5: u64 = |support|::push_bytes(chunk, p4, level_str);
+                let p6: u64 = |support|::push_bytes(chunk, p5, "\",\"status\":");
+                let p7: u64 = |support|::push_bytes(chunk, p6, status_str);
+                let p8: u64 = |support|::push_bytes(chunk, p7, ",\"ip\":\"");
+                let p9: u64 = match is_rare_ip {
+                    true -> {
+                        let ip0: u64 = |support|::push_bytes(chunk, p8, "203.0.113.");
+                        |support|::push_u64(chunk, ip0, (sample >> 24u64) & 0xFFu64)
+                    },
+                    false -> {
+                        let ip0: u64 = |support|::push_bytes(chunk, p8, "10.24.");
+                        let ip1: u64 = |support|::push_u64(chunk, ip0, (sample >> 16u64) & 0xFFu64);
+                        let ip2: u64 = |support|::push_byte(chunk, ip1, 46u8);
+                        |support|::push_u64(chunk, ip2, (sample >> 24u64) & 0xFFu64)
+                    }
+                };
+                let p10: u64 = |support|::push_bytes(chunk, p9, "\",\"req\":\"");
+                let p11: u64 = match is_rare_req {
+                    true -> |support|::push_bytes(chunk, p10, "req-deadbeef-9999"),
+                    false -> {
+                        let u0: u64 = push_hex_digits(chunk, p10, sample, 8u64);
+                        let u1: u64 = |support|::push_byte(chunk, u0, 45u8);
+                        let u2: u64 = push_hex_digits(chunk, u1, sample >> 32u64, 4u64);
+                        let u3: u64 = |support|::push_bytes(chunk, u2, "-4");
+                        push_hex_digits(chunk, u3, sample >> 48u64, 3u64)
+                    }
+                };
+                let p12: u64 = |support|::push_bytes(chunk, p11, "\",\"path\":\"");
+                let p13: u64 = |support|::push_bytes(chunk, p12, endpoint_str);
+                let p14: u64 = |support|::push_bytes(chunk, p13, "\",\"ms\":");
+                let p15: u64 = |support|::push_u64(chunk, p14, (sample >> 40u64) & 0x03FFu64);
+                let p16: u64 = |support|::push_bytes(chunk, p15, "}\n");
+                next_buf_len = p16;
+
+                match next_buf_len >= FLUSH_WATERMARK {
+                    true -> {
+                        write_ok = blocks? write_all_file(handle, @chunk[0u64..next_buf_len], 0u64);
+                        next_total = total_written +| next_buf_len;
+                        next_buf_len = 0u64;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        let safe_buf_len: u64 = |support|::min_u64(next_buf_len, chunk.length);
+
+        transition !reached_target && write_ok {
+            true -> blocks? fill_logs(handle, chunk, safe_buf_len, next_total, line_index +| 1u64, target_bytes, rng),
+            false -> next_total
+        }
+    }
+}
+
+// Generate `minified_64m.js`: huge single lines (256 KiB - 1 MiB per line) mimicking
+// webpack/esbuild production bundles to stress line-bound scanning and buffer growth.
+machine generate_minified_file(
+    dest_path: @[u8],
+    target_bytes: u64,
+    line_target_bytes: u64
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let existing: u64 = blocks? |support|::file_size_of(dest_path);
+    let result_bytes: u64 = match existing >= target_bytes {
+        true -> existing,
+        false ->
+            match !|byte_obs|::no_nul(dest_path) || !blocks? |support|::ensure_parent_dir(dest_path) {
+                true -> 0u64,
+                false ->
+                    match blocks? |fs|::Filesystem::create(dest_path as + |fs_paths|::Path) {
+                        |fs|::OpenResult::Error { kind as _ } -> 0u64,
+                        |fs|::OpenResult::Ok { file as out_handle } -> {
+                            mutable chunk: [u8; 65536];
+                            mutable rng: SplitMix64 = SplitMix64 { state: 0x0000_0000_B0AD_1E55u64 };
+                            let written: u64 = blocks? fill_minified(
+                                out_handle,
+                                @mutable chunk[..],
+                                0u64,
+                                0u64,
+                                0u64,
+                                target_bytes,
+                                line_target_bytes,
+                                @mutable rng
+                            );
+                            _ = blocks? |fs|::Filesystem::close(out_handle);
+                            written
+                        }
+                    }
+            }
+    };
+    result_bytes
+
+    machine fill_minified(
+        handle: |fs|::File,
+        chunk: @mutable [u8],
+        buf_len: u64,
+        total_written: u64,
+        line_bytes: u64,
+        target_bytes: u64,
+        line_target_bytes: u64,
+        rng: @mutable SplitMix64
+    ) -> u64
+        requires buf_len <= chunk.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let reached_target: bool8 = total_written +| buf_len >= target_bytes;
+        mutable next_total: u64 = total_written;
+        mutable next_buf_len: u64 = buf_len;
+        mutable next_line_bytes: u64 = line_bytes;
+        mutable write_ok: bool8 = true;
+
+        match reached_target {
+            true -> {
+                next_buf_len = |support|::push_byte(chunk, next_buf_len, 10u8);
+                write_ok = blocks? write_all_file(handle, @chunk[0u64..next_buf_len], 0u64);
+                next_total = total_written +| next_buf_len;
+                next_buf_len = 0u64;
+            },
+            false -> {
+                let sample: u64 = next_u64(rng);
+                let fragment: @[u8] = match sample & 0x07u64 {
+                    0u64 -> "function _e(t,n){return t&&t.__esModule?t:{default:t}}var r=Object.defineProperty;",
+                    1u64 -> "const a=Array.prototype.slice.call(arguments,0);if(a.length>4){return a.map(u=>u.id)}",
+                    2u64 -> "export class WidgetRenderer{constructor(e){this.node=e;this.dirty=false}flush(){return 1}}",
+                    3u64 -> "try{const p=JSON.parse(raw);if(p&&p.items)return p.items.reduce((s,x)=>s+x.w,0)}catch(_){}",
+                    4u64 -> "let h=0;for(let k=0;k<buf.length;k++){h=(h*31+buf.charCodeAt(k))|0}return h>>>0;",
+                    5u64 -> "Object.keys(cfg).forEach(k=>{if(cfg[k]!==undefined)out[k]=String(cfg[k]).trim()});",
+                    6u64 -> "const dispatch=(act,st)=>act.type==='RESET'?{count:0}:{count:st.count+act.delta};",
+                    _ -> "Promise.resolve(ctx).then(v=>v.ready?v.commit():v.abort('timeout'));"
+                };
+                let before_len: u64 = next_buf_len;
+                let after_frag: u64 = |support|::push_bytes(chunk, next_buf_len, fragment);
+                // Inject a rare needle once per ~8 MiB (and once near the start for smoke).
+                let emit_rare: bool8 = (total_written == 0u64 && line_bytes == 0u64) || ((sample & 0x0003_FFFFu64) == 0x0001_2345u64);
+                let after_rare: u64 = match emit_rare {
+                    true -> |support|::push_bytes(chunk, after_frag, "/*MINIFIED_RARE_ANCHOR_9001*/"),
+                    false -> after_frag
+                };
+                next_line_bytes = next_line_bytes +| (after_rare -| before_len);
+                let after_nl: u64 = match next_line_bytes >= line_target_bytes {
+                    true -> {
+                        next_line_bytes = 0u64;
+                        |support|::push_byte(chunk, after_rare, 10u8)
+                    },
+                    false -> after_rare
+                };
+                let clamped_len: u64 = |support|::min_u64(after_nl, chunk.length);
+                next_buf_len = clamped_len;
+                match clamped_len >= FLUSH_WATERMARK {
+                    true -> {
+                        write_ok = blocks? write_all_file(handle, @chunk[0u64..clamped_len], 0u64);
+                        next_total = total_written +| clamped_len;
+                        next_buf_len = 0u64;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        let safe_buf_len: u64 = |support|::min_u64(next_buf_len, chunk.length);
+
+        transition !reached_target && write_ok {
+            true -> blocks? fill_minified(handle, chunk, safe_buf_len, next_total, next_line_bytes, target_bytes, line_target_bytes, rng),
+            false -> next_total
+        }
+    }
+}
+
+// Generate `utf8_64m.txt`: multilingual UTF-8 prose with accented Latin, Cyrillic,
+// Greek, CJK, and emoji to stress Unicode case folding and `\b`/`\w` matching.
+machine generate_utf8_file(
+    dest_path: @[u8],
+    target_bytes: u64
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let existing: u64 = blocks? |support|::file_size_of(dest_path);
+    let result_bytes: u64 = match existing >= target_bytes {
+        true -> existing,
+        false ->
+            match !|byte_obs|::no_nul(dest_path) || !blocks? |support|::ensure_parent_dir(dest_path) {
+                true -> 0u64,
+                false ->
+                    match blocks? |fs|::Filesystem::create(dest_path as + |fs_paths|::Path) {
+                        |fs|::OpenResult::Error { kind as _ } -> 0u64,
+                        |fs|::OpenResult::Ok { file as out_handle } -> {
+                            mutable chunk: [u8; 65536];
+                            mutable rng: SplitMix64 = SplitMix64 { state: 0x0000_0000_07F8_C0DEu64 };
+                            let written: u64 = blocks? fill_utf8(out_handle, @mutable chunk[..], 0u64, 0u64, 0u64, target_bytes, @mutable rng);
+                            _ = blocks? |fs|::Filesystem::close(out_handle);
+                            written
+                        }
+                    }
+            }
+    };
+    result_bytes
+
+    machine fill_utf8(
+        handle: |fs|::File,
+        chunk: @mutable [u8],
+        buf_len: u64,
+        total_written: u64,
+        line_index: u64,
+        target_bytes: u64,
+        rng: @mutable SplitMix64
+    ) -> u64
+        requires buf_len <= chunk.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let reached_target: bool8 = total_written +| buf_len >= target_bytes;
+        mutable next_total: u64 = total_written;
+        mutable next_buf_len: u64 = buf_len;
+        mutable write_ok: bool8 = true;
+
+        match reached_target {
+            true ->
+                match buf_len > 0u64 {
+                    true -> {
+                        write_ok = blocks? write_all_file(handle, @chunk[0u64..buf_len], 0u64);
+                        next_total = total_written +| buf_len;
+                        next_buf_len = 0u64;
+                    },
+                    false -> {}
+                },
+            false -> {
+                let sample: u64 = next_u64(rng);
+                let line_str: @[u8] = match {
+                    line_index == 11u64 || (sample & 0x03FFu64) == 7u64 -> "Parisian CAFÉ espresso menu and résumé review — naïve benchmark entry\n",
+                    line_index == 17u64 || (sample & 0x03FFu64) == 19u64 ->
+                        "Добро пожаловать: ПРИВЕТ мир и высокопроизводительный поиск текста\n",
+                    line_index == 23u64 || (sample & 0x03FFu64) == 31u64 ->
+                        "日本語ドキュメント: 高性能検索エンジンとユニコード正規表現テスト\n",
+                    line_index == 29u64 || (sample & 0x03FFu64) == 43u64 -> "The protégé visited the café beside Ωmega plaza with café-latte notes\n",
+                    (sample & 0x03u64) == 0u64 -> "Standard multilingual log line with ASCII payload and UTF-8 markers: αβγδ — ΔΣΩ\n",
+                    (sample & 0x03u64) == 1u64 -> "Überprüfung der Speicherverwaltung für große Dateien ohne Kopieraufwand.\n",
+                    (sample & 0x03u64) == 2u64 -> "Texto en español sobre búsqueda rápida de patrones en sistemas modernos.\n",
+                    _ -> "한국어 텍스트 스트림과 함께 다양한 유니코드 문자를 테스트합니다. 2026-12-31\n"
+                };
+                next_buf_len = |support|::push_bytes(chunk, next_buf_len, line_str);
+                match next_buf_len >= FLUSH_WATERMARK {
+                    true -> {
+                        write_ok = blocks? write_all_file(handle, @chunk[0u64..next_buf_len], 0u64);
+                        next_total = total_written +| next_buf_len;
+                        next_buf_len = 0u64;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        let safe_buf_len: u64 = |support|::min_u64(next_buf_len, chunk.length);
+
+        transition !reached_target && write_ok {
+            true -> blocks? fill_utf8(handle, chunk, safe_buf_len, next_total, line_index +| 1u64, target_bytes, rng),
+            false -> next_total
+        }
+    }
+}
+
+// Generate `adversarial_128m.txt`: combines near-miss prefix false-positive
+// storms (`PM_RESUM_X`, `static_inline_fake`) with 90%-density `DENSE_HIT_TOKEN` lines.
+machine generate_adversarial_file(
+    dest_path: @[u8],
+    target_bytes: u64
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let existing: u64 = blocks? |support|::file_size_of(dest_path);
+    let result_bytes: u64 = match existing >= target_bytes {
+        true -> existing,
+        false ->
+            match !|byte_obs|::no_nul(dest_path) || !blocks? |support|::ensure_parent_dir(dest_path) {
+                true -> 0u64,
+                false ->
+                    match blocks? |fs|::Filesystem::create(dest_path as + |fs_paths|::Path) {
+                        |fs|::OpenResult::Error { kind as _ } -> 0u64,
+                        |fs|::OpenResult::Ok { file as out_handle } -> {
+                            mutable chunk: [u8; 65536];
+                            let written: u64 = blocks? fill_adversarial(out_handle, @mutable chunk[..], 0u64, 0u64, 0u64, target_bytes);
+                            _ = blocks? |fs|::Filesystem::close(out_handle);
+                            written
+                        }
+                    }
+            }
+    };
+    result_bytes
+
+    machine fill_adversarial(
+        handle: |fs|::File,
+        chunk: @mutable [u8],
+        buf_len: u64,
+        total_written: u64,
+        line_index: u64,
+        target_bytes: u64
+    ) -> u64
+        requires buf_len <= chunk.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        let reached_target: bool8 = total_written +| buf_len >= target_bytes;
+        mutable next_total: u64 = total_written;
+        mutable next_buf_len: u64 = buf_len;
+        mutable write_ok: bool8 = true;
+
+        match reached_target {
+            true ->
+                match buf_len > 0u64 {
+                    true -> {
+                        write_ok = blocks? write_all_file(handle, @chunk[0u64..buf_len], 0u64);
+                        next_total = total_written +| buf_len;
+                        next_buf_len = 0u64;
+                    },
+                    false -> {}
+                },
+            false -> {
+                let rem10: u64 = line_index % 10u64;
+                let line_str: @[u8] = match {
+                    line_index == 5u64 || (line_index & 0x0003_FFFFu64) == 777u64 ->
+                        "static inline int real_pm_entry(void) { return PM_RESUME; } DENSE_HIT_TOKEN\n",
+                    rem10 == 0u64 -> "PM_RESUM_X static int not_inline_fn(void) { return EXPORT_SYMBOL_FAKE; }\n",
+                    _ -> "PM_RESUM_X static int fake_inline_probe(void) { DENSE_HIT_TOKEN; return 0; }\n"
+                };
+                next_buf_len = |support|::push_bytes(chunk, next_buf_len, line_str);
+                match next_buf_len >= FLUSH_WATERMARK {
+                    true -> {
+                        write_ok = blocks? write_all_file(handle, @chunk[0u64..next_buf_len], 0u64);
+                        next_total = total_written +| next_buf_len;
+                        next_buf_len = 0u64;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        let safe_buf_len: u64 = |support|::min_u64(next_buf_len, chunk.length);
+
+        transition !reached_target && write_ok {
+            true -> blocks? fill_adversarial(handle, chunk, safe_buf_len, next_total, line_index +| 1u64, target_bytes),
+            false -> next_total
+        }
+    }
+}
+
+// Generate `monorepo_tree/`: nested packages, heavy `.gitignore` pruning
+// (`node_modules/` + `target/`), binary NUL files, and a mixed large file.
+machine generate_monorepo_tree(
+    tree_root: @[u8],
+    src_file_count: u64,
+    ignored_file_count: u64,
+    big_file_bytes: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable marker: [u8; 512];
+    let marker_len: u64 = |support|::join_path(tree_root, ".monorepo_ready", @mutable marker[..]);
+    let result_ok: bool8 = match blocks? |support|::is_regular_file(@marker[0u64..marker_len]) {
+        true -> true,
+        false -> {
+            let ig_ok: bool8 = blocks? |support|::write_file_at(tree_root, ".gitignore", "node_modules/\ntarget/\n*.generated.tmp\n");
+            let src_ok: bool8 = blocks? write_source_files(tree_root, 0u64, src_file_count);
+            let ign_ok: bool8 = blocks? write_ignored_files(tree_root, 0u64, ignored_file_count);
+            let bin_payload: [u8; 24] = [
+                77u8, 79u8, 78u8, 79u8, 82u8, 69u8, 80u8, 79u8, 95u8, 78u8, 69u8, 69u8, 68u8, 76u8, 69u8, 0u8, 0u8, 255u8, 1u8, 2u8, 3u8, 4u8, 5u8, 10u8
+            ];
+            let bin_ok: bool8 = blocks? |support|::write_file_at(tree_root, "assets/blob.bin", @bin_payload[..]);
+            mutable big_path: [u8; 512];
+            let big_len: u64 = |support|::join_path(tree_root, "packages/core/generated_table.txt", @mutable big_path[..]);
+            let big_written: u64 = blocks? generate_big_monorepo_file(@big_path[0u64..big_len], big_file_bytes);
+            let mark_ok: bool8 = match ig_ok && src_ok && ign_ok && bin_ok && big_written >= big_file_bytes {
+                true -> blocks? |support|::write_file_at(tree_root, ".monorepo_ready", "ok\n"),
+                false -> false
+            };
+            mark_ok
+        }
+    };
+    result_ok
+
+    machine write_source_files(
+        tree_root: @[u8],
+        file_index: u64,
+        total_files: u64
+    ) -> bool8
+        requires file_index <= total_files
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let done: bool8 = file_index >= total_files;
+        let ok_now: bool8 = match done {
+            true -> true,
+            false -> {
+                mutable rel: [u8; 128];
+                let p0: u64 = |support|::copy_slice(@mutable rel[..], "packages/pkg_");
+                let p1: u64 = |support|::push_u64(@mutable rel[..], p0, file_index % 32u64);
+                let p2: u64 = |support|::push_bytes(@mutable rel[..], p1, "/src/mod_");
+                let p3: u64 = |support|::push_u64(@mutable rel[..], p2, file_index);
+                let p4: u64 = |support|::push_bytes(@mutable rel[..], p3, ".ts");
+                let content: @[u8] = match (file_index % 25u64) == 0u64 {
+                    true -> "export function handler(ctx: Context): number {\n  return MONOREPO_NEEDLE + ctx.id;\n}\n",
+                    false -> "export function helper(value: number): number {\n  return (value * 31) ^ 0x55aa;\n}\n"
+                };
+                blocks? |support|::write_file_at(tree_root, @rel[0u64..p4], content)
+            }
+        };
+        transition !done && ok_now {
+            true -> blocks? write_source_files(tree_root, file_index + 1u64, total_files),
+            false -> ok_now
+        }
+    }
+
+    machine write_ignored_files(
+        tree_root: @[u8],
+        file_index: u64,
+        total_files: u64
+    ) -> bool8
+        requires file_index <= total_files
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let done: bool8 = file_index >= total_files;
+        let ok_now: bool8 = match done {
+            true -> true,
+            false -> {
+                mutable rel: [u8; 128];
+                let prefix: @[u8] = match (file_index & 1u64) == 0u64 {
+                    true -> "node_modules/dep_",
+                    false -> "target/build_"
+                };
+                let p0: u64 = |support|::copy_slice(@mutable rel[..], prefix);
+                let p1: u64 = |support|::push_u64(@mutable rel[..], p0, file_index % 24u64);
+                let p2: u64 = |support|::push_bytes(@mutable rel[..], p1, "/artifact_");
+                let p3: u64 = |support|::push_u64(@mutable rel[..], p2, file_index);
+                let p4: u64 = |support|::push_bytes(@mutable rel[..], p3, ".js");
+                // Deliberately contains MONOREPO_NEEDLE so any broken .gitignore causes instant parity DIFF!
+                let content: @[u8] = "/* IGNORED */ const x = MONOREPO_NEEDLE; module.exports = x;\n";
+                blocks? |support|::write_file_at(tree_root, @rel[0u64..p4], content)
+            }
+        };
+        transition !done && ok_now {
+            true -> blocks? write_ignored_files(tree_root, file_index + 1u64, total_files),
+            false -> ok_now
+        }
+    }
+
+    machine generate_big_monorepo_file(
+        dest_path: @[u8],
+        target_bytes: u64
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let result_bytes: u64 = match !|byte_obs|::no_nul(dest_path) || !blocks? |support|::ensure_parent_dir(dest_path) {
+            true -> 0u64,
+            false ->
+                match blocks? |fs|::Filesystem::create(dest_path as + |fs_paths|::Path) {
+                    |fs|::OpenResult::Error { kind as _ } -> 0u64,
+                    |fs|::OpenResult::Ok { file as out_handle } -> {
+                        mutable chunk: [u8; 65536];
+                        let written: u64 = blocks? fill_big(out_handle, @mutable chunk[..], 0u64, 0u64, 0u64, target_bytes);
+                        _ = blocks? |fs|::Filesystem::close(out_handle);
+                        written
+                    }
+                }
+        };
+        result_bytes
+
+        machine fill_big(
+            handle: |fs|::File,
+            chunk: @mutable [u8],
+            buf_len: u64,
+            total_written: u64,
+            line_index: u64,
+            target_bytes: u64
+        ) -> u64
+            requires buf_len <= chunk.length
+            blocks?
+            terminates?
+            reaches |fs_auth|::FilesystemContentWrite
+        {
+            let reached_target: bool8 = total_written +| buf_len >= target_bytes;
+            mutable next_total: u64 = total_written;
+            mutable next_buf_len: u64 = buf_len;
+            mutable write_ok: bool8 = true;
+
+            match reached_target {
+                true ->
+                    match buf_len > 0u64 {
+                        true -> {
+                            write_ok = blocks? write_all_file(handle, @chunk[0u64..buf_len], 0u64);
+                            next_total = total_written +| buf_len;
+                            next_buf_len = 0u64;
+                        },
+                        false -> {}
+                    },
+                false -> {
+                    let row: @[u8] = match (line_index & 0xFFFFu64) == 42u64 {
+                        true -> "const TABLE_SENTINEL = MONOREPO_NEEDLE; // generated entry\n",
+                        false -> "const TABLE_ENTRY = 0x12345678; // padding generated lookup table row\n"
+                    };
+                    next_buf_len = |support|::push_bytes(chunk, next_buf_len, row);
+                    match next_buf_len >= FLUSH_WATERMARK {
+                        true -> {
+                            write_ok = blocks? write_all_file(handle, @chunk[0u64..next_buf_len], 0u64);
+                            next_total = total_written +| next_buf_len;
+                            next_buf_len = 0u64;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+            let safe_buf_len: u64 = |support|::min_u64(next_buf_len, chunk.length);
+
+            transition !reached_target && write_ok {
+                true -> blocks? fill_big(handle, chunk, safe_buf_len, next_total, line_index +| 1u64, target_bytes),
+                false -> next_total
+            }
+        }
+    }
+}
+
+// Generate pattern files with `pattern_count` literal identifiers for `-f` scaling tests.
+// Includes real Linux symbols mixed with unique synthetic symbols so matches are realistic.
+machine generate_pattern_file(
+    dest_path: @[u8],
+    pattern_count: u64
+) -> bool8
+    requires pattern_count >= 10u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let existing: u64 = blocks? |support|::file_size_of(dest_path);
+    let result_ok: bool8 = match existing > 0u64 {
+        true -> true,
+        false -> {
+            mutable payload: [u8; 16384];
+            let p0: u64 = |support|::copy_slice(
+                @mutable payload[..],
+                "PM_RESUME\nEXPORT_SYMBOL_GPL\nspin_lock_irqsave\nmutex_lock_interruptible\nrcu_read_lock\ndown_read_trylock\nERR_SYS\nPME_TURN_OFF\nLINK_REQ_RST\nCFG_BME_EVT\n"
+            );
+            let total_len: u64 = append_synth_patterns(@mutable payload[..], p0, 10u64, pattern_count);
+            blocks? |support|::write_file_direct(dest_path, @payload[0u64..total_len])
+        }
+    };
+    result_ok
+
+    machine append_synth_patterns(
+        dst: @mutable [u8],
+        offset: u64,
+        current_index: u64,
+        target_count: u64
+    ) -> u64
+        requires offset <= dst.length && current_index <= target_count
+        ensures result <= dst.length
+        reaches none
+        terminates by target_count - current_index
+    {
+        let done: bool8 = current_index >= target_count;
+        let next_offset: u64 = match done {
+            true -> offset,
+            false -> {
+                let p0: u64 = |support|::push_bytes(dst, offset, "KTOK_");
+                let p1: u64 = |support|::push_u64(dst, p0, current_index);
+                |support|::push_byte(dst, p1, 10u8)
+            }
+        };
+        transition done {
+            true -> offset,
+            false -> append_synth_patterns(dst, next_offset, current_index + 1u64, target_count)
+        }
+    }
+}
+
+// Prepare all deterministic synthetic corpora needed by `suite_kind`.
+public machine prepare_synth_corpora(
+    cache_dir: @[u8],
+    smoke_mode: bool8,
+    ephemeral: bool8,
+    suite_kind: u64,
+    corpora: @mutable |types|::CorpusSet
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let subdir: @[u8] = match {
+        smoke_mode -> "smoke/synth",
+        ephemeral -> "ephemeral_synth",
+        _ -> "synth_v1"
+    };
+    corpora.synth_root_len = |support|::join_path(cache_dir, subdir, @mutable corpora.synth_root_buf[..]);
+    let synth_root: @[u8] = @corpora.synth_root_buf[0u64..|support|::min_u64(corpora.synth_root_len, |types|::PATH_BUF_CAP)];
+
+    let want_logs: bool8 = smoke_mode || |types|::need_logs_corpus(suite_kind);
+    let want_stress: bool8 = smoke_mode || |types|::need_stress_corpora(suite_kind);
+    mutable ok: bool8 = true;
+
+    match want_logs {
+        true -> {
+            let target_logs: u64 = match smoke_mode {
+                true -> SMOKE_SMALL_BYTES,
+                false -> FULL_LOGS_BYTES
+            };
+            corpora.logs_file_len = |support|::join_path(synth_root, "logs_256m.ndjson", @mutable corpora.logs_file_buf[..]);
+            let logs_path: @[u8] = @corpora.logs_file_buf[0u64..|support|::min_u64(corpora.logs_file_len, |types|::PATH_BUF_CAP)];
+            match blocks? |support|::file_size_of(logs_path) < target_logs {
+                true -> {
+                    |console|::Console::write_line("[synth] Generating structured NDJSON log corpus...");
+                },
+                false -> {}
+            };
+            corpora.logs_bytes = blocks? generate_logs_file(logs_path, target_logs);
+            match corpora.logs_bytes < target_logs {
+                true -> {
+                    ok = false;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    match want_stress {
+        true -> {
+            let target_minified: u64 = match smoke_mode {
+                true -> SMOKE_SMALL_BYTES,
+                false -> FULL_MINIFIED_BYTES
+            };
+            let line_size: u64 = match smoke_mode {
+                true -> 0x4000u64,
+                false -> 0x0010_0000u64
+            };
+            let target_utf8: u64 = match smoke_mode {
+                true -> SMOKE_SMALL_BYTES,
+                false -> FULL_UTF8_BYTES
+            };
+            let target_adv: u64 = match smoke_mode {
+                true -> SMOKE_SMALL_BYTES,
+                false -> FULL_ADVERSARIAL_BYTES
+            };
+            let src_files: u64 = match smoke_mode {
+                true -> SMOKE_MONOREPO_SRC_FILES,
+                false -> FULL_MONOREPO_SRC_FILES
+            };
+            let ign_files: u64 = match smoke_mode {
+                true -> SMOKE_MONOREPO_IGNORED_FILES,
+                false -> FULL_MONOREPO_IGNORED_FILES
+            };
+            let big_bytes: u64 = match smoke_mode {
+                true -> SMOKE_MONOREPO_BIG_BYTES,
+                false -> FULL_MONOREPO_BIG_BYTES
+            };
+
+            corpora.minified_file_len = |support|::join_path(synth_root, "minified_64m.js", @mutable corpora.minified_file_buf[..]);
+            let minified_path: @[u8] = @corpora.minified_file_buf[0u64..|support|::min_u64(corpora.minified_file_len, |types|::PATH_BUF_CAP)];
+            match blocks? |support|::file_size_of(minified_path) < target_minified {
+                true -> {
+                    |console|::Console::write_line("[synth] Generating minified JS, multilingual UTF-8, adversarial, and monorepo corpora...");
+                },
+                false -> {}
+            };
+            corpora.minified_bytes = blocks? generate_minified_file(minified_path, target_minified, line_size);
+
+            corpora.utf8_file_len = |support|::join_path(synth_root, "utf8_64m.txt", @mutable corpora.utf8_file_buf[..]);
+            let utf8_path: @[u8] = @corpora.utf8_file_buf[0u64..|support|::min_u64(corpora.utf8_file_len, |types|::PATH_BUF_CAP)];
+            corpora.utf8_bytes = blocks? generate_utf8_file(utf8_path, target_utf8);
+
+            corpora.adversarial_file_len = |support|::join_path(synth_root, "adversarial_128m.txt", @mutable corpora.adversarial_file_buf[..]);
+            let adv_path: @[u8] = @corpora.adversarial_file_buf[0u64..|support|::min_u64(corpora.adversarial_file_len, |types|::PATH_BUF_CAP)];
+            corpora.adversarial_bytes = blocks? generate_adversarial_file(adv_path, target_adv);
+
+            corpora.monorepo_tree_len = |support|::join_path(synth_root, "monorepo_tree", @mutable corpora.monorepo_tree_buf[..]);
+            let mono_path: @[u8] = @corpora.monorepo_tree_buf[0u64..|support|::min_u64(corpora.monorepo_tree_len, |types|::PATH_BUF_CAP)];
+            let mono_ok: bool8 = blocks? generate_monorepo_tree(mono_path, src_files, ign_files, big_bytes);
+
+            corpora.patfile_64_len = |support|::join_path(synth_root, "patterns_32.txt", @mutable corpora.patfile_64_buf[..]);
+            let pf64_path: @[u8] = @corpora.patfile_64_buf[0u64..|support|::min_u64(corpora.patfile_64_len, |types|::PATH_BUF_CAP)];
+            let pf64_ok: bool8 = blocks? generate_pattern_file(pf64_path, 32u64);
+
+            corpora.patfile_256_len = |support|::join_path(synth_root, "patterns_128.txt", @mutable corpora.patfile_256_buf[..]);
+            let pf256_path: @[u8] = @corpora.patfile_256_buf[0u64..|support|::min_u64(corpora.patfile_256_len, |types|::PATH_BUF_CAP)];
+            let pf256_ok: bool8 = blocks? generate_pattern_file(pf256_path, 128u64);
+
+            match corpora.minified_bytes < target_minified || corpora.utf8_bytes < target_utf8 || corpora.adversarial_bytes < target_adv || !mono_ok
+                    || !pf64_ok || !pf256_ok {
+                true -> {
+                    ok = false;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    ok
+}
+
+// Prepare compact offline smoke trees for all real-codebase slots so `--smoke`
+// exercises every single suite (linux, polyglot, single, logs, kernels, stress)
+// in under two seconds without touching the network.
+public machine prepare_smoke_real_corpora(
+    cache_dir: @[u8],
+    corpora: @mutable |types|::CorpusSet
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    corpora.linux_tree_len = |support|::join_path(cache_dir, "smoke/linux", @mutable corpora.linux_tree_buf[..]);
+    corpora.linux_single_len = |support|::join_path(cache_dir, "smoke/linux_single.c", @mutable corpora.linux_single_buf[..]);
+    corpora.cpython_tree_len = |support|::join_path(cache_dir, "smoke/cpython", @mutable corpora.cpython_tree_buf[..]);
+    corpora.go_tree_len = |support|::join_path(cache_dir, "smoke/go", @mutable corpora.go_tree_buf[..]);
+    corpora.ts_tree_len = |support|::join_path(cache_dir, "smoke/typescript", @mutable corpora.ts_tree_buf[..]);
+    corpora.rust_tree_len = |support|::join_path(cache_dir, "smoke/rust", @mutable corpora.rust_tree_buf[..]);
+
+    let c_block: @[u8] = "static inline int pm_helper(void) { return PM_RESUME; }\nEXPORT_SYMBOL_GPL(pm_helper);\nERROR: spin_lock_irqsave deadbeef01234567 A42 camelCase\nWARN: ERR_SYS alpha beta gamma delta epsilon\nstruct foo_bar { int x; };\n";
+    mutable payload: [u8; 65536];
+    let payload_len: u64 = fill_repeat(@mutable payload[..], c_block, 0u64, 0u64);
+    let c_slice: @[u8] = @payload[0u64..payload_len];
+
+    let linux_tree: @[u8] = @corpora.linux_tree_buf[0u64..|support|::min_u64(corpora.linux_tree_len, |types|::PATH_BUF_CAP)];
+    let linux_single: @[u8] = @corpora.linux_single_buf[0u64..|support|::min_u64(corpora.linux_single_len, |types|::PATH_BUF_CAP)];
+    let ok0: bool8 = blocks? |support|::write_file_at(linux_tree, "drivers/pm/core.c", c_slice);
+    let ok1: bool8 = blocks? |support|::write_file_at(linux_tree, "include/linux/pm.h", c_slice);
+    let ok2: bool8 = blocks? |support|::write_file_direct(linux_single, c_slice);
+    corpora.linux_single_bytes = blocks? |support|::file_size_of(linux_single);
+
+    let py_tree: @[u8] = @corpora.cpython_tree_buf[0u64..|support|::min_u64(corpora.cpython_tree_len, |types|::PATH_BUF_CAP)];
+    let ok3: bool8 = blocks? |support|::write_file_at(
+        py_tree,
+        "Lib/unicode_helper.py",
+        "def parse_unicode(text):\n    # TODO: optimize Unicode path\n    return text.lower()\n"
+    );
+    let ok4: bool8 = blocks? |support|::write_file_at(py_tree, "Objects/object.c", "PyObject *PyObject_GetAttr(PyObject *obj) { /* FIXME */ return obj; }\n");
+
+    let go_tree: @[u8] = @corpora.go_tree_buf[0u64..|support|::min_u64(corpora.go_tree_len, |types|::PATH_BUF_CAP)];
+    let ok5: bool8 = blocks? |support|::write_file_at(
+        go_tree,
+        "src/net/server.go",
+        "package net\nfunc (s *Server) Handle(ctx context.Context) error {\n\tvar mu sync.Mutex\n\tif err != nil { return err }\n\treturn nil\n}\n"
+    );
+
+    let ts_tree: @[u8] = @corpora.ts_tree_buf[0u64..|support|::min_u64(corpora.ts_tree_len, |types|::PATH_BUF_CAP)];
+    let ok6: bool8 = blocks? |support|::write_file_at(
+        ts_tree,
+        "src/compiler/checker.ts",
+        "export interface DiagnosticMessage { code: number; }\nexport async function checkNode(x: unknown) { return x === undefined; }\n"
+    );
+
+    let rs_tree: @[u8] = @corpora.rust_tree_buf[0u64..|support|::min_u64(corpora.rust_tree_len, |types|::PATH_BUF_CAP)];
+    let ok7: bool8 = blocks? |support|::write_file_at(
+        rs_tree,
+        "library/core/src/ptr.rs",
+        "pub fn read_item(v: Option<u64>) -> u64 {\n    let x = v.unwrap();\n    unsafe { x }\n}\n"
+    );
+
+    ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && corpora.linux_single_bytes > 0u64
+
+    machine fill_repeat(
+        dst: @mutable [u8],
+        block: @[u8],
+        written: u64,
+        count: u64
+    ) -> u64
+        requires written <= dst.length
+        ensures result <= dst.length
+        reaches none
+        terminates by 256u64 -| count
+    {
+        let done: bool8 = count >= 256u64 || block.length == 0u64 || dst.length - written < block.length;
+        let next_written: u64 = match done {
+            true -> written,
+            false -> |support|::push_bytes(dst, written, block)
+        };
+        transition done {
+            true -> written,
+            false -> fill_repeat(dst, block, next_written, count + 1u64)
+        }
+    }
+}
+
+public machine cleanup_ephemeral_synth(
+    corpora: @|types|::CorpusSet
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    match corpora.synth_root_len > 0u64 {
+        true -> {
+            let root_path: @[u8] = @corpora.synth_root_buf[0u64..|support|::min_u64(corpora.synth_root_len, |types|::PATH_BUF_CAP)];
+            |console|::Console::write("[synth] Cleaning up ephemeral synthetic corpora: ");
+            |console|::Console::write_line(root_path);
+            _ = blocks? |support|::remove_dir_tree(root_path);
+        },
+        false -> {}
+    };
+}

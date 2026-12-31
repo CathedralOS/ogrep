@@ -1,10 +1,17 @@
-// Pure-Omega standardized multi-tool benchmark suite (`ogrep-tools suite`).
-// Auto-fetches latest official releases (`ripgrep`, `bgrep`, `rawgrep`,
-// `ugrep` from source when not on PATH), caches `torvalds/linux v6.12` + a
-// deterministic 1.05 GB single-file corpus, runs interleaved warm-cache
-// rounds timed via `TimeHost`, verifies streaming output parity, and emits
-// Markdown + JSON reports.
+// Pure-Omega multi-corpus standardized benchmark CLI (`ogrep-tools suite`).
+// Thin orchestrator delegating to modular subsystems under `tools/bench/`:
+//   - `bench/types.omg`:   configuration, bitflags, measurements, fixed-point geomean
+//   - `bench/corpora.omg`: on-demand pinned real codebases (Linux, CPython, Go, TypeScript, Rust)
+//   - `bench/synth.omg`:   deterministic on-the-fly structured logs & stress corpora
+//   - `bench/catalog.omg`: Real-World Headline vs Diagnostic/Stress benchmark catalog
+//   - `bench/runner.omg`:  per-tool CLI builder, parity verifier, interleaved timer
+//   - `bench/report.omg`:  Markdown + JSON reports with IQR dispersion and rollups
 
+use bench/catalog.omg;
+use bench/corpora.omg;
+use bench/report.omg;
+use bench/synth.omg;
+use bench/types.omg;
 use bench_fetch.omg as fetcher;
 use platform.omg as host_platform;
 use support.omg;
@@ -17,119 +24,26 @@ use {system}/time/time_host.omg;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 
-const TOOL_OGREP: u64 = 0u64;
-const TOOL_BGREP: u64 = 1u64;
-const TOOL_RG: u64 = 2u64;
-const TOOL_UGREP: u64 = 3u64;
-const TOOL_RAWGREP: u64 = 4u64;
-const TOOL_COUNT: u64 = 5u64;
-const MAX_ROUNDS: u64 = 25u64;
-
-const SUITE_ALL: u64 = 0u64;
-const SUITE_LINUX: u64 = 1u64;
-const SUITE_SINGLE: u64 = 2u64;
-const SUITE_KERNELS: u64 = 3u64;
-
-const FLAG_LINE_NUMBER: u32 = 1u32;
-const FLAG_IGNORE_CASE: u32 = 2u32;
-const FLAG_WORD: u32 = 4u32;
-const FLAG_LITERAL: u32 = 8u32;
-const FLAG_COUNT_LINES: u32 = 16u32;
-const FLAG_FILES_MATCH: u32 = 32u32;
-const FLAG_CONTEXT_2: u32 = 64u32;
-const FLAG_LIST_FILES: u32 = 128u32;
-const FLAG_NO_UNICODE: u32 = 256u32;
-
-data ToolSlot {
-    active: bool8;
-    path_buf: [u8; 512];
-    path_len: u64;
-    ver_buf: [u8; 64];
-    ver_len: u64;
-    note_buf: [u8; 128];
-    note_len: u64;
-}
-
-data ToolRegistry {
-    slots: [ToolSlot; 5];
-    timeout_buf: [u8; 512];
-    timeout_len: u64;
-}
-
-data SuiteConfig {
-    ogrep_buf: [u8; 512];
-    ogrep_len: u64;
-    cache_buf: [u8; 512];
-    cache_len: u64;
-    filter_buf: [u8; 256];
-    filter_len: u64;
-    md_out_buf: [u8; 512];
-    md_out_len: u64;
-    json_out_buf: [u8; 512];
-    json_out_len: u64;
-    suite_kind: u64;
-    rounds: u64;
-    allow_fetch: bool8;
-    smoke_mode: bool8;
-    run_1t: bool8;
-    run_mt: bool8;
-    show_help: bool8;
-}
-
-data CaseSpec {
-    id: @[u8];
-    pattern: @[u8];
-    flags: u32;
-    is_dir: bool8;
-}
-
-data CaseMeasurement [copy] {
-    valid: [bool8; 5];
-    timed_out: [bool8; 5];
-    median_ns: [u64; 5];
-    exit_codes: [u32; 5];
-    out_bytes: [u64; 5];
-    out_lines: [u64; 5];
-    out_sep_lines: [u64; 5];
-    out_hash: [u64; 5];
-    parity_ok: bool8;
-    parity_checked: bool8;
-}
-
-data SectionStats [copy] {
-    total: u64;
-    beat_rg: u64;
-    cmp_rg: u64;
-    beat_bgrep: u64;
-    cmp_bgrep: u64;
-    beat_ugrep: u64;
-    cmp_ugrep: u64;
-    parity_failures: u64;
-}
-
-data ReportBuffers {
-    md_len: u64;
-    json_len: u64;
-    json_rows: u64;
-}
-
 public machine print_suite_help()
     reaches |proc_auth|::StandardOutput
 {
     |console|::Console::write_line("Usage: ogrep-tools suite [options]");
     |console|::Console::write_line("");
-    |console|::Console::write_line("Pure-Omega standardized multi-tool benchmark fetcher and runner.");
-    |console|::Console::write_line("Auto-fetches latest ripgrep, bgrep, rawgrep, ugrep, and torvalds/linux v6.12.");
+    |console|::Console::write_line("Pure-Omega multi-corpus standardized benchmark fetcher and runner.");
+    |console|::Console::write_line("Fetches latest ripgrep, bgrep, rawgrep, ugrep plus pinned real codebases");
+    |console|::Console::write_line("(Linux v6.12, CPython v3.13.1, Go 1.23.4, TypeScript 5.7.2, Rust 1.84.0)");
+    |console|::Console::write_line("and generates deterministic synthetic log/stress corpora on demand.");
     |console|::Console::write_line("");
     |console|::Console::write_line("Options:");
     |console|::Console::write_line("  --ogrep PATH       Candidate ogrep binary (default: target/release/omega-program[.exe])");
-    |console|::Console::write_line("  --suite NAME       Suite to run: all | linux | single | kernels (default: all)");
+    |console|::Console::write_line("  --suite NAME       all | headline | linux | polyglot | single | logs | kernels | stress");
     |console|::Console::write_line("  --rounds N         Timed interleaved rounds per case, 1..25 (default: 5)");
     |console|::Console::write_line("  --cache-dir DIR    Download/corpus cache directory (default: .bench_cache)");
+    |console|::Console::write_line("  --ephemeral        Delete generated synthetic corpora when the run completes");
     |console|::Console::write_line("  --no-fetch         Do not download binaries or corpora (use cache/PATH only)");
-    |console|::Console::write_line("  --smoke            Fast offline synthetic self-test (no downloads)");
+    |console|::Console::write_line("  --smoke            Fast offline self-test exercising all suites (no downloads)");
     |console|::Console::write_line("  --filter SUBSTR    Only run cases whose id contains SUBSTR");
-    |console|::Console::write_line("  --only-1t          Only run 1-thread single-file/kernel cases");
+    |console|::Console::write_line("  --only-1t          Only run 1-thread cases");
     |console|::Console::write_line("  --only-mt          Only run default multi-thread cases");
     |console|::Console::write_line("  --markdown PATH    Write Markdown report to PATH");
     |console|::Console::write_line("  --json PATH        Write JSON report to PATH");
@@ -143,16 +57,17 @@ public machine run_suite_cli(
     terminates?
     reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
-    mutable cfg: SuiteConfig;
+    mutable cfg: |types|::SuiteConfig;
     cfg.ogrep_len = |support|::copy_slice(@mutable cfg.ogrep_buf[..], |host_platform|::HostPlatform::default_ogrep_binary());
     cfg.cache_len = |support|::copy_slice(@mutable cfg.cache_buf[..], ".bench_cache");
     cfg.filter_len = 0u64;
     cfg.md_out_len = 0u64;
     cfg.json_out_len = 0u64;
-    cfg.suite_kind = SUITE_ALL;
+    cfg.suite_kind = |types|::SUITE_ALL;
     cfg.rounds = 5u64;
     cfg.allow_fetch = true;
     cfg.smoke_mode = false;
+    cfg.ephemeral_synth = false;
     cfg.run_1t = true;
     cfg.run_mt = true;
     cfg.show_help = false;
@@ -169,18 +84,18 @@ public machine run_suite_cli(
     result_value
 
     machine parse_suite_args(
-        index: u64,
-        cfg: @mutable SuiteConfig
+        arg_index: u64,
+        cfg: @mutable |types|::SuiteConfig
     ) -> bool8
         terminates?
         reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardError
     {
         mutable arg_buf: [u8; 512];
-        mutable next_index: u64 = index;
+        mutable next_index: u64 = arg_index;
         mutable keep_going: bool8 = false;
         mutable ok: bool8 = true;
-        let arg_read: |support|::ReadResult = |support|::read_argument_into(index, @mutable arg_buf[..]);
-        match index < 4096u64 {
+        let arg_read: |support|::ReadResult = |support|::read_argument_into(arg_index, @mutable arg_buf[..]);
+        match arg_index < 4096u64 {
             false -> {
                 ok = false;
             },
@@ -191,39 +106,44 @@ public machine run_suite_cli(
                         ok = false;
                     },
                     |support|::ReadResult::Ok { length } -> {
-                        let arg: @[u8] = @arg_buf[0u64..|support|::min_u64(length, 512u64)];
+                        let arg: @[u8] = @arg_buf[0u64..|support|::min_u64(length, |types|::PATH_BUF_CAP)];
                         match {
                             |support|::bytes_equal(arg, "--help") -> {
                                 cfg.show_help = true;
                             },
                             |support|::bytes_equal(arg, "--no-fetch") -> {
                                 cfg.allow_fetch = false;
-                                next_index = index + 1u64;
+                                next_index = arg_index + 1u64;
+                                keep_going = true;
+                            },
+                            |support|::bytes_equal(arg, "--ephemeral") -> {
+                                cfg.ephemeral_synth = true;
+                                next_index = arg_index + 1u64;
                                 keep_going = true;
                             },
                             |support|::bytes_equal(arg, "--smoke") -> {
                                 cfg.smoke_mode = true;
                                 cfg.allow_fetch = false;
-                                next_index = index + 1u64;
+                                next_index = arg_index + 1u64;
                                 keep_going = true;
                             },
                             |support|::bytes_equal(arg, "--only-1t") -> {
                                 cfg.run_1t = true;
                                 cfg.run_mt = false;
-                                next_index = index + 1u64;
+                                next_index = arg_index + 1u64;
                                 keep_going = true;
                             },
                             |support|::bytes_equal(arg, "--only-mt") -> {
                                 cfg.run_1t = false;
                                 cfg.run_mt = true;
-                                next_index = index + 1u64;
+                                next_index = arg_index + 1u64;
                                 keep_going = true;
                             },
                             |support|::bytes_equal(arg, "--ogrep") ->
-                                match |support|::read_argument_into(index + 1u64, @mutable cfg.ogrep_buf[..]) {
+                                match |support|::read_argument_into(arg_index + 1u64, @mutable cfg.ogrep_buf[..]) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
                                         cfg.ogrep_len = vlen;
-                                        next_index = index + 2u64;
+                                        next_index = arg_index + 2u64;
                                         keep_going = true;
                                     },
                                     _ -> {
@@ -232,10 +152,10 @@ public machine run_suite_cli(
                                     }
                                 },
                             |support|::bytes_equal(arg, "--cache-dir") ->
-                                match |support|::read_argument_into(index + 1u64, @mutable cfg.cache_buf[..]) {
+                                match |support|::read_argument_into(arg_index + 1u64, @mutable cfg.cache_buf[..]) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
                                         cfg.cache_len = vlen;
-                                        next_index = index + 2u64;
+                                        next_index = arg_index + 2u64;
                                         keep_going = true;
                                     },
                                     _ -> {
@@ -244,10 +164,10 @@ public machine run_suite_cli(
                                     }
                                 },
                             |support|::bytes_equal(arg, "--filter") ->
-                                match |support|::read_argument_into(index + 1u64, @mutable cfg.filter_buf[..]) {
+                                match |support|::read_argument_into(arg_index + 1u64, @mutable cfg.filter_buf[..]) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
                                         cfg.filter_len = vlen;
-                                        next_index = index + 2u64;
+                                        next_index = arg_index + 2u64;
                                         keep_going = true;
                                     },
                                     _ -> {
@@ -256,10 +176,10 @@ public machine run_suite_cli(
                                     }
                                 },
                             |support|::bytes_equal(arg, "--markdown") ->
-                                match |support|::read_argument_into(index + 1u64, @mutable cfg.md_out_buf[..]) {
+                                match |support|::read_argument_into(arg_index + 1u64, @mutable cfg.md_out_buf[..]) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
                                         cfg.md_out_len = vlen;
-                                        next_index = index + 2u64;
+                                        next_index = arg_index + 2u64;
                                         keep_going = true;
                                     },
                                     _ -> {
@@ -268,10 +188,10 @@ public machine run_suite_cli(
                                     }
                                 },
                             |support|::bytes_equal(arg, "--json") ->
-                                match |support|::read_argument_into(index + 1u64, @mutable cfg.json_out_buf[..]) {
+                                match |support|::read_argument_into(arg_index + 1u64, @mutable cfg.json_out_buf[..]) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
                                         cfg.json_out_len = vlen;
-                                        next_index = index + 2u64;
+                                        next_index = arg_index + 2u64;
                                         keep_going = true;
                                     },
                                     _ -> {
@@ -280,34 +200,54 @@ public machine run_suite_cli(
                                     }
                                 },
                             |support|::bytes_equal(arg, "--suite") -> {
-                                mutable sval: [u8; 64];
-                                match |support|::read_argument_into(index + 1u64, @mutable sval[..]) {
+                                mutable suite_val: [u8; 64];
+                                match |support|::read_argument_into(arg_index + 1u64, @mutable suite_val[..]) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
-                                        let s: @[u8] = @sval[0u64..|support|::min_u64(vlen, 64u64)];
+                                        let name: @[u8] = @suite_val[0u64..|support|::min_u64(vlen, 64u64)];
                                         match {
-                                            |support|::bytes_equal(s, "all") -> {
-                                                cfg.suite_kind = SUITE_ALL;
-                                                next_index = index + 2u64;
+                                            |support|::bytes_equal(name, "all") -> {
+                                                cfg.suite_kind = |types|::SUITE_ALL;
+                                                next_index = arg_index + 2u64;
                                                 keep_going = true;
                                             },
-                                            |support|::bytes_equal(s, "linux") -> {
-                                                cfg.suite_kind = SUITE_LINUX;
-                                                next_index = index + 2u64;
+                                            |support|::bytes_equal(name, "headline") -> {
+                                                cfg.suite_kind = |types|::SUITE_HEADLINE;
+                                                next_index = arg_index + 2u64;
                                                 keep_going = true;
                                             },
-                                            |support|::bytes_equal(s, "single") -> {
-                                                cfg.suite_kind = SUITE_SINGLE;
-                                                next_index = index + 2u64;
+                                            |support|::bytes_equal(name, "linux") -> {
+                                                cfg.suite_kind = |types|::SUITE_LINUX;
+                                                next_index = arg_index + 2u64;
                                                 keep_going = true;
                                             },
-                                            |support|::bytes_equal(s, "kernels") -> {
-                                                cfg.suite_kind = SUITE_KERNELS;
-                                                next_index = index + 2u64;
+                                            |support|::bytes_equal(name, "polyglot") -> {
+                                                cfg.suite_kind = |types|::SUITE_POLYGLOT;
+                                                next_index = arg_index + 2u64;
+                                                keep_going = true;
+                                            },
+                                            |support|::bytes_equal(name, "single") -> {
+                                                cfg.suite_kind = |types|::SUITE_SINGLE;
+                                                next_index = arg_index + 2u64;
+                                                keep_going = true;
+                                            },
+                                            |support|::bytes_equal(name, "logs") -> {
+                                                cfg.suite_kind = |types|::SUITE_LOGS;
+                                                next_index = arg_index + 2u64;
+                                                keep_going = true;
+                                            },
+                                            |support|::bytes_equal(name, "kernels") -> {
+                                                cfg.suite_kind = |types|::SUITE_KERNELS;
+                                                next_index = arg_index + 2u64;
+                                                keep_going = true;
+                                            },
+                                            |support|::bytes_equal(name, "stress") -> {
+                                                cfg.suite_kind = |types|::SUITE_STRESS;
+                                                next_index = arg_index + 2u64;
                                                 keep_going = true;
                                             },
                                             _ -> {
                                                 |stderr|::ErrorConsole::write("ogrep-tools suite: unknown --suite value: ");
-                                                |stderr|::ErrorConsole::write_line(s);
+                                                |stderr|::ErrorConsole::write_line(name);
                                                 ok = false;
                                             }
                                         };
@@ -319,16 +259,16 @@ public machine run_suite_cli(
                                 };
                             },
                             |support|::bytes_equal(arg, "--rounds") -> {
-                                mutable rval: [u8; 32];
-                                match |support|::read_argument_into(index + 1u64, @mutable rval[..]) {
+                                mutable rounds_val: [u8; 32];
+                                match |support|::read_argument_into(arg_index + 1u64, @mutable rounds_val[..]) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
-                                        let parsed: u64 = |support|::parse_u64_ascii(@rval[0u64..|support|::min_u64(vlen, 32u64)]);
+                                        let parsed: u64 = |support|::parse_u64_ascii(@rounds_val[0u64..|support|::min_u64(vlen, 32u64)]);
                                         cfg.rounds = match {
                                             parsed == 0u64 -> 1u64,
-                                            parsed > MAX_ROUNDS -> MAX_ROUNDS,
+                                            parsed > |types|::MAX_ROUNDS -> |types|::MAX_ROUNDS,
                                             _ -> parsed
                                         };
-                                        next_index = index + 2u64;
+                                        next_index = arg_index + 2u64;
                                         keep_going = true;
                                     },
                                     _ -> {
@@ -353,8 +293,117 @@ public machine run_suite_cli(
     }
 }
 
+machine resolve_competitors(
+    cfg: @|types|::SuiteConfig,
+    curl_exe: @[u8],
+    tar_exe: @[u8],
+    chmod_exe: @[u8],
+    sh_exe: @[u8],
+    make_exe: @[u8],
+    cache_dir: @[u8],
+    reg: @mutable |types|::ToolRegistry
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    // bgrep
+    let bg_fetch: |fetcher|::FetchOutcome = blocks? |fetcher|::fetch_bgrep(
+        curl_exe,
+        tar_exe,
+        cache_dir,
+        cfg.allow_fetch,
+        @mutable reg.slots[|types|::TOOL_BGREP].path_buf[..],
+        @mutable reg.slots[|types|::TOOL_BGREP].ver_buf[..]
+    );
+    match bg_fetch.ready {
+        true -> {
+            reg.slots[|types|::TOOL_BGREP].active = true;
+            reg.slots[|types|::TOOL_BGREP].path_len = bg_fetch.path_len;
+            reg.slots[|types|::TOOL_BGREP].ver_len = bg_fetch.version_len;
+        },
+        false -> {
+            let bg_path: u64 = blocks? |support|::resolve_executable("bgrep", @mutable reg.slots[|types|::TOOL_BGREP].path_buf[..]);
+            reg.slots[|types|::TOOL_BGREP].active = bg_path > 0u64;
+            reg.slots[|types|::TOOL_BGREP].path_len = bg_path;
+            reg.slots[|types|::TOOL_BGREP].ver_len = |support|::copy_slice(@mutable reg.slots[|types|::TOOL_BGREP].ver_buf[..], "PATH");
+        }
+    };
+
+    // ripgrep
+    let rg_fetch: |fetcher|::FetchOutcome = blocks? |fetcher|::fetch_ripgrep(
+        curl_exe,
+        tar_exe,
+        cache_dir,
+        cfg.allow_fetch,
+        @mutable reg.slots[|types|::TOOL_RG].path_buf[..],
+        @mutable reg.slots[|types|::TOOL_RG].ver_buf[..]
+    );
+    match rg_fetch.ready {
+        true -> {
+            reg.slots[|types|::TOOL_RG].active = true;
+            reg.slots[|types|::TOOL_RG].path_len = rg_fetch.path_len;
+            reg.slots[|types|::TOOL_RG].ver_len = rg_fetch.version_len;
+        },
+        false -> {
+            let rg_path: u64 = blocks? |support|::resolve_executable("rg", @mutable reg.slots[|types|::TOOL_RG].path_buf[..]);
+            reg.slots[|types|::TOOL_RG].active = rg_path > 0u64;
+            reg.slots[|types|::TOOL_RG].path_len = rg_path;
+            reg.slots[|types|::TOOL_RG].ver_len = |support|::copy_slice(@mutable reg.slots[|types|::TOOL_RG].ver_buf[..], "PATH");
+        }
+    };
+
+    // ugrep
+    let ug_fetch: |fetcher|::FetchOutcome = blocks? |fetcher|::fetch_ugrep(
+        curl_exe,
+        tar_exe,
+        sh_exe,
+        make_exe,
+        cache_dir,
+        cfg.allow_fetch,
+        @mutable reg.slots[|types|::TOOL_UGREP].path_buf[..],
+        @mutable reg.slots[|types|::TOOL_UGREP].ver_buf[..]
+    );
+    match ug_fetch.ready {
+        true -> {
+            reg.slots[|types|::TOOL_UGREP].active = true;
+            reg.slots[|types|::TOOL_UGREP].path_len = ug_fetch.path_len;
+            reg.slots[|types|::TOOL_UGREP].ver_len = ug_fetch.version_len;
+        },
+        false -> {
+            let ug_path: u64 = blocks? |support|::resolve_executable("ugrep", @mutable reg.slots[|types|::TOOL_UGREP].path_buf[..]);
+            reg.slots[|types|::TOOL_UGREP].active = ug_path > 0u64;
+            reg.slots[|types|::TOOL_UGREP].path_len = ug_path;
+            reg.slots[|types|::TOOL_UGREP].ver_len = |support|::copy_slice(@mutable reg.slots[|types|::TOOL_UGREP].ver_buf[..], "PATH");
+        }
+    };
+
+    // rawgrep
+    let raw_fetch: |fetcher|::FetchOutcome = blocks? |fetcher|::fetch_rawgrep(
+        curl_exe,
+        chmod_exe,
+        cache_dir,
+        cfg.allow_fetch,
+        @mutable reg.slots[|types|::TOOL_RAWGREP].path_buf[..],
+        @mutable reg.slots[|types|::TOOL_RAWGREP].ver_buf[..]
+    );
+    match raw_fetch.ready {
+        true -> {
+            reg.slots[|types|::TOOL_RAWGREP].active = true;
+            reg.slots[|types|::TOOL_RAWGREP].path_len = raw_fetch.path_len;
+            reg.slots[|types|::TOOL_RAWGREP].ver_len = raw_fetch.version_len;
+        },
+        false -> {
+            let raw_path: u64 = blocks? |support|::resolve_executable("rawgrep", @mutable reg.slots[|types|::TOOL_RAWGREP].path_buf[..]);
+            reg.slots[|types|::TOOL_RAWGREP].active = raw_path > 0u64;
+            reg.slots[|types|::TOOL_RAWGREP].path_len = raw_path;
+            reg.slots[|types|::TOOL_RAWGREP].ver_len = |support|::copy_slice(@mutable reg.slots[|types|::TOOL_RAWGREP].ver_buf[..], "PATH");
+        }
+    };
+}
+
 machine execute_suite(
-    cfg: @SuiteConfig
+    cfg: @|types|::SuiteConfig
 ) -> u32
     blocks?
     terminates?
@@ -376,239 +425,87 @@ machine execute_suite(
     let chmod_exe: @[u8] = @chmod_buf[0u64..chmod_len];
     let sh_exe: @[u8] = @sh_buf[0u64..sh_len];
     let make_exe: @[u8] = @make_buf[0u64..make_len];
-    let cache_dir: @[u8] = @cfg.cache_buf[0u64..|support|::min_u64(cfg.cache_len, 512u64)];
+    let cache_dir: @[u8] = @cfg.cache_buf[0u64..|support|::min_u64(cfg.cache_len, |types|::PATH_BUF_CAP)];
 
-    mutable reg: ToolRegistry;
+    mutable reg: |types|::ToolRegistry;
     reg.timeout_len = blocks? |support|::resolve_executable("timeout", @mutable reg.timeout_buf[..]);
-    // Slot 0: ogrep (required)
-    let og_spec: @[u8] = @cfg.ogrep_buf[0u64..|support|::min_u64(cfg.ogrep_len, 512u64)];
-    reg.slots[TOOL_OGREP].path_len = blocks? |support|::resolve_executable(og_spec, @mutable reg.slots[TOOL_OGREP].path_buf[..]);
-    reg.slots[TOOL_OGREP].active = reg.slots[TOOL_OGREP].path_len > 0u64;
-    reg.slots[TOOL_OGREP].ver_len = |support|::copy_slice(@mutable reg.slots[TOOL_OGREP].ver_buf[..], "local");
 
-    let result_value: u32 = match !reg.slots[TOOL_OGREP].active {
+    let og_spec: @[u8] = @cfg.ogrep_buf[0u64..|support|::min_u64(cfg.ogrep_len, |types|::PATH_BUF_CAP)];
+    reg.slots[|types|::TOOL_OGREP].path_len = blocks? |support|::resolve_executable(og_spec, @mutable reg.slots[|types|::TOOL_OGREP].path_buf[..]);
+    reg.slots[|types|::TOOL_OGREP].active = reg.slots[|types|::TOOL_OGREP].path_len > 0u64;
+    reg.slots[|types|::TOOL_OGREP].ver_len = |support|::copy_slice(@mutable reg.slots[|types|::TOOL_OGREP].ver_buf[..], "local");
+
+    let exit_code: u32 = match !reg.slots[|types|::TOOL_OGREP].active {
         true -> {
             |stderr|::ErrorConsole::write("ogrep-tools suite: ogrep binary not found: ");
             |stderr|::ErrorConsole::write_line(og_spec);
             2u32
         },
         false -> {
-            // Slot 1: bgrep (auto-fetch latest or cache, fallback PATH)
-            let bg_fetch: |fetcher|::FetchOutcome = blocks? |fetcher|::fetch_bgrep(
-                curl_exe,
-                tar_exe,
-                cache_dir,
-                cfg.allow_fetch,
-                @mutable reg.slots[TOOL_BGREP].path_buf[..],
-                @mutable reg.slots[TOOL_BGREP].ver_buf[..]
-            );
-            match bg_fetch.ready {
-                true -> {
-                    reg.slots[TOOL_BGREP].active = true;
-                    reg.slots[TOOL_BGREP].path_len = bg_fetch.path_len;
-                    reg.slots[TOOL_BGREP].ver_len = bg_fetch.version_len;
-                },
-                false -> {
-                    let bg_path: u64 = blocks? |support|::resolve_executable("bgrep", @mutable reg.slots[TOOL_BGREP].path_buf[..]);
-                    reg.slots[TOOL_BGREP].active = bg_path > 0u64;
-                    reg.slots[TOOL_BGREP].path_len = bg_path;
-                    reg.slots[TOOL_BGREP].ver_len = |support|::copy_slice(@mutable reg.slots[TOOL_BGREP].ver_buf[..], "PATH");
-                }
-            };
+            blocks? resolve_competitors(cfg, curl_exe, tar_exe, chmod_exe, sh_exe, make_exe, cache_dir, @mutable reg);
+            let og_exe: @[u8] = @reg.slots[|types|::TOOL_OGREP].path_buf[0u64..|support|::min_u64(reg.slots[|types|::TOOL_OGREP].path_len, |types|::PATH_BUF_CAP)];
 
-            // Slot 2: ripgrep (auto-fetch latest or cache, fallback PATH)
-            let rg_fetch: |fetcher|::FetchOutcome = blocks? |fetcher|::fetch_ripgrep(
-                curl_exe,
-                tar_exe,
-                cache_dir,
-                cfg.allow_fetch,
-                @mutable reg.slots[TOOL_RG].path_buf[..],
-                @mutable reg.slots[TOOL_RG].ver_buf[..]
-            );
-            match rg_fetch.ready {
-                true -> {
-                    reg.slots[TOOL_RG].active = true;
-                    reg.slots[TOOL_RG].path_len = rg_fetch.path_len;
-                    reg.slots[TOOL_RG].ver_len = rg_fetch.version_len;
-                },
-                false -> {
-                    let rg_path: u64 = blocks? |support|::resolve_executable("rg", @mutable reg.slots[TOOL_RG].path_buf[..]);
-                    reg.slots[TOOL_RG].active = rg_path > 0u64;
-                    reg.slots[TOOL_RG].path_len = rg_path;
-                    reg.slots[TOOL_RG].ver_len = |support|::copy_slice(@mutable reg.slots[TOOL_RG].ver_buf[..], "PATH");
-                }
+            mutable corpora: |types|::CorpusSet;
+            let real_ok: bool8 = match cfg.smoke_mode {
+                true -> blocks? |synth|::prepare_smoke_real_corpora(cache_dir, @mutable corpora),
+                false -> blocks? |corpora|::prepare_real_corpora(curl_exe, tar_exe, og_exe, cache_dir, cfg.allow_fetch, cfg.suite_kind, @mutable corpora)
             };
+            let synth_ok: bool8 = blocks? |synth|::prepare_synth_corpora(cache_dir, cfg.smoke_mode, cfg.ephemeral_synth, cfg.suite_kind, @mutable corpora);
 
-            // Slot 3: ugrep (auto-fetch/build latest or cache, fallback PATH)
-            let ug_fetch: |fetcher|::FetchOutcome = blocks? |fetcher|::fetch_ugrep(
-                curl_exe,
-                tar_exe,
-                sh_exe,
-                make_exe,
-                cache_dir,
-                cfg.allow_fetch,
-                @mutable reg.slots[TOOL_UGREP].path_buf[..],
-                @mutable reg.slots[TOOL_UGREP].ver_buf[..]
-            );
-            match ug_fetch.ready {
+            // Live probe for rawgrep host block-device support.
+            match reg.slots[|types|::TOOL_RAWGREP].active && corpora.linux_tree_len > 0u64 {
                 true -> {
-                    reg.slots[TOOL_UGREP].active = true;
-                    reg.slots[TOOL_UGREP].path_len = ug_fetch.path_len;
-                    reg.slots[TOOL_UGREP].ver_len = ug_fetch.version_len;
-                },
-                false -> {
-                    let ug_path: u64 = blocks? |support|::resolve_executable("ugrep", @mutable reg.slots[TOOL_UGREP].path_buf[..]);
-                    reg.slots[TOOL_UGREP].active = ug_path > 0u64;
-                    reg.slots[TOOL_UGREP].path_len = ug_path;
-                    reg.slots[TOOL_UGREP].ver_len = |support|::copy_slice(@mutable reg.slots[TOOL_UGREP].ver_buf[..], "PATH");
-                }
-            };
-
-            // Slot 4: rawgrep (auto-fetch latest or cache, then live-probe host block-device access)
-            let raw_fetch: |fetcher|::FetchOutcome = blocks? |fetcher|::fetch_rawgrep(
-                curl_exe,
-                chmod_exe,
-                cache_dir,
-                cfg.allow_fetch,
-                @mutable reg.slots[TOOL_RAWGREP].path_buf[..],
-                @mutable reg.slots[TOOL_RAWGREP].ver_buf[..]
-            );
-            match raw_fetch.ready {
-                true -> {
-                    reg.slots[TOOL_RAWGREP].active = true;
-                    reg.slots[TOOL_RAWGREP].path_len = raw_fetch.path_len;
-                    reg.slots[TOOL_RAWGREP].ver_len = raw_fetch.version_len;
-                },
-                false -> {
-                    let raw_path: u64 = blocks? |support|::resolve_executable("rawgrep", @mutable reg.slots[TOOL_RAWGREP].path_buf[..]);
-                    reg.slots[TOOL_RAWGREP].active = raw_path > 0u64;
-                    reg.slots[TOOL_RAWGREP].path_len = raw_path;
-                    reg.slots[TOOL_RAWGREP].ver_len = |support|::copy_slice(@mutable reg.slots[TOOL_RAWGREP].ver_buf[..], "PATH");
-                }
-            };
-
-            // Prepare corpora (either fast offline synthetic smoke fixture or linux-6.12 + linux_1g.c).
-            mutable tree_buf: [u8; 512];
-            mutable single_buf: [u8; 512];
-            let need_single: bool8 = cfg.suite_kind == SUITE_ALL || cfg.suite_kind == SUITE_SINGLE || cfg.suite_kind == SUITE_KERNELS;
-            let og_exe: @[u8] = @reg.slots[TOOL_OGREP].path_buf[0u64..|support|::min_u64(reg.slots[TOOL_OGREP].path_len, 512u64)];
-            let corpus: |fetcher|::CorpusOutcome = match cfg.smoke_mode {
-                true -> blocks? prepare_smoke_corpus(cache_dir, @mutable tree_buf[..], @mutable single_buf[..]),
-                false ->
-                    blocks? |fetcher|::fetch_linux_corpus(
-                        curl_exe,
-                        tar_exe,
-                        og_exe,
-                        cache_dir,
-                        cfg.allow_fetch,
-                        need_single,
-                        @mutable tree_buf[..],
-                        @mutable single_buf[..]
-                    )
-            };
-            match !corpus.ready {
-                true -> {
-                    |stderr|::ErrorConsole::write_line("ogrep-tools suite: corpus not ready (run without --no-fetch or use --smoke).");
-                    2u32
-                },
-                false -> {
-                    let tree_path: @[u8] = @tree_buf[0u64..|support|::min_u64(corpus.tree_len, 512u64)];
-                    let single_path: @[u8] = @single_buf[0u64..|support|::min_u64(corpus.single_len, 512u64)];
-                    // Live capability probe for rawgrep on the actual corpus tree (ext4/NTFS block access check).
-                    match reg.slots[TOOL_RAWGREP].active && tree_path.length > 0u64 {
+                    let raw_exe: @[u8] = @reg.slots[|types|::TOOL_RAWGREP].path_buf[0u64..|support|::min_u64(reg.slots[|types|::TOOL_RAWGREP].path_len, |types|::PATH_BUF_CAP)];
+                    let tree_path: @[u8] = @corpora.linux_tree_buf[0u64..|support|::min_u64(corpora.linux_tree_len, |types|::PATH_BUF_CAP)];
+                    let probe_args: [@[u8]; 2] = ["PM_RESUME", tree_path];
+                    let probe_run: |support|::HashRun = blocks? |support|::run_hash_stream(raw_exe, @probe_args[..], ".");
+                    match !probe_run.spawned || probe_run.exit_code != 0u32 || probe_run.stdout_lines == 0u64 {
                         true -> {
-                            let raw_exe: @[u8] = @reg.slots[TOOL_RAWGREP].path_buf[0u64..|support|::min_u64(reg.slots[TOOL_RAWGREP].path_len, 512u64)];
-                            let probe_args: [@[u8]; 2] = ["PM_RESUME", tree_path];
-                            let probe_run: |support|::HashRun = blocks? |support|::run_hash_stream(raw_exe, @probe_args[..], ".");
-                            match !probe_run.spawned || probe_run.exit_code != 0u32 || probe_run.stdout_lines == 0u64 {
-                                true -> {
-                                    reg.slots[TOOL_RAWGREP].active = false;
-                                    reg.slots[TOOL_RAWGREP].note_len = |support|::copy_slice(
-                                        @mutable reg.slots[TOOL_RAWGREP].note_buf[..],
-                                        "skipped (host lacks raw ext4/NTFS block-device access)"
-                                    );
-                                },
-                                false -> {}
-                            };
+                            reg.slots[|types|::TOOL_RAWGREP].active = false;
+                            reg.slots[|types|::TOOL_RAWGREP].note_len = |support|::copy_slice(
+                                @mutable reg.slots[|types|::TOOL_RAWGREP].note_buf[..],
+                                "skipped (host lacks raw ext4/NTFS block-device access)"
+                            );
                         },
                         false -> {}
                     };
-                    blocks? run_all_sections(cfg, @reg, tree_path, single_path, corpus.single_bytes)
-                }
-            }
+                },
+                false -> {}
+            };
+
+            let code: u32 = match !real_ok && !synth_ok {
+                true -> {
+                    |stderr|::ErrorConsole::write_line("ogrep-tools suite: no corpora ready (run without --no-fetch or use --smoke).");
+                    2u32
+                },
+                false -> blocks? run_selected_sections(cfg, @reg, @corpora)
+            };
+
+            match cfg.ephemeral_synth && !cfg.smoke_mode {
+                true -> {
+                    blocks? |synth|::cleanup_ephemeral_synth(@corpora);
+                },
+                false -> {}
+            };
+            code
         }
     };
-    result_value
+    exit_code
 }
 
-machine prepare_smoke_corpus(
-    cache_dir: @[u8],
-    out_tree: @mutable [u8],
-    out_single: @mutable [u8]
-) -> |fetcher|::CorpusOutcome
-    blocks?
-    terminates?
-    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
-{
-    let tree_len: u64 = |support|::join_path(cache_dir, "smoke/tree", out_tree);
-    let single_len: u64 = |support|::join_path(cache_dir, "smoke/single.c", out_single);
-    let sample_block: @[u8] = "static inline int pm_helper(void) { return PM_RESUME; }\nEXPORT_SYMBOL_GPL(pm_helper);\nERROR: spin_lock_irqsave deadbeef01234567 A42 camelCase\nWARN: ERR_SYS alpha beta gamma delta epsilon\nstruct foo_bar { int x; };\n";
-    mutable payload: [u8; 65536];
-    let plen: u64 = fill_repeat(@mutable payload[..], sample_block, 0u64, 0u64);
-    let slice: @[u8] = @payload[0u64..plen];
-    let tree: @[u8] = @out_tree[0u64..tree_len];
-    let ok0: bool8 = blocks? |support|::write_file_at(tree, "drivers/pm/core.c", slice);
-    let ok1: bool8 = blocks? |support|::write_file_at(tree, "kernel/sched/fair.c", slice);
-    let ok2: bool8 = blocks? |support|::write_file_at(tree, "include/linux/pm.h", slice);
-    let ok3: bool8 = blocks? |support|::write_file_direct(@out_single[0u64..single_len], slice);
-    let sz: u64 = blocks? |support|::file_size_of(@out_single[0u64..single_len]);
-    |fetcher|::CorpusOutcome {
-        ready: ok0 && ok1 && ok2 && ok3 && sz > 0u64,
-        tree_len: tree_len,
-        single_len: single_len,
-        single_bytes: sz
-    }
-
-    machine fill_repeat(
-        dst: @mutable [u8],
-        block: @[u8],
-        written: u64,
-        count: u64
-    ) -> u64
-        requires written <= dst.length
-        ensures result <= dst.length
-        reaches none
-        terminates by 256u64 -| count
-    {
-        let done: bool8 = count >= 256u64 || block.length == 0u64 || dst.length - written < block.length;
-        let next_w: u64 = match done {
-            true -> written,
-            false -> |support|::push_bytes(dst, written, block)
-        };
-        transition done {
-            true -> written,
-            false -> fill_repeat(dst, block, next_w, count + 1u64)
-        }
-    }
-}
-
-machine run_all_sections(
-    cfg: @SuiteConfig,
-    reg: @ToolRegistry,
-    tree_path: @[u8],
-    single_path: @[u8],
-    single_bytes: u64
+machine run_selected_sections(
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    corpora: @|types|::CorpusSet
 ) -> u32
     blocks?
     terminates?
     reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
 {
-    let md_cap: u64 = 262144u64;
-    let json_cap: u64 = 262144u64;
-    let result_code: u32 = match |pages|::allocate_bytes(md_cap) {
+    let result_code: u32 = match |pages|::allocate_bytes(|types|::REPORT_BUF_CAP) {
         |pages|::ZeroedAllocation::Failed -> 2u32,
         |pages|::ZeroedAllocation::Ready { storage as md_pages } ->
-            match |pages|::allocate_bytes(json_cap) {
+            match |pages|::allocate_bytes(|types|::REPORT_BUF_CAP) {
                 |pages|::ZeroedAllocation::Failed -> {
                     |pages|::release_plain::<u8>(move md_pages);
                     2u32
@@ -616,137 +513,224 @@ machine run_all_sections(
                 |pages|::ZeroedAllocation::Ready { storage as json_pages } -> {
                     mutable md_storage: |pages|::PageBuffer<u8> = move md_pages;
                     mutable json_storage: |pages|::PageBuffer<u8> = move json_pages;
-                    mutable rep: ReportBuffers = ReportBuffers { md_len: 0u64, json_len: 0u64, json_rows: 0u64 };
-                    write_report_header(
+                    mutable rep: |types|::ReportBuffers = |types|::ReportBuffers { md_len: 0u64, json_len: 0u64, json_rows: 0u64 };
+
+                    |report|::write_report_header(
                         cfg,
                         reg,
-                        single_bytes,
+                        corpora,
                         |pages|::as_mut_slice::<u8>(@mutable md_storage),
                         |pages|::as_mut_slice::<u8>(@mutable json_storage),
                         @mutable rep
                     );
 
-                    mutable overall: SectionStats;
-                    let do_linux: bool8 = (cfg.suite_kind == SUITE_ALL || cfg.suite_kind == SUITE_LINUX) && tree_path.length > 0u64;
-                    let do_single: bool8 = (cfg.suite_kind == SUITE_ALL || cfg.suite_kind == SUITE_SINGLE) && single_path.length > 0u64;
-                    let do_kernels: bool8 = (cfg.suite_kind == SUITE_ALL || cfg.suite_kind == SUITE_KERNELS) && single_path.length > 0u64;
+                    mutable headline_stats: |types|::SectionStats;
+                    mutable diagnostic_stats: |types|::SectionStats;
+                    mutable overall_stats: |types|::SectionStats;
+
+                    let suite: u64 = cfg.suite_kind;
+                    let do_linux: bool8 = (suite == |types|::SUITE_ALL || suite == |types|::SUITE_HEADLINE || suite == |types|::SUITE_LINUX) && corpora.linux_tree_len > 0u64;
+                    let do_polyglot: bool8 = (suite == |types|::SUITE_ALL || suite == |types|::SUITE_HEADLINE || suite == |types|::SUITE_POLYGLOT)
+                        && (corpora.cpython_tree_len > 0u64 || corpora.go_tree_len > 0u64 || corpora.ts_tree_len > 0u64 || corpora.rust_tree_len > 0u64);
+                    let do_single: bool8 = (suite == |types|::SUITE_ALL || suite == |types|::SUITE_HEADLINE || suite == |types|::SUITE_SINGLE)
+                        && corpora.linux_single_len > 0u64;
+                    let do_logs: bool8 = (suite == |types|::SUITE_ALL || suite == |types|::SUITE_HEADLINE || suite == |types|::SUITE_LOGS) && corpora.logs_file_len > 0u64;
+                    let do_kernels: bool8 = (suite == |types|::SUITE_ALL || suite == |types|::SUITE_KERNELS) && corpora.linux_single_len > 0u64;
+                    let do_stress: bool8 = (suite == |types|::SUITE_ALL || suite == |types|::SUITE_STRESS) && corpora.minified_file_len > 0u64;
+
+                    let linux_tree: @[u8] = @corpora.linux_tree_buf[0u64..|support|::min_u64(corpora.linux_tree_len, |types|::PATH_BUF_CAP)];
+                    let linux_single: @[u8] = @corpora.linux_single_buf[0u64..|support|::min_u64(corpora.linux_single_len, |types|::PATH_BUF_CAP)];
+                    let logs_file: @[u8] = @corpora.logs_file_buf[0u64..|support|::min_u64(corpora.logs_file_len, |types|::PATH_BUF_CAP)];
 
                     match do_linux {
                         true -> {
-                            let st: SectionStats = blocks? run_linux_section(
+                            let section: |types|::SectionStats = blocks? |catalog|::run_linux_section(
                                 cfg,
                                 reg,
-                                tree_path,
+                                linux_tree,
                                 !cfg.run_mt,
                                 |pages|::as_mut_slice::<u8>(@mutable md_storage),
                                 |pages|::as_mut_slice::<u8>(@mutable json_storage),
                                 @mutable rep
                             );
-                            add_stats(@mutable overall, @st);
+                            |types|::add_section_stats(@mutable headline_stats, @section);
+                        },
+                        false -> {}
+                    };
+
+                    match do_polyglot {
+                        true -> {
+                            let section: |types|::SectionStats = blocks? |catalog|::run_polyglot_section(
+                                cfg,
+                                reg,
+                                corpora,
+                                !cfg.run_mt,
+                                |pages|::as_mut_slice::<u8>(@mutable md_storage),
+                                |pages|::as_mut_slice::<u8>(@mutable json_storage),
+                                @mutable rep
+                            );
+                            |types|::add_section_stats(@mutable headline_stats, @section);
                         },
                         false -> {}
                     };
 
                     match do_single && cfg.run_1t {
                         true -> {
-                            let st: SectionStats = blocks? run_single_section(
+                            let section: |types|::SectionStats = blocks? |catalog|::run_single_section(
                                 cfg,
                                 reg,
-                                single_path,
-                                single_bytes,
+                                linux_single,
+                                corpora.linux_single_bytes,
                                 true,
-                                "Single-File 1T (matched single-core)",
+                                "Headline 3a — Single-File 1T (matched single-core, linux_1g.c)",
                                 |pages|::as_mut_slice::<u8>(@mutable md_storage),
                                 |pages|::as_mut_slice::<u8>(@mutable json_storage),
                                 @mutable rep
                             );
-                            add_stats(@mutable overall, @st);
+                            |types|::add_section_stats(@mutable headline_stats, @section);
                         },
                         false -> {}
                     };
 
                     match do_single && cfg.run_mt {
                         true -> {
-                            let st: SectionStats = blocks? run_single_section(
+                            let section: |types|::SectionStats = blocks? |catalog|::run_single_section(
                                 cfg,
                                 reg,
-                                single_path,
-                                single_bytes,
+                                linux_single,
+                                corpora.linux_single_bytes,
                                 false,
-                                "Single-File Default/MT (ogrep & bgrep parallel pread vs rg 1T)",
+                                "Headline 3b — Single-File Default/MT (ogrep & bgrep parallel pread vs rg 1T)",
                                 |pages|::as_mut_slice::<u8>(@mutable md_storage),
                                 |pages|::as_mut_slice::<u8>(@mutable json_storage),
                                 @mutable rep
                             );
-                            add_stats(@mutable overall, @st);
+                            |types|::add_section_stats(@mutable headline_stats, @section);
+                        },
+                        false -> {}
+                    };
+
+                    match do_logs && cfg.run_1t {
+                        true -> {
+                            let section: |types|::SectionStats = blocks? |catalog|::run_logs_section(
+                                cfg,
+                                reg,
+                                logs_file,
+                                corpora.logs_bytes,
+                                true,
+                                "Headline 4a — Structured NDJSON Logs 1T (256 MiB)",
+                                |pages|::as_mut_slice::<u8>(@mutable md_storage),
+                                |pages|::as_mut_slice::<u8>(@mutable json_storage),
+                                @mutable rep
+                            );
+                            |types|::add_section_stats(@mutable headline_stats, @section);
+                        },
+                        false -> {}
+                    };
+
+                    match do_logs && cfg.run_mt {
+                        true -> {
+                            let section: |types|::SectionStats = blocks? |catalog|::run_logs_section(
+                                cfg,
+                                reg,
+                                logs_file,
+                                corpora.logs_bytes,
+                                false,
+                                "Headline 4b — Structured NDJSON Logs Default/MT (256 MiB)",
+                                |pages|::as_mut_slice::<u8>(@mutable md_storage),
+                                |pages|::as_mut_slice::<u8>(@mutable json_storage),
+                                @mutable rep
+                            );
+                            |types|::add_section_stats(@mutable headline_stats, @section);
                         },
                         false -> {}
                     };
 
                     match do_kernels && cfg.run_1t {
                         true -> {
-                            let st: SectionStats = blocks? run_kernels_section(
+                            let section: |types|::SectionStats = blocks? |catalog|::run_kernels_section(
                                 cfg,
                                 reg,
-                                single_path,
-                                single_bytes,
+                                linux_single,
+                                corpora.linux_single_bytes,
                                 true,
-                                "Pattern Kernels 1T (matched single-core)",
+                                "Diagnostic 1a — SIMD Pattern Kernels 1T (matched single-core)",
                                 |pages|::as_mut_slice::<u8>(@mutable md_storage),
                                 |pages|::as_mut_slice::<u8>(@mutable json_storage),
                                 @mutable rep
                             );
-                            add_stats(@mutable overall, @st);
+                            |types|::add_section_stats(@mutable diagnostic_stats, @section);
                         },
                         false -> {}
                     };
 
                     match do_kernels && cfg.run_mt {
                         true -> {
-                            let st: SectionStats = blocks? run_kernels_section(
+                            let section: |types|::SectionStats = blocks? |catalog|::run_kernels_section(
                                 cfg,
                                 reg,
-                                single_path,
-                                single_bytes,
+                                linux_single,
+                                corpora.linux_single_bytes,
                                 false,
-                                "Pattern Kernels Default/MT",
+                                "Diagnostic 1b — SIMD Pattern Kernels Default/MT",
                                 |pages|::as_mut_slice::<u8>(@mutable md_storage),
                                 |pages|::as_mut_slice::<u8>(@mutable json_storage),
                                 @mutable rep
                             );
-                            add_stats(@mutable overall, @st);
+                            |types|::add_section_stats(@mutable diagnostic_stats, @section);
                         },
                         false -> {}
                     };
 
-                    finish_reports(
-                        cfg,
-                        @overall,
+                    match do_stress {
+                        true -> {
+                            let section: |types|::SectionStats = blocks? |catalog|::run_stress_section(
+                                cfg,
+                                reg,
+                                corpora,
+                                !cfg.run_mt,
+                                |pages|::as_mut_slice::<u8>(@mutable md_storage),
+                                |pages|::as_mut_slice::<u8>(@mutable json_storage),
+                                @mutable rep
+                            );
+                            |types|::add_section_stats(@mutable diagnostic_stats, @section);
+                        },
+                        false -> {}
+                    };
+
+                    |types|::add_section_stats(@mutable overall_stats, @headline_stats);
+                    |types|::add_section_stats(@mutable overall_stats, @diagnostic_stats);
+
+                    |report|::finish_reports(
+                        @headline_stats,
+                        @diagnostic_stats,
+                        @overall_stats,
                         |pages|::as_mut_slice::<u8>(@mutable md_storage),
                         |pages|::as_mut_slice::<u8>(@mutable json_storage),
                         @mutable rep
                     );
+
                     match cfg.md_out_len > 0u64 {
                         true -> {
-                            let p: @[u8] = @cfg.md_out_buf[0u64..|support|::min_u64(cfg.md_out_len, 512u64)];
+                            let out_path: @[u8] = @cfg.md_out_buf[0u64..|support|::min_u64(cfg.md_out_len, |types|::PATH_BUF_CAP)];
                             let md_view: @[u8] = |pages|::as_slice::<u8>(@md_storage);
                             let md_used: u64 = |support|::min_u64(rep.md_len, md_view.length);
-                            _ = blocks? |support|::write_file_direct(p, @md_view[0u64..md_used]);
+                            _ = blocks? |support|::write_file_direct(out_path, @md_view[0u64..md_used]);
                         },
                         false -> {}
                     };
                     match cfg.json_out_len > 0u64 {
                         true -> {
-                            let p: @[u8] = @cfg.json_out_buf[0u64..|support|::min_u64(cfg.json_out_len, 512u64)];
+                            let out_path: @[u8] = @cfg.json_out_buf[0u64..|support|::min_u64(cfg.json_out_len, |types|::PATH_BUF_CAP)];
                             let json_view: @[u8] = |pages|::as_slice::<u8>(@json_storage);
                             let json_used: u64 = |support|::min_u64(rep.json_len, json_view.length);
-                            _ = blocks? |support|::write_file_direct(p, @json_view[0u64..json_used]);
+                            _ = blocks? |support|::write_file_direct(out_path, @json_view[0u64..json_used]);
                         },
                         false -> {}
                     };
                     |pages|::release_plain::<u8>(move json_storage);
                     |pages|::release_plain::<u8>(move md_storage);
-                    match overall.parity_failures == 0u64 {
+                    match overall_stats.parity_failures == 0u64 {
                         true -> 0u32,
                         false -> 1u32
                     }
@@ -754,1422 +738,4 @@ machine run_all_sections(
             }
     };
     result_code
-}
-
-machine add_stats(
-    dst: @mutable SectionStats,
-    src: @SectionStats
-)
-    reaches none
-{
-    dst.total = dst.total +| src.total;
-    dst.beat_rg = dst.beat_rg +| src.beat_rg;
-    dst.cmp_rg = dst.cmp_rg +| src.cmp_rg;
-    dst.beat_bgrep = dst.beat_bgrep +| src.beat_bgrep;
-    dst.cmp_bgrep = dst.cmp_bgrep +| src.cmp_bgrep;
-    dst.beat_ugrep = dst.beat_ugrep +| src.beat_ugrep;
-    dst.cmp_ugrep = dst.cmp_ugrep +| src.cmp_ugrep;
-    dst.parity_failures = dst.parity_failures +| src.parity_failures;
-}
-
-machine emit_line(
-    line: @[u8],
-    md_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-)
-    reaches |proc_auth|::StandardOutput
-{
-    |console|::Console::write_line(line);
-    let cur: u64 = |support|::min_u64(rep.md_len, md_buf.length);
-    let l1: u64 = |support|::push_bytes(md_buf, cur, line);
-    rep.md_len = |support|::push_byte(md_buf, l1, 10u8);
-}
-
-machine write_report_header(
-    cfg: @SuiteConfig,
-    reg: @ToolRegistry,
-    single_bytes: u64,
-    md_buf: @mutable [u8],
-    json_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-)
-    reaches |proc_auth|::StandardOutput
-{
-    mutable line: [u8; 512];
-    let h0: u64 = |support|::copy_slice(@mutable line[..], "# ogrep-tools Benchmark Profile (");
-    let h1: u64 = |support|::push_bytes(@mutable line[..], h0, |host_platform|::HostPlatform::platform_label());
-    let h2: u64 = |support|::push_bytes(@mutable line[..], h1, ", ");
-    let h3: u64 = |support|::push_u64(@mutable line[..], h2, cfg.rounds);
-    let h4: u64 = |support|::push_bytes(@mutable line[..], h3, " interleaved rounds, median)");
-    emit_line(@line[0u64..h4], md_buf, rep);
-    emit_line("", md_buf, rep);
-
-    emit_tool_line("ogrep", @reg.slots[TOOL_OGREP], md_buf, rep);
-    emit_tool_line("bgrep", @reg.slots[TOOL_BGREP], md_buf, rep);
-    emit_tool_line("rg", @reg.slots[TOOL_RG], md_buf, rep);
-    emit_tool_line("ugrep", @reg.slots[TOOL_UGREP], md_buf, rep);
-    emit_tool_line("rawgrep", @reg.slots[TOOL_RAWGREP], md_buf, rep);
-
-    let mb: u64 = single_bytes / 1048576u64;
-    let c0: u64 = |support|::copy_slice(@mutable line[..], "- Single-file corpus size: ");
-    let c1: u64 = |support|::push_u64(@mutable line[..], c0, mb);
-    let c2: u64 = |support|::push_bytes(@mutable line[..], c1, " MiB (");
-    let c3: u64 = |support|::push_u64(@mutable line[..], c2, single_bytes);
-    let c4: u64 = |support|::push_bytes(@mutable line[..], c3, " bytes)");
-    emit_line(@line[0u64..c4], md_buf, rep);
-    emit_line("", md_buf, rep);
-
-    // Start JSON document.
-    let j0: u64 = |support|::copy_slice(json_buf, "{\n  \"platform\": \"");
-    let j1: u64 = |support|::push_bytes(json_buf, j0, |host_platform|::HostPlatform::platform_label());
-    let j2: u64 = |support|::push_bytes(json_buf, j1, "\",\n  \"rounds\": ");
-    let j3: u64 = |support|::push_u64(json_buf, j2, cfg.rounds);
-    let j4: u64 = |support|::push_bytes(json_buf, j3, ",\n  \"single_bytes\": ");
-    let j5: u64 = |support|::push_u64(json_buf, j4, single_bytes);
-    let j6: u64 = |support|::push_bytes(json_buf, j5, ",\n  \"results\": [\n");
-    rep.json_len = j6;
-
-    machine emit_tool_line(
-        label: @[u8],
-        slot: @ToolSlot,
-        md_buf: @mutable [u8],
-        rep: @mutable ReportBuffers
-    )
-        reaches |proc_auth|::StandardOutput
-    {
-        mutable buf: [u8; 384];
-        let p0: u64 = |support|::copy_slice(@mutable buf[..], "- **");
-        let p1: u64 = |support|::push_bytes(@mutable buf[..], p0, label);
-        let p2: u64 = |support|::push_bytes(@mutable buf[..], p1, "**: ");
-        let p_end: u64 = match slot.active {
-            true -> {
-                let a0: u64 = |support|::push_bytes(@mutable buf[..], p2, @slot.ver_buf[0u64..|support|::min_u64(slot.ver_len, 64u64)]);
-                let a1: u64 = |support|::push_bytes(@mutable buf[..], a0, " (`");
-                let a2: u64 = |support|::push_bytes(@mutable buf[..], a1, @slot.path_buf[0u64..|support|::min_u64(slot.path_len, 512u64)]);
-                |support|::push_bytes(@mutable buf[..], a2, "`)")
-            },
-            false ->
-                match slot.note_len > 0u64 {
-                    true -> {
-                        let n0: u64 = |support|::push_bytes(@mutable buf[..], p2, @slot.ver_buf[0u64..|support|::min_u64(slot.ver_len, 64u64)]);
-                        let n1: u64 = |support|::push_bytes(@mutable buf[..], n0, " - ");
-                        |support|::push_bytes(@mutable buf[..], n1, @slot.note_buf[0u64..|support|::min_u64(slot.note_len, 128u64)])
-                    },
-                    false -> |support|::push_bytes(@mutable buf[..], p2, "not installed / unavailable")
-                }
-        };
-        emit_line(@buf[0u64..p_end], md_buf, rep);
-    }
-}
-
-machine finish_reports(
-    cfg: @SuiteConfig,
-    overall: @SectionStats,
-    md_buf: @mutable [u8],
-    json_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-)
-    reaches |proc_auth|::StandardOutput
-{
-    mutable line: [u8; 320];
-    emit_line("## Overall Summary", md_buf, rep);
-    let s0: u64 = |support|::copy_slice(@mutable line[..], "- Cases run: ");
-    let s1: u64 = |support|::push_u64(@mutable line[..], s0, overall.total);
-    let s2: u64 = |support|::push_bytes(@mutable line[..], s1, " | ogrep faster than rg: ");
-    let s3: u64 = |support|::push_u64(@mutable line[..], s2, overall.beat_rg);
-    let s4: u64 = |support|::push_byte(@mutable line[..], s3, 47u8);
-    let s5: u64 = |support|::push_u64(@mutable line[..], s4, overall.cmp_rg);
-    let s6: u64 = |support|::push_bytes(@mutable line[..], s5, " | ogrep faster than bgrep: ");
-    let s7: u64 = |support|::push_u64(@mutable line[..], s6, overall.beat_bgrep);
-    let s8: u64 = |support|::push_byte(@mutable line[..], s7, 47u8);
-    let s9: u64 = |support|::push_u64(@mutable line[..], s8, overall.cmp_bgrep);
-    let s10: u64 = |support|::push_bytes(@mutable line[..], s9, " | ogrep faster than ugrep: ");
-    let s11: u64 = |support|::push_u64(@mutable line[..], s10, overall.beat_ugrep);
-    let s12: u64 = |support|::push_byte(@mutable line[..], s11, 47u8);
-    let s13: u64 = |support|::push_u64(@mutable line[..], s12, overall.cmp_ugrep);
-    let s14: u64 = |support|::push_bytes(@mutable line[..], s13, " | parity failures: ");
-    let s15: u64 = |support|::push_u64(@mutable line[..], s14, overall.parity_failures);
-    emit_line(@line[0u64..s15], md_buf, rep);
-
-    let jcur: u64 = |support|::min_u64(rep.json_len, json_buf.length);
-    let j1: u64 = |support|::push_bytes(json_buf, jcur, "\n  ],\n  \"summary\": {\"total\": ");
-    let j2: u64 = |support|::push_u64(json_buf, j1, overall.total);
-    let j3: u64 = |support|::push_bytes(json_buf, j2, ", \"beat_rg\": ");
-    let j4: u64 = |support|::push_u64(json_buf, j3, overall.beat_rg);
-    let j5: u64 = |support|::push_bytes(json_buf, j4, ", \"cmp_rg\": ");
-    let j6: u64 = |support|::push_u64(json_buf, j5, overall.cmp_rg);
-    let j7: u64 = |support|::push_bytes(json_buf, j6, ", \"beat_bgrep\": ");
-    let j8: u64 = |support|::push_u64(json_buf, j7, overall.beat_bgrep);
-    let j9: u64 = |support|::push_bytes(json_buf, j8, ", \"cmp_bgrep\": ");
-    let j10: u64 = |support|::push_u64(json_buf, j9, overall.cmp_bgrep);
-    let j11: u64 = |support|::push_bytes(json_buf, j10, ", \"beat_ugrep\": ");
-    let j12: u64 = |support|::push_u64(json_buf, j11, overall.beat_ugrep);
-    let j13: u64 = |support|::push_bytes(json_buf, j12, ", \"cmp_ugrep\": ");
-    let j14: u64 = |support|::push_u64(json_buf, j13, overall.cmp_ugrep);
-    let j15: u64 = |support|::push_bytes(json_buf, j14, ", \"parity_failures\": ");
-    let j16: u64 = |support|::push_u64(json_buf, j15, overall.parity_failures);
-    let j17: u64 = |support|::push_bytes(json_buf, j16, "}\n}\n");
-    rep.json_len = j17;
-}
-
-machine matches_filter(
-    cfg: @SuiteConfig,
-    case_id: @[u8]
-) -> bool8
-    reaches none
-{
-    let flen: u64 = |support|::min_u64(cfg.filter_len, 256u64);
-    transition flen == 0u64 {
-        true -> true,
-        false -> |support|::contains_ignore_case(case_id, @cfg.filter_buf[0u64..flen])
-    }
-}
-
-machine print_table_header(
-    title: @[u8],
-    show_gbs: bool8,
-    md_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-)
-    reaches |proc_auth|::StandardOutput
-{
-    mutable hdr: [u8; 256];
-    let h0: u64 = |support|::copy_slice(@mutable hdr[..], "## ");
-    let h1: u64 = |support|::push_bytes(@mutable hdr[..], h0, title);
-    emit_line(@hdr[0u64..h1], md_buf, rep);
-    emit_line("", md_buf, rep);
-    match show_gbs {
-        true -> {
-            emit_line("| Case | ogrep (ms) | ogrep (GB/s) | bgrep (ms) | rg (ms) | ugrep (ms) | vs bgrep | vs rg | vs ugrep | Parity |", md_buf, rep);
-            emit_line("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|", md_buf, rep);
-        },
-        false -> {
-            emit_line("| Case | ogrep (ms) | bgrep (ms) | rg (ms) | ugrep (ms) | vs bgrep | vs rg | vs ugrep | Parity |", md_buf, rep);
-            emit_line("|---|---:|---:|---:|---:|---:|---:|---:|---|", md_buf, rep);
-        }
-    };
-}
-
-machine print_section_footer(
-    stats: @SectionStats,
-    md_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-)
-    reaches |proc_auth|::StandardOutput
-{
-    mutable line: [u8; 320];
-    let s0: u64 = |support|::copy_slice(@mutable line[..], "*Section summary: ogrep beat rg on ");
-    let s1: u64 = |support|::push_u64(@mutable line[..], s0, stats.beat_rg);
-    let s2: u64 = |support|::push_byte(@mutable line[..], s1, 47u8);
-    let s3: u64 = |support|::push_u64(@mutable line[..], s2, stats.cmp_rg);
-    let s4: u64 = |support|::push_bytes(@mutable line[..], s3, ", beat bgrep on ");
-    let s5: u64 = |support|::push_u64(@mutable line[..], s4, stats.beat_bgrep);
-    let s6: u64 = |support|::push_byte(@mutable line[..], s5, 47u8);
-    let s7: u64 = |support|::push_u64(@mutable line[..], s6, stats.cmp_bgrep);
-    let s8: u64 = |support|::push_bytes(@mutable line[..], s7, ", beat ugrep on ");
-    let s9: u64 = |support|::push_u64(@mutable line[..], s8, stats.beat_ugrep);
-    let s10: u64 = |support|::push_byte(@mutable line[..], s9, 47u8);
-    let s11: u64 = |support|::push_u64(@mutable line[..], s10, stats.cmp_ugrep);
-    let s12: u64 = |support|::push_bytes(@mutable line[..], s11, ".*");
-    emit_line("", md_buf, rep);
-    emit_line(@line[0u64..s12], md_buf, rep);
-    emit_line("", md_buf, rep);
-}
-
-machine run_linux_section(
-    cfg: @SuiteConfig,
-    reg: @ToolRegistry,
-    tree_path: @[u8],
-    single_thread: bool8,
-    md_buf: @mutable [u8],
-    json_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-) -> SectionStats
-    blocks?
-    terminates?
-    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
-{
-    let cases: [CaseSpec; 15] = [
-        CaseSpec {
-            id: "linux_01_pm_resume",
-            pattern: "PM_RESUME",
-            flags: FLAG_LINE_NUMBER,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_02_pm_resume_i",
-            pattern: "PM_RESUME",
-            flags: FLAG_LINE_NUMBER | FLAG_IGNORE_CASE,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_03_az_resume",
-            pattern: "[A-Z]+_RESUME",
-            flags: FLAG_LINE_NUMBER,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_04_pm_resume_w",
-            pattern: "PM_RESUME",
-            flags: FLAG_LINE_NUMBER | FLAG_WORD,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_05_wah",
-            pattern: "\\wAh",
-            flags: FLAG_LINE_NUMBER,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_06_w5_x5",
-            pattern: "\\w{5}\\s+\\w{5}\\s+\\w{5}\\s+\\w{5}\\s+\\w{5}",
-            flags: FLAG_LINE_NUMBER,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_07_alt4",
-            pattern: "ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT",
-            flags: FLAG_LINE_NUMBER,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_08_alt4_i",
-            pattern: "ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT",
-            flags: FLAG_LINE_NUMBER | FLAG_IGNORE_CASE,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_09_export_gpl",
-            pattern: "EXPORT_SYMBOL_GPL",
-            flags: FLAG_LINE_NUMBER,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_10_export_count",
-            pattern: "EXPORT_SYMBOL_GPL",
-            flags: FLAG_COUNT_LINES,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_11_static_inline",
-            pattern: "\\bstatic\\s+inline\\s+[a-z_]+\\(",
-            flags: FLAG_LINE_NUMBER,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_12_files_match",
-            pattern: "PM_RESUME",
-            flags: FLAG_FILES_MATCH,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_13_no_match",
-            pattern: "ZZZZ_NO_SUCH_SYMBOL_9999",
-            flags: FLAG_LINE_NUMBER | FLAG_LITERAL,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_14_context_c2",
-            pattern: "PM_RESUME",
-            flags: FLAG_LINE_NUMBER | FLAG_CONTEXT_2,
-            is_dir: true
-        },
-        CaseSpec {
-            id: "linux_15_list_files",
-            pattern: "",
-            flags: FLAG_LIST_FILES,
-            is_dir: true
-        }
-    ];
-    print_table_header("Directory Tree: torvalds/linux v6.12 (blood-benchmarks + ripgrep suite)", false, md_buf, rep);
-    mutable stats: SectionStats;
-    blocks? run_case_array(@cases[..], 0u64, cfg, reg, tree_path, 0u64, single_thread, "linux", false, @mutable stats, md_buf, json_buf, rep);
-    print_section_footer(@stats, md_buf, rep);
-    stats
-}
-
-machine run_single_section(
-    cfg: @SuiteConfig,
-    reg: @ToolRegistry,
-    single_path: @[u8],
-    single_bytes: u64,
-    single_thread: bool8,
-    title: @[u8],
-    md_buf: @mutable [u8],
-    json_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-) -> SectionStats
-    blocks?
-    terminates?
-    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
-{
-    let cases: [CaseSpec; 9] = [
-        CaseSpec {
-            id: "single_01_rare",
-            pattern: "PM_QOS_NONEXISTENT_SYMBOL_42",
-            flags: 0u32,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "single_02_common",
-            pattern: "EXPORT_SYMBOL_GPL",
-            flags: 0u32,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "single_03_count",
-            pattern: "EXPORT_SYMBOL_GPL",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "single_04_ignore_case",
-            pattern: "spin_lock_irqsave",
-            flags: FLAG_IGNORE_CASE,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "single_05_word",
-            pattern: "PM_RESUME",
-            flags: FLAG_WORD,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "single_06_alt4",
-            pattern: "spin_lock_irqsave|mutex_lock_interruptible|rcu_read_lock|down_read_trylock",
-            flags: 0u32,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "single_07_alt4_i",
-            pattern: "ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT",
-            flags: FLAG_IGNORE_CASE,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "single_08_az_resume",
-            pattern: "[A-Z]+_RESUME",
-            flags: 0u32,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "single_09_static_inline",
-            pattern: "\\bstatic\\s+inline\\s+[a-z_]+\\(",
-            flags: 0u32,
-            is_dir: false
-        }
-    ];
-    let mode_tag: @[u8] = match single_thread {
-        true -> "single_1t",
-        false -> "single_mt"
-    };
-    print_table_header(title, true, md_buf, rep);
-    mutable stats: SectionStats;
-    blocks? run_case_array(@cases[..], 0u64, cfg, reg, single_path, single_bytes, single_thread, mode_tag, true, @mutable stats, md_buf, json_buf, rep);
-    print_section_footer(@stats, md_buf, rep);
-    stats
-}
-
-machine run_kernels_section(
-    cfg: @SuiteConfig,
-    reg: @ToolRegistry,
-    single_path: @[u8],
-    single_bytes: u64,
-    single_thread: bool8,
-    title: @[u8],
-    md_buf: @mutable [u8],
-    json_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-) -> SectionStats
-    blocks?
-    terminates?
-    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
-{
-    let cases: [CaseSpec; 9] = [
-        CaseSpec {
-            id: "kern_01_line_teddy",
-            pattern: "^(static |struct |enum |define )",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "kern_02_line_teddy_rare",
-            pattern: "^(ERROR|WARN|FATAL|CRITICAL)",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "kern_03_shufti_hex8",
-            pattern: "[0-9a-f]{8,}",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "kern_04_range_upper6",
-            pattern: "[A-Z]{6,}",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "kern_05_class_pair",
-            pattern: "[A-Z][0-9]{2,}",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "kern_06_class_camel",
-            pattern: "[a-z][A-Z]",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "kern_07_line_cls",
-            pattern: "^[0-9]",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "kern_08_eol_char",
-            pattern: "e$",
-            flags: FLAG_COUNT_LINES,
-            is_dir: false
-        },
-        CaseSpec {
-            id: "kern_09_bounded_gap",
-            pattern: "static.{1,10}inline",
-            flags: FLAG_COUNT_LINES | FLAG_NO_UNICODE,
-            is_dir: false
-        }
-    ];
-    let mode_tag: @[u8] = match single_thread {
-        true -> "kernels_1t",
-        false -> "kernels_mt"
-    };
-    print_table_header(title, true, md_buf, rep);
-    mutable stats: SectionStats;
-    blocks? run_case_array(@cases[..], 0u64, cfg, reg, single_path, single_bytes, single_thread, mode_tag, true, @mutable stats, md_buf, json_buf, rep);
-    print_section_footer(@stats, md_buf, rep);
-    stats
-}
-
-machine run_case_array(
-    cases: @[CaseSpec],
-    index: u64,
-    cfg: @SuiteConfig,
-    reg: @ToolRegistry,
-    target_path: @[u8],
-    corpus_bytes: u64,
-    single_thread: bool8,
-    mode_tag: @[u8],
-    show_gbs: bool8,
-    stats: @mutable SectionStats,
-    md_buf: @mutable [u8],
-    json_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-)
-    requires index <= cases.length
-    blocks?
-    terminates?
-    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
-{
-    match index == cases.length {
-        true -> {},
-        false -> {
-            let spec: @CaseSpec = @cases[index];
-            match matches_filter(cfg, spec.id) {
-                true -> {
-                    let m: CaseMeasurement = blocks? benchmark_single_case(spec, cfg, reg, target_path, single_thread);
-                    record_and_emit_row(spec, @m, corpus_bytes, mode_tag, show_gbs, stats, md_buf, json_buf, rep);
-                },
-                false -> {}
-            };
-            blocks? run_case_array(cases, index + 1u64, cfg, reg, target_path, corpus_bytes, single_thread, mode_tag, show_gbs, stats, md_buf, json_buf, rep)
-        }
-    };
-}
-
-// Build per-tool command arguments into `args_out` and return argument count.
-machine build_tool_args(
-    tool_id: u64,
-    spec: @CaseSpec,
-    target_path: @[u8],
-    single_thread: bool8,
-    args_out: @mutable [@[u8]; 24]
-) -> u64
-    ensures result <= 24u64
-    reaches none
-{
-    mutable count: u64 = 0u64;
-    let f: u32 = spec.flags;
-    let is_list: bool8 = (f & FLAG_LIST_FILES) != 0u32;
-    match tool_id {
-        0u64 -> {
-            // ogrep: full-word flags only.
-            count = push_arg(args_out, count, "--color=never");
-            count = push_arg(args_out, count, "--no-heading");
-            match single_thread {
-                true -> {
-                    count = push_arg(args_out, count, "--threads");
-                    count = push_arg(args_out, count, "1");
-                },
-                false -> {}
-            };
-            match is_list {
-                true -> {
-                    count = push_arg(args_out, count, "--list-files");
-                    count = push_arg(args_out, count, target_path);
-                },
-                false -> {
-                    match (f & FLAG_LINE_NUMBER) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "--show-line-numbers");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_IGNORE_CASE) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "--ignore-case");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_WORD) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "--whole-word");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_LITERAL) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "--literal");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_COUNT_LINES) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "--count-lines");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_FILES_MATCH) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "--list-matching-files");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_CONTEXT_2) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "--context");
-                            count = push_arg(args_out, count, "2");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_NO_UNICODE) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "--no-unicode");
-                        },
-                        false -> {}
-                    };
-                    count = push_arg(args_out, count, "--");
-                    count = push_arg(args_out, count, spec.pattern);
-                    count = push_arg(args_out, count, target_path);
-                }
-            };
-        },
-        1u64 -> {
-            // bgrep: ripgrep-compatible flags + --no-cache so repeated runs stay fair.
-            count = push_arg(args_out, count, "--no-config");
-            count = push_arg(args_out, count, "--no-cache");
-            count = push_arg(args_out, count, "--color=never");
-            count = push_arg(args_out, count, "--no-heading");
-            match single_thread {
-                true -> {
-                    count = push_arg(args_out, count, "-j");
-                    count = push_arg(args_out, count, "1");
-                },
-                false -> {}
-            };
-            count = push_rg_style_flags(args_out, count, spec, target_path, is_list);
-        },
-        2u64 -> {
-            // ripgrep
-            count = push_arg(args_out, count, "--no-config");
-            count = push_arg(args_out, count, "--color=never");
-            count = push_arg(args_out, count, "--no-heading");
-            match single_thread {
-                true -> {
-                    count = push_arg(args_out, count, "-j");
-                    count = push_arg(args_out, count, "1");
-                },
-                false -> {}
-            };
-            count = push_rg_style_flags(args_out, count, spec, target_path, is_list);
-        },
-        3u64 -> {
-            // ugrep
-            count = push_arg(args_out, count, "--color=never");
-            count = push_arg(args_out, count, "--no-heading");
-            match spec.is_dir {
-                true -> {
-                    count = push_arg(args_out, count, "-r");
-                },
-                false -> {}
-            };
-            match single_thread {
-                true -> {
-                    count = push_arg(args_out, count, "-J");
-                    count = push_arg(args_out, count, "1");
-                },
-                false -> {}
-            };
-            match is_list {
-                true -> {
-                    count = push_arg(args_out, count, "-l");
-                    count = push_arg(args_out, count, "");
-                    count = push_arg(args_out, count, target_path);
-                },
-                false -> {
-                    match (f & FLAG_LINE_NUMBER) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "-n");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_IGNORE_CASE) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "-i");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_WORD) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "-w");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_LITERAL) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "-F");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_COUNT_LINES) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "-c");
-                            match spec.is_dir {
-                                true -> {
-                                    count = push_arg(args_out, count, "--min-count=1");
-                                },
-                                false -> {}
-                            };
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_FILES_MATCH) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "-l");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_CONTEXT_2) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "-C");
-                            count = push_arg(args_out, count, "2");
-                        },
-                        false -> {}
-                    };
-                    match (f & FLAG_NO_UNICODE) != 0u32 {
-                        true -> {
-                            count = push_arg(args_out, count, "-U");
-                        },
-                        false -> {}
-                    };
-                    count = push_arg(args_out, count, "-e");
-                    count = push_arg(args_out, count, spec.pattern);
-                    count = push_arg(args_out, count, target_path);
-                }
-            };
-        },
-        _ -> {
-            // rawgrep
-            match (f & FLAG_IGNORE_CASE) != 0u32 {
-                true -> {
-                    count = push_arg(args_out, count, "-i");
-                },
-                false -> {}
-            };
-            match (f & FLAG_LITERAL) != 0u32 {
-                true -> {
-                    count = push_arg(args_out, count, "-F");
-                },
-                false -> {}
-            };
-            count = push_arg(args_out, count, spec.pattern);
-            count = push_arg(args_out, count, target_path);
-        }
-    };
-    |support|::min_u64(count, 24u64)
-
-    machine push_arg(
-        args: @mutable [@[u8]; 24],
-        count: u64,
-        val: @[u8]
-    ) -> u64
-        ensures result <= 24u64
-        reaches none
-    {
-        let result_value: u64 = match count < 24u64 {
-            true -> {
-                args[count] = val;
-                count + 1u64
-            },
-            false -> 24u64
-        };
-        result_value
-    }
-
-    machine push_rg_style_flags(
-        args: @mutable [@[u8]; 24],
-        start_count: u64,
-        spec: @CaseSpec,
-        target_path: @[u8],
-        is_list: bool8
-    ) -> u64
-        ensures result <= 24u64
-        reaches none
-    {
-        mutable count: u64 = |support|::min_u64(start_count, 24u64);
-        let f: u32 = spec.flags;
-        match is_list {
-            true -> {
-                count = push_arg(args, count, "--files");
-                count = push_arg(args, count, target_path);
-            },
-            false -> {
-                match (f & FLAG_LINE_NUMBER) != 0u32 {
-                    true -> {
-                        count = push_arg(args, count, "-n");
-                    },
-                    false -> {}
-                };
-                match (f & FLAG_IGNORE_CASE) != 0u32 {
-                    true -> {
-                        count = push_arg(args, count, "-i");
-                    },
-                    false -> {}
-                };
-                match (f & FLAG_WORD) != 0u32 {
-                    true -> {
-                        count = push_arg(args, count, "-w");
-                    },
-                    false -> {}
-                };
-                match (f & FLAG_LITERAL) != 0u32 {
-                    true -> {
-                        count = push_arg(args, count, "-F");
-                    },
-                    false -> {}
-                };
-                match (f & FLAG_COUNT_LINES) != 0u32 {
-                    true -> {
-                        count = push_arg(args, count, "-c");
-                    },
-                    false -> {}
-                };
-                match (f & FLAG_FILES_MATCH) != 0u32 {
-                    true -> {
-                        count = push_arg(args, count, "-l");
-                    },
-                    false -> {}
-                };
-                match (f & FLAG_CONTEXT_2) != 0u32 {
-                    true -> {
-                        count = push_arg(args, count, "-C");
-                        count = push_arg(args, count, "2");
-                    },
-                    false -> {}
-                };
-                match (f & FLAG_NO_UNICODE) != 0u32 {
-                    true -> {
-                        count = push_arg(args, count, "--no-unicode");
-                    },
-                    false -> {}
-                };
-                count = push_arg(args, count, "--");
-                count = push_arg(args, count, spec.pattern);
-                count = push_arg(args, count, target_path);
-            }
-        };
-        |support|::min_u64(count, 24u64)
-    }
-}
-
-machine sort_times_u64(
-    samples: @mutable [u64; 25],
-    len: u64
-)
-    requires len <= 25u64
-    reaches none
-{
-    outer(samples, len, 1u64);
-
-    machine outer(
-        arr: @mutable [u64; 25],
-        len: u64,
-        index: u64
-    )
-        requires len <= 25u64 && index <= 25u64
-        reaches none
-        terminates by 25u64 - index
-    {
-        match index >= len {
-            true -> {},
-            false -> {
-                let key: u64 = arr[index];
-                insert_down(arr, index, key);
-                outer(arr, len, index + 1u64)
-            }
-        };
-    }
-
-    machine insert_down(
-        arr: @mutable [u64; 25],
-        pos: u64,
-        key: u64
-    )
-        requires pos < 25u64
-        reaches none
-        terminates by pos
-    {
-        match pos == 0u64 {
-            true -> {
-                arr[0u64] = key;
-            },
-            false -> {
-                let prev: u64 = arr[pos - 1u64];
-                match prev > key {
-                    true -> {
-                        arr[pos] = prev;
-                        insert_down(arr, pos - 1u64, key)
-                    },
-                    false -> {
-                        arr[pos] = key;
-                    }
-                }
-            }
-        };
-    }
-}
-
-machine benchmark_single_case(
-    spec: @CaseSpec,
-    cfg: @SuiteConfig,
-    reg: @ToolRegistry,
-    target_path: @[u8],
-    single_thread: bool8
-) -> CaseMeasurement
-    blocks?
-    terminates?
-    reaches |launch_auth|::ProgramLaunch + |time_host|::TimeHost
-{
-    mutable out: CaseMeasurement;
-    // 1. Warmup + streaming parity pass for every active tool.
-    blocks? warmup_pass(0u64, spec, reg, target_path, single_thread, @mutable out);
-
-    // 2. Interleaved round-robin timed runs.
-    mutable samples_0: [u64; 25];
-    mutable samples_1: [u64; 25];
-    mutable samples_2: [u64; 25];
-    mutable samples_3: [u64; 25];
-    mutable samples_4: [u64; 25];
-    let rounds: u64 = |support|::min_u64(cfg.rounds, MAX_ROUNDS);
-    blocks? run_rounds(
-        0u64,
-        rounds,
-        spec,
-        reg,
-        target_path,
-        single_thread,
-        @out,
-        @mutable samples_0,
-        @mutable samples_1,
-        @mutable samples_2,
-        @mutable samples_3,
-        @mutable samples_4
-    );
-
-    let mid: u64 = rounds / 2u64;
-    match out.valid[0u64] && rounds > 0u64 {
-        true -> {
-            sort_times_u64(@mutable samples_0, rounds);
-            out.median_ns[0u64] = samples_0[mid];
-        },
-        false -> {}
-    };
-    match out.valid[1u64] && rounds > 0u64 {
-        true -> {
-            sort_times_u64(@mutable samples_1, rounds);
-            out.median_ns[1u64] = samples_1[mid];
-        },
-        false -> {}
-    };
-    match out.valid[2u64] && rounds > 0u64 {
-        true -> {
-            sort_times_u64(@mutable samples_2, rounds);
-            out.median_ns[2u64] = samples_2[mid];
-        },
-        false -> {}
-    };
-    match out.valid[3u64] && rounds > 0u64 {
-        true -> {
-            sort_times_u64(@mutable samples_3, rounds);
-            out.median_ns[3u64] = samples_3[mid];
-        },
-        false -> {}
-    };
-    match out.valid[4u64] && rounds > 0u64 {
-        true -> {
-            sort_times_u64(@mutable samples_4, rounds);
-            out.median_ns[4u64] = samples_4[mid];
-        },
-        false -> {}
-    };
-
-    // 3. Evaluate parity: ogrep vs rg (primary reference), or ogrep vs bgrep if rg unavailable.
-    let ref_id: u64 = match {
-        out.valid[TOOL_RG] -> TOOL_RG,
-        out.valid[TOOL_BGREP] -> TOOL_BGREP,
-        _ -> TOOL_COUNT
-    };
-    match out.valid[TOOL_OGREP] && ref_id < TOOL_COUNT {
-        true -> {
-            out.parity_checked = true;
-            let rc_ok: bool8 = out.exit_codes[TOOL_OGREP] == out.exit_codes[ref_id];
-            let og_content: u64 = match spec.is_dir && (spec.flags & FLAG_CONTEXT_2) != 0u32 {
-                true -> out.out_lines[TOOL_OGREP] -| out.out_sep_lines[TOOL_OGREP],
-                false -> out.out_lines[TOOL_OGREP]
-            };
-            let ref_content: u64 = match spec.is_dir && (spec.flags & FLAG_CONTEXT_2) != 0u32 {
-                true -> out.out_lines[ref_id] -| out.out_sep_lines[ref_id],
-                false -> out.out_lines[ref_id]
-            };
-            let lines_ok: bool8 = og_content == ref_content;
-            let exact_ok: bool8 = out.out_bytes[TOOL_OGREP] == out.out_bytes[ref_id] && out.out_hash[TOOL_OGREP] == out.out_hash[ref_id];
-            out.parity_ok = match spec.is_dir {
-                true -> rc_ok && lines_ok,
-                false -> rc_ok && lines_ok && exact_ok
-            };
-        },
-        false -> {
-            out.parity_checked = false;
-            out.parity_ok = true;
-        }
-    };
-    out
-
-    machine copy_wrapped_args(
-        src: @[@[u8]; 24],
-        argc: u64,
-        index: u64,
-        dst: @mutable [@[u8]; 26]
-    )
-        requires argc <= 24u64 && index <= argc
-        reaches none
-        terminates by argc - index
-    {
-        match index == argc {
-            true -> {},
-            false -> {
-                dst[index + 2u64] = src[index];
-                copy_wrapped_args(src, argc, index + 1u64, dst)
-            }
-        };
-    }
-
-    machine warmup_pass(
-        tool_id: u64,
-        spec: @CaseSpec,
-        reg: @ToolRegistry,
-        target_path: @[u8],
-        single_thread: bool8,
-        out: @mutable CaseMeasurement
-    )
-        requires tool_id <= TOOL_COUNT
-        blocks?
-        terminates?
-        reaches |launch_auth|::ProgramLaunch
-    {
-        match tool_id == TOOL_COUNT {
-            true -> {},
-            false -> {
-                let slot: @ToolSlot = @reg.slots[tool_id];
-                match slot.active && slot.path_len > 0u64 {
-                    true -> {
-                        let exe: @[u8] = @slot.path_buf[0u64..|support|::min_u64(slot.path_len, 512u64)];
-                        mutable args: [@[u8]; 24] = [
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            "",
-                            ""
-                        ];
-                        let argc: u64 = build_tool_args(tool_id, spec, target_path, single_thread, @mutable args);
-                        let run: |support|::HashRun = match reg.timeout_len > 0u64 {
-                            true -> {
-                                let to_exe: @[u8] = @reg.timeout_buf[0u64..|support|::min_u64(reg.timeout_len, 512u64)];
-                                mutable wrapped: [@[u8]; 26] = [
-                                    "15",
-                                    exe,
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    "",
-                                    ""
-                                ];
-                                copy_wrapped_args(@args, argc, 0u64, @mutable wrapped);
-                                blocks? |support|::run_hash_stream(to_exe, @wrapped[0u64..(argc + 2u64)], ".")
-                            },
-                            false -> blocks? |support|::run_hash_stream(exe, @args[0u64..argc], ".")
-                        };
-                        match {
-                            run.spawned && run.exit_code <= 1u32 -> {
-                                out.valid[tool_id] = true;
-                                out.timed_out[tool_id] = false;
-                                out.exit_codes[tool_id] = run.exit_code;
-                                out.out_bytes[tool_id] = run.stdout_bytes;
-                                out.out_lines[tool_id] = run.stdout_lines;
-                                out.out_sep_lines[tool_id] = run.sep_lines;
-                                out.out_hash[tool_id] = run.fnv1a_hash;
-                            },
-                            run.spawned && run.exit_code == 124u32 -> {
-                                out.valid[tool_id] = false;
-                                out.timed_out[tool_id] = true;
-                            },
-                            _ -> {
-                                out.valid[tool_id] = false;
-                                out.timed_out[tool_id] = false;
-                            }
-                        };
-                    },
-                    false -> {
-                        out.valid[tool_id] = false;
-                        out.timed_out[tool_id] = false;
-                    }
-                };
-                blocks? warmup_pass(tool_id + 1u64, spec, reg, target_path, single_thread, out)
-            }
-        };
-    }
-
-    machine run_rounds(
-        round_idx: u64,
-        rounds: u64,
-        spec: @CaseSpec,
-        reg: @ToolRegistry,
-        target_path: @[u8],
-        single_thread: bool8,
-        out: @CaseMeasurement,
-        s0: @mutable [u64; 25],
-        s1: @mutable [u64; 25],
-        s2: @mutable [u64; 25],
-        s3: @mutable [u64; 25],
-        s4: @mutable [u64; 25]
-    )
-        requires rounds <= MAX_ROUNDS && round_idx <= rounds
-        blocks?
-        terminates?
-        reaches |launch_auth|::ProgramLaunch + |time_host|::TimeHost
-    {
-        match round_idx == rounds {
-            true -> {},
-            false -> {
-                s0[round_idx] = blocks? time_one_tool(TOOL_OGREP, spec, reg, target_path, single_thread, out.valid[TOOL_OGREP]);
-                s1[round_idx] = blocks? time_one_tool(TOOL_BGREP, spec, reg, target_path, single_thread, out.valid[TOOL_BGREP]);
-                s2[round_idx] = blocks? time_one_tool(TOOL_RG, spec, reg, target_path, single_thread, out.valid[TOOL_RG]);
-                s3[round_idx] = blocks? time_one_tool(TOOL_UGREP, spec, reg, target_path, single_thread, out.valid[TOOL_UGREP]);
-                s4[round_idx] = blocks? time_one_tool(TOOL_RAWGREP, spec, reg, target_path, single_thread, out.valid[TOOL_RAWGREP]);
-                blocks? run_rounds(round_idx + 1u64, rounds, spec, reg, target_path, single_thread, out, s0, s1, s2, s3, s4)
-            }
-        };
-    }
-
-    machine time_one_tool(
-        tool_id: u64,
-        spec: @CaseSpec,
-        reg: @ToolRegistry,
-        target_path: @[u8],
-        single_thread: bool8,
-        enabled: bool8
-    ) -> u64
-        requires tool_id < TOOL_COUNT
-        blocks?
-        terminates?
-        reaches |launch_auth|::ProgramLaunch + |time_host|::TimeHost
-    {
-        let result_value: u64 = match !enabled {
-            true -> 0u64,
-            false -> {
-                let slot: @ToolSlot = @reg.slots[tool_id];
-                let exe: @[u8] = @slot.path_buf[0u64..|support|::min_u64(slot.path_len, 512u64)];
-                mutable args: [@[u8]; 24] = [
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    ""
-                ];
-                let argc: u64 = build_tool_args(tool_id, spec, target_path, single_thread, @mutable args);
-                let run: |support|::TimedRun = blocks? |support|::run_timed_pipe(exe, @args[0u64..argc], ".");
-                run.elapsed_ns
-            }
-        };
-        result_value
-    }
-}
-
-machine append_ms_cell(
-    dst: @mutable [u8],
-    len: u64,
-    valid: bool8,
-    timed_out: bool8,
-    ns: u64
-) -> u64
-    requires len <= dst.length
-    ensures result <= dst.length
-    reaches none
-{
-    let result_value: u64 = match {
-        timed_out -> |support|::push_bytes(dst, len, " >15s |"),
-        !valid -> |support|::push_bytes(dst, len, " N/A |"),
-        _ -> {
-            let hundredths_ms: u64 = (ns +| 5000u64) / 10000u64;
-            let l1: u64 = |support|::push_byte(dst, len, 32u8);
-            let l2: u64 = |support|::append_fixed2(dst, l1, hundredths_ms);
-            |support|::push_bytes(dst, l2, " |")
-        }
-    };
-    result_value
-}
-
-machine append_gbs_cell(
-    dst: @mutable [u8],
-    len: u64,
-    valid: bool8,
-    bytes: u64,
-    ns: u64
-) -> u64
-    requires len <= dst.length
-    ensures result <= dst.length
-    reaches none
-{
-    let result_value: u64 = match !valid || ns == 0u64 {
-        true -> |support|::push_bytes(dst, len, " N/A |"),
-        false -> {
-            // bytes / ns == GB/s (1e9 bytes / 1e9 ns), so (bytes * 100) / ns == hundredths of GB/s.
-            let hundredths_gbs: u64 = match bytes <= 184467440737095516u64 {
-                true -> (bytes *| 100u64) / ns,
-                false -> (bytes / ns) *| 100u64
-            };
-            let l1: u64 = |support|::push_byte(dst, len, 32u8);
-            let l2: u64 = |support|::append_fixed2(dst, l1, hundredths_gbs);
-            |support|::push_bytes(dst, l2, " |")
-        }
-    };
-    result_value
-}
-
-machine append_ratio_cell(
-    dst: @mutable [u8],
-    len: u64,
-    og_valid: bool8,
-    og_ns: u64,
-    ref_valid: bool8,
-    ref_ns: u64
-) -> u64
-    requires len <= dst.length
-    ensures result <= dst.length
-    reaches none
-{
-    let result_value: u64 = match !og_valid || !ref_valid || og_ns == 0u64 {
-        true -> |support|::push_bytes(dst, len, " N/A |"),
-        false -> {
-            let hundredths_x: u64 = match ref_ns <= 184467440737095516u64 {
-                true -> (ref_ns *| 100u64) / og_ns,
-                false -> (ref_ns / og_ns) *| 100u64
-            };
-            let l1: u64 = |support|::push_byte(dst, len, 32u8);
-            let l2: u64 = |support|::append_fixed2(dst, l1, hundredths_x);
-            |support|::push_bytes(dst, l2, "x |")
-        }
-    };
-    result_value
-}
-
-machine record_and_emit_row(
-    spec: @CaseSpec,
-    m: @CaseMeasurement,
-    corpus_bytes: u64,
-    mode_tag: @[u8],
-    show_gbs: bool8,
-    stats: @mutable SectionStats,
-    md_buf: @mutable [u8],
-    json_buf: @mutable [u8],
-    rep: @mutable ReportBuffers
-)
-    reaches |proc_auth|::StandardOutput
-{
-    stats.total = stats.total +| 1u64;
-    match (m.valid[TOOL_OGREP] || m.timed_out[TOOL_OGREP]) && m.valid[TOOL_RG] {
-        true -> {
-            stats.cmp_rg = stats.cmp_rg +| 1u64;
-            match m.valid[TOOL_OGREP] && m.median_ns[TOOL_OGREP] < m.median_ns[TOOL_RG] {
-                true -> {
-                    stats.beat_rg = stats.beat_rg +| 1u64;
-                },
-                false -> {}
-            };
-        },
-        false -> {}
-    };
-    match (m.valid[TOOL_OGREP] || m.timed_out[TOOL_OGREP]) && m.valid[TOOL_BGREP] {
-        true -> {
-            stats.cmp_bgrep = stats.cmp_bgrep +| 1u64;
-            match m.valid[TOOL_OGREP] && m.median_ns[TOOL_OGREP] < m.median_ns[TOOL_BGREP] {
-                true -> {
-                    stats.beat_bgrep = stats.beat_bgrep +| 1u64;
-                },
-                false -> {}
-            };
-        },
-        false -> {}
-    };
-    match (m.valid[TOOL_OGREP] || m.timed_out[TOOL_OGREP]) && m.valid[TOOL_UGREP] {
-        true -> {
-            stats.cmp_ugrep = stats.cmp_ugrep +| 1u64;
-            match m.valid[TOOL_OGREP] && m.median_ns[TOOL_OGREP] < m.median_ns[TOOL_UGREP] {
-                true -> {
-                    stats.beat_ugrep = stats.beat_ugrep +| 1u64;
-                },
-                false -> {}
-            };
-        },
-        false -> {}
-    };
-    match m.parity_checked && !m.parity_ok {
-        true -> {
-            stats.parity_failures = stats.parity_failures +| 1u64;
-        },
-        false -> {}
-    };
-
-    mutable row: [u8; 512];
-    let r0: u64 = |support|::copy_slice(@mutable row[..], "| `");
-    let r1: u64 = |support|::push_bytes(@mutable row[..], r0, spec.id);
-    let r2: u64 = |support|::push_bytes(@mutable row[..], r1, "` |");
-    let r3: u64 = append_ms_cell(@mutable row[..], r2, m.valid[TOOL_OGREP], m.timed_out[TOOL_OGREP], m.median_ns[TOOL_OGREP]);
-    let r4: u64 = match show_gbs {
-        true -> append_gbs_cell(@mutable row[..], r3, m.valid[TOOL_OGREP], corpus_bytes, m.median_ns[TOOL_OGREP]),
-        false -> r3
-    };
-    let r5: u64 = append_ms_cell(@mutable row[..], r4, m.valid[TOOL_BGREP], m.timed_out[TOOL_BGREP], m.median_ns[TOOL_BGREP]);
-    let r6: u64 = append_ms_cell(@mutable row[..], r5, m.valid[TOOL_RG], m.timed_out[TOOL_RG], m.median_ns[TOOL_RG]);
-    let r7: u64 = append_ms_cell(@mutable row[..], r6, m.valid[TOOL_UGREP], m.timed_out[TOOL_UGREP], m.median_ns[TOOL_UGREP]);
-    let r8: u64 = append_ratio_cell(@mutable row[..], r7, m.valid[TOOL_OGREP], m.median_ns[TOOL_OGREP], m.valid[TOOL_BGREP], m.median_ns[TOOL_BGREP]);
-    let r9: u64 = append_ratio_cell(@mutable row[..], r8, m.valid[TOOL_OGREP], m.median_ns[TOOL_OGREP], m.valid[TOOL_RG], m.median_ns[TOOL_RG]);
-    let r10: u64 = append_ratio_cell(@mutable row[..], r9, m.valid[TOOL_OGREP], m.median_ns[TOOL_OGREP], m.valid[TOOL_UGREP], m.median_ns[TOOL_UGREP]);
-    let parity_str: @[u8] = match {
-        m.timed_out[TOOL_OGREP] -> " T/O |",
-        !m.parity_checked -> " - |",
-        m.parity_ok && !spec.is_dir -> " EXACT |",
-        m.parity_ok -> " OK |",
-        _ -> " DIFF |"
-    };
-    let r11: u64 = |support|::push_bytes(@mutable row[..], r10, parity_str);
-    emit_line(@row[0u64..r11], md_buf, rep);
-
-    // Append JSON row.
-    let jcur: u64 = |support|::min_u64(rep.json_len, json_buf.length);
-    let j0: u64 = match rep.json_rows > 0u64 {
-        true -> |support|::push_bytes(json_buf, jcur, ",\n    {\"mode\": \""),
-        false -> |support|::push_bytes(json_buf, jcur, "    {\"mode\": \"")
-    };
-    let j1: u64 = |support|::push_bytes(json_buf, j0, mode_tag);
-    let j2: u64 = |support|::push_bytes(json_buf, j1, "\", \"id\": \"");
-    let j3: u64 = |support|::push_bytes(json_buf, j2, spec.id);
-    let j4: u64 = |support|::push_bytes(json_buf, j3, "\", \"ogrep_ns\": ");
-    let j5: u64 = |support|::push_u64(json_buf, j4, m.median_ns[TOOL_OGREP]);
-    let j6: u64 = |support|::push_bytes(json_buf, j5, ", \"bgrep_ns\": ");
-    let j7: u64 = |support|::push_u64(json_buf, j6, m.median_ns[TOOL_BGREP]);
-    let j8: u64 = |support|::push_bytes(json_buf, j7, ", \"rg_ns\": ");
-    let j9: u64 = |support|::push_u64(json_buf, j8, m.median_ns[TOOL_RG]);
-    let j10: u64 = |support|::push_bytes(json_buf, j9, ", \"ugrep_ns\": ");
-    let j11: u64 = |support|::push_u64(json_buf, j10, m.median_ns[TOOL_UGREP]);
-    let j12: u64 = |support|::push_bytes(json_buf, j11, ", \"lines\": ");
-    let j13: u64 = |support|::push_u64(json_buf, j12, m.out_lines[TOOL_OGREP]);
-    let j14: u64 = |support|::push_bytes(json_buf, j13, ", \"parity\": \"");
-    let j15: u64 = match {
-        m.timed_out[TOOL_OGREP] -> |support|::push_bytes(json_buf, j14, "timeout"),
-        !m.parity_checked -> |support|::push_bytes(json_buf, j14, "unchecked"),
-        m.parity_ok -> |support|::push_bytes(json_buf, j14, "ok"),
-        _ -> |support|::push_bytes(json_buf, j14, "diff")
-    };
-    let j16: u64 = |support|::push_bytes(json_buf, j15, "\"}");
-    rep.json_len = j16;
-    rep.json_rows = rep.json_rows +| 1u64;
 }

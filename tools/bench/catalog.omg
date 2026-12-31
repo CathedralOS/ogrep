@@ -1,0 +1,995 @@
+// Curated multi-language real-world and diagnostic/stress benchmark catalog.
+//
+// Real-World Headline suites:
+//   - linux:    torvalds/linux v6.12 C kernel tree (16 cases)
+//   - polyglot: python/cpython + golang/go + microsoft/TypeScript + rust-lang/rust (16 cases)
+//   - single:   1.05 GB linux_1g.c single-file 1T & MT (11 cases)
+//   - logs:     256 MiB structured NDJSON application/HTTP logs 1T & MT (7 cases)
+//
+// Diagnostic & Stress suites (reported separately from Headline):
+//   - kernels:  specialized SIMD prefilter & Tier 3 motif matrix (9 cases)
+//   - stress:   minified huge lines, multilingual UTF-8, near-miss false-positive
+//               storms, 90% dense formatting, heavy .gitignore monorepo, -f 64/256 (12 cases)
+
+use support.omg;
+use bench/report.omg;
+use bench/runner.omg;
+use bench/types.omg;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/time/time_host.omg;
+
+machine matches_filter(
+    cfg: @|types|::SuiteConfig,
+    case_id: @[u8]
+) -> bool8
+    reaches none
+{
+    let filter_len: u64 = |support|::min_u64(cfg.filter_len, 256u64);
+    transition filter_len == 0u64 {
+        true -> true,
+        false -> |support|::contains_ignore_case(case_id, @cfg.filter_buf[0u64..filter_len])
+    }
+}
+
+machine run_case_slice(
+    cases: @[|types|::CaseSpec],
+    entry_index: u64,
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    target_path: @[u8],
+    corpus_bytes: u64,
+    single_thread: bool8,
+    mode_tag: @[u8],
+    category_tag: @[u8],
+    show_gbs: bool8,
+    stats: @mutable |types|::SectionStats,
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+)
+    requires entry_index <= cases.length
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    match entry_index == cases.length {
+        true -> {},
+        false -> {
+            let spec: @|types|::CaseSpec = @cases[entry_index];
+            match matches_filter(cfg, spec.id) {
+                true -> {
+                    let meas: |types|::CaseMeasurement = blocks? |runner|::benchmark_single_case(spec, cfg, reg, target_path, single_thread);
+                    |report|::record_and_emit_row(spec, @meas, corpus_bytes, mode_tag, category_tag, show_gbs, stats, md_buf, json_buf, rep);
+                },
+                false -> {}
+            };
+            blocks? run_case_slice(
+                cases,
+                entry_index + 1u64,
+                cfg,
+                reg,
+                target_path,
+                corpus_bytes,
+                single_thread,
+                mode_tag,
+                category_tag,
+                show_gbs,
+                stats,
+                md_buf,
+                json_buf,
+                rep
+            )
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Real-World Headline: Linux Kernel C Tree (torvalds/linux v6.12)
+// ---------------------------------------------------------------------------
+public machine run_linux_section(
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    tree_path: @[u8],
+    single_thread: bool8,
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+) -> |types|::SectionStats
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    let cases: [|types|::CaseSpec; 16] = [
+        |types|::CaseSpec {
+            id: "linux_01_pm_resume",
+            pattern: "PM_RESUME",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_02_pm_resume_i",
+            pattern: "PM_RESUME",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_IGNORE_CASE,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_03_az_resume",
+            pattern: "[A-Z]+_RESUME",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_04_pm_resume_w",
+            pattern: "PM_RESUME",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_WORD,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_05_wah",
+            pattern: "\\wAh",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_06_w5_x5",
+            pattern: "\\w{5}\\s+\\w{5}\\s+\\w{5}\\s+\\w{5}\\s+\\w{5}",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_07_alt4",
+            pattern: "ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_08_alt4_i",
+            pattern: "ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_IGNORE_CASE,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_09_export_gpl",
+            pattern: "EXPORT_SYMBOL_GPL",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_10_export_count",
+            pattern: "EXPORT_SYMBOL_GPL",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_11_static_inline",
+            pattern: "\\bstatic\\s+inline\\s+[a-z_]+\\(",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_12_files_match",
+            pattern: "PM_RESUME",
+            glob: "",
+            flags: |types|::FLAG_FILES_MATCH,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_13_no_match",
+            pattern: "ZZZZ_NO_SUCH_SYMBOL_9999",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_LITERAL,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_14_context_c2",
+            pattern: "PM_RESUME",
+            glob: "",
+            flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_CONTEXT_2,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_15_glob_c_only",
+            pattern: "spin_lock_irqsave",
+            glob: "*.c",
+            flags: |types|::FLAG_LINE_NUMBER,
+            is_dir: true
+        },
+        |types|::CaseSpec {
+            id: "linux_16_list_files",
+            pattern: "",
+            glob: "",
+            flags: |types|::FLAG_LIST_FILES,
+            is_dir: true
+        }
+    ];
+    |report|::print_table_header("Headline 1 — C Kernel Tree: torvalds/linux v6.12 (86.6k files)", false, md_buf, rep);
+    mutable stats: |types|::SectionStats;
+    blocks? run_case_slice(@cases[..], 0u64, cfg, reg, tree_path, 0u64, single_thread, "linux", "headline", false, @mutable stats, md_buf, json_buf, rep);
+    |report|::print_section_footer(@stats, md_buf, rep);
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// 2. Real-World Headline: Polyglot Real Codebases (CPython, Go, TS, Rust)
+// ---------------------------------------------------------------------------
+public machine run_polyglot_section(
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    corpora: @|types|::CorpusSet,
+    single_thread: bool8,
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+) -> |types|::SectionStats
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    |report|::print_table_header("Headline 2 — Polyglot Codebases: CPython v3.13 + Go 1.23 + TypeScript 5.7 + Rust 1.84", false, md_buf, rep);
+    mutable stats: |types|::SectionStats;
+
+    match corpora.cpython_tree_len > 0u64 {
+        true -> {
+            let py_path: @[u8] = @corpora.cpython_tree_buf[0u64..|support|::min_u64(corpora.cpython_tree_len, |types|::PATH_BUF_CAP)];
+            let py_cases: [|types|::CaseSpec; 4] = [
+                |types|::CaseSpec {
+                    id: "py_01_def_fn",
+                    pattern: "def\\s+[a-z_]+\\(",
+                    glob: "*.py",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "py_02_pyobject_lit",
+                    pattern: "PyObject",
+                    glob: "",
+                    flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_LITERAL,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "py_03_todo_alt4",
+                    pattern: "TODO|FIXME|XXX|HACK",
+                    glob: "",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "py_04_unicode_i",
+                    pattern: "unicode",
+                    glob: "*.py",
+                    flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_IGNORE_CASE,
+                    is_dir: true
+                }
+            ];
+            blocks? run_case_slice(
+                @py_cases[..],
+                0u64,
+                cfg,
+                reg,
+                py_path,
+                0u64,
+                single_thread,
+                "polyglot_py",
+                "headline",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    match corpora.go_tree_len > 0u64 {
+        true -> {
+            let go_path: @[u8] = @corpora.go_tree_buf[0u64..|support|::min_u64(corpora.go_tree_len, |types|::PATH_BUF_CAP)];
+            let go_cases: [|types|::CaseSpec; 4] = [
+                |types|::CaseSpec {
+                    id: "go_01_method_sig",
+                    pattern: "func\\s+\\([a-zA-Z0-9_* ]+\\)\\s+[A-Z]",
+                    glob: "*.go",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "go_02_context_ctx",
+                    pattern: "context\\.Context",
+                    glob: "*.go",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "go_03_err_nil_lit",
+                    pattern: "if err != nil",
+                    glob: "*.go",
+                    flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_LITERAL,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "go_04_mutex_files",
+                    pattern: "sync\\.Mutex",
+                    glob: "*.go",
+                    flags: |types|::FLAG_FILES_MATCH,
+                    is_dir: true
+                }
+            ];
+            blocks? run_case_slice(
+                @go_cases[..],
+                0u64,
+                cfg,
+                reg,
+                go_path,
+                0u64,
+                single_thread,
+                "polyglot_go",
+                "headline",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    match corpora.ts_tree_len > 0u64 {
+        true -> {
+            let ts_path: @[u8] = @corpora.ts_tree_buf[0u64..|support|::min_u64(corpora.ts_tree_len, |types|::PATH_BUF_CAP)];
+            let ts_cases: [|types|::CaseSpec; 4] = [
+                |types|::CaseSpec {
+                    id: "ts_01_export_fn",
+                    pattern: "export (async )?function [a-zA-Z_]",
+                    glob: "*.ts",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "ts_02_interface",
+                    pattern: "interface\\s+[A-Z][A-Za-z0-9_]+",
+                    glob: "*.ts",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "ts_03_diag_msg_i",
+                    pattern: "DiagnosticMessage",
+                    glob: "",
+                    flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_IGNORE_CASE,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "ts_04_undef_count",
+                    pattern: "undefined",
+                    glob: "*.ts",
+                    flags: |types|::FLAG_COUNT_LINES,
+                    is_dir: true
+                }
+            ];
+            blocks? run_case_slice(
+                @ts_cases[..],
+                0u64,
+                cfg,
+                reg,
+                ts_path,
+                0u64,
+                single_thread,
+                "polyglot_ts",
+                "headline",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    match corpora.rust_tree_len > 0u64 {
+        true -> {
+            let rs_path: @[u8] = @corpora.rust_tree_buf[0u64..|support|::min_u64(corpora.rust_tree_len, |types|::PATH_BUF_CAP)];
+            let rs_cases: [|types|::CaseSpec; 4] = [
+                |types|::CaseSpec {
+                    id: "rs_01_pub_fn",
+                    pattern: "pub (async )?fn [a-z_]+",
+                    glob: "*.rs",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "rs_02_unsafe_blk",
+                    pattern: "unsafe\\s*\\{",
+                    glob: "*.rs",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "rs_03_unwrap_alt",
+                    pattern: "\\.unwrap\\(\\)|\\.expect\\(",
+                    glob: "*.rs",
+                    flags: |types|::FLAG_LINE_NUMBER,
+                    is_dir: true
+                },
+                |types|::CaseSpec {
+                    id: "rs_04_list_files",
+                    pattern: "",
+                    glob: "",
+                    flags: |types|::FLAG_LIST_FILES,
+                    is_dir: true
+                }
+            ];
+            blocks? run_case_slice(
+                @rs_cases[..],
+                0u64,
+                cfg,
+                reg,
+                rs_path,
+                0u64,
+                single_thread,
+                "polyglot_rs",
+                "headline",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    |report|::print_section_footer(@stats, md_buf, rep);
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// 3. Real-World Headline: Single-File 1.05 GB Linux C Corpus (1T & MT)
+// ---------------------------------------------------------------------------
+public machine run_single_section(
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    single_path: @[u8],
+    single_bytes: u64,
+    single_thread: bool8,
+    title: @[u8],
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+) -> |types|::SectionStats
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    let cases: [|types|::CaseSpec; 11] = [
+        |types|::CaseSpec {
+            id: "single_01_rare",
+            pattern: "PM_QOS_NONEXISTENT_SYMBOL_42",
+            glob: "",
+            flags: |types|::FLAG_NONE,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_02_common",
+            pattern: "EXPORT_SYMBOL_GPL",
+            glob: "",
+            flags: |types|::FLAG_NONE,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_03_count_lines",
+            pattern: "EXPORT_SYMBOL_GPL",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_04_count_matches",
+            pattern: "EXPORT_SYMBOL_GPL",
+            glob: "",
+            flags: |types|::FLAG_COUNT_MATCHES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_05_only_matches",
+            pattern: "EXPORT_SYMBOL_GPL\\([a-zA-Z0-9_]+\\)",
+            glob: "",
+            flags: |types|::FLAG_ONLY_MATCHES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_06_ignore_case",
+            pattern: "spin_lock_irqsave",
+            glob: "",
+            flags: |types|::FLAG_IGNORE_CASE,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_07_word",
+            pattern: "PM_RESUME",
+            glob: "",
+            flags: |types|::FLAG_WORD,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_08_alt4",
+            pattern: "spin_lock_irqsave|mutex_lock_interruptible|rcu_read_lock|down_read_trylock",
+            glob: "",
+            flags: |types|::FLAG_NONE,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_09_alt4_i",
+            pattern: "ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT",
+            glob: "",
+            flags: |types|::FLAG_IGNORE_CASE,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_10_az_resume",
+            pattern: "[A-Z]+_RESUME",
+            glob: "",
+            flags: |types|::FLAG_NONE,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "single_11_static_inline",
+            pattern: "\\bstatic\\s+inline\\s+[a-z_]+\\(",
+            glob: "",
+            flags: |types|::FLAG_NONE,
+            is_dir: false
+        }
+    ];
+    let mode_tag: @[u8] = match single_thread {
+        true -> "single_1t",
+        false -> "single_mt"
+    };
+    |report|::print_table_header(title, true, md_buf, rep);
+    mutable stats: |types|::SectionStats;
+    blocks? run_case_slice(
+        @cases[..],
+        0u64,
+        cfg,
+        reg,
+        single_path,
+        single_bytes,
+        single_thread,
+        mode_tag,
+        "headline",
+        true,
+        @mutable stats,
+        md_buf,
+        json_buf,
+        rep
+    );
+    |report|::print_section_footer(@stats, md_buf, rep);
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real-World Headline: Structured NDJSON / HTTP Logs (256 MiB, 1T & MT)
+// ---------------------------------------------------------------------------
+public machine run_logs_section(
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    logs_path: @[u8],
+    logs_bytes: u64,
+    single_thread: bool8,
+    title: @[u8],
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+) -> |types|::SectionStats
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    let cases: [|types|::CaseSpec; 7] = [
+        |types|::CaseSpec {
+            id: "log_01_rare_reqid",
+            pattern: "req-deadbeef-9999",
+            glob: "",
+            flags: |types|::FLAG_LITERAL,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "log_02_http_5xx",
+            pattern: "\"status\":50[0-9]",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "log_03_level_alt",
+            pattern: "\"level\":\"ERROR\"|\"level\":\"FATAL\"",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "log_04_ipv4_only",
+            pattern: "203\\.0\\.113\\.[0-9]{1,3}",
+            glob: "",
+            flags: |types|::FLAG_ONLY_MATCHES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "log_05_uuid_count",
+            pattern: "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "log_06_dense_200_c",
+            pattern: "\"status\":200",
+            glob: "",
+            flags: |types|::FLAG_LITERAL | |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "log_07_iso_ts_n",
+            pattern: "2026-12-31T14:22:",
+            glob: "",
+            flags: |types|::FLAG_LITERAL | |types|::FLAG_LINE_NUMBER,
+            is_dir: false
+        }
+    ];
+    let mode_tag: @[u8] = match single_thread {
+        true -> "logs_1t",
+        false -> "logs_mt"
+    };
+    |report|::print_table_header(title, true, md_buf, rep);
+    mutable stats: |types|::SectionStats;
+    blocks? run_case_slice(@cases[..], 0u64, cfg, reg, logs_path, logs_bytes, single_thread, mode_tag, "headline", true, @mutable stats, md_buf, json_buf, rep);
+    |report|::print_section_footer(@stats, md_buf, rep);
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// 5. Diagnostic: Specialized SIMD Kernel Matrix (1.05 GB linux_1g.c, 1T & MT)
+// ---------------------------------------------------------------------------
+public machine run_kernels_section(
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    single_path: @[u8],
+    single_bytes: u64,
+    single_thread: bool8,
+    title: @[u8],
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+) -> |types|::SectionStats
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    let cases: [|types|::CaseSpec; 9] = [
+        |types|::CaseSpec {
+            id: "kern_01_line_teddy",
+            pattern: "^(static |struct |enum |define )",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "kern_02_line_teddy_rare",
+            pattern: "^(ERROR|WARN|FATAL|CRITICAL)",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "kern_03_shufti_hex8",
+            pattern: "[0-9a-f]{8,}",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "kern_04_range_upper6",
+            pattern: "[A-Z]{6,}",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "kern_05_class_pair",
+            pattern: "[A-Z][0-9]{2,}",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "kern_06_class_camel",
+            pattern: "[a-z][A-Z]",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "kern_07_line_cls",
+            pattern: "^[0-9]",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "kern_08_eol_char",
+            pattern: "e$",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES,
+            is_dir: false
+        },
+        |types|::CaseSpec {
+            id: "kern_09_bounded_gap",
+            pattern: "static.{1,10}inline",
+            glob: "",
+            flags: |types|::FLAG_COUNT_LINES | |types|::FLAG_NO_UNICODE,
+            is_dir: false
+        }
+    ];
+    let mode_tag: @[u8] = match single_thread {
+        true -> "kernels_1t",
+        false -> "kernels_mt"
+    };
+    |report|::print_table_header(title, true, md_buf, rep);
+    mutable stats: |types|::SectionStats;
+    blocks? run_case_slice(
+        @cases[..],
+        0u64,
+        cfg,
+        reg,
+        single_path,
+        single_bytes,
+        single_thread,
+        mode_tag,
+        "diagnostic",
+        true,
+        @mutable stats,
+        md_buf,
+        json_buf,
+        rep
+    );
+    |report|::print_section_footer(@stats, md_buf, rep);
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// 6. Diagnostic & Stress: Minified JS, UTF-8 Unicode, Adversarial, Monorepo, -f
+// ---------------------------------------------------------------------------
+public machine run_stress_section(
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    corpora: @|types|::CorpusSet,
+    single_thread: bool8,
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+) -> |types|::SectionStats
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    |report|::print_table_header("Diagnostic 2 — Stress & Edge Cases (Minified, UTF-8, Adversarial, .gitignore Monorepo, -f)", false, md_buf, rep);
+    mutable stats: |types|::SectionStats;
+
+    match corpora.minified_file_len > 0u64 {
+        true -> {
+            let mini_path: @[u8] = @corpora.minified_file_buf[0u64..|support|::min_u64(corpora.minified_file_len, |types|::PATH_BUF_CAP)];
+            let mini_cases: [|types|::CaseSpec; 2] = [
+                |types|::CaseSpec {
+                    id: "stress_01_minified_rare",
+                    pattern: "MINIFIED_RARE_ANCHOR_9001",
+                    glob: "",
+                    flags: |types|::FLAG_LITERAL | |types|::FLAG_COUNT_LINES,
+                    is_dir: false
+                },
+                |types|::CaseSpec {
+                    id: "stress_02_minified_count_m",
+                    pattern: "WidgetRenderer",
+                    glob: "",
+                    flags: |types|::FLAG_LITERAL | |types|::FLAG_COUNT_MATCHES,
+                    is_dir: false
+                }
+            ];
+            blocks? run_case_slice(
+                @mini_cases[..],
+                0u64,
+                cfg,
+                reg,
+                mini_path,
+                corpora.minified_bytes,
+                single_thread,
+                "stress_minified",
+                "diagnostic",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    match corpora.utf8_file_len > 0u64 {
+        true -> {
+            let utf8_path: @[u8] = @corpora.utf8_file_buf[0u64..|support|::min_u64(corpora.utf8_file_len, |types|::PATH_BUF_CAP)];
+            let utf8_cases: [|types|::CaseSpec; 4] = [
+                |types|::CaseSpec {
+                    id: "stress_03_utf8_cafe_i",
+                    pattern: "café",
+                    glob: "",
+                    flags: |types|::FLAG_IGNORE_CASE | |types|::FLAG_COUNT_LINES,
+                    is_dir: false
+                },
+                |types|::CaseSpec {
+                    id: "stress_04_utf8_cyrillic_i",
+                    pattern: "привет",
+                    glob: "",
+                    flags: |types|::FLAG_IGNORE_CASE | |types|::FLAG_COUNT_LINES,
+                    is_dir: false
+                },
+                |types|::CaseSpec {
+                    id: "stress_05_utf8_cjk_lit",
+                    pattern: "高性能検索",
+                    glob: "",
+                    flags: |types|::FLAG_LITERAL | |types|::FLAG_COUNT_LINES,
+                    is_dir: false
+                },
+                |types|::CaseSpec {
+                    id: "stress_06_utf8_word_cls",
+                    pattern: "\\b[a-z]+é[a-z]*\\b",
+                    glob: "",
+                    flags: |types|::FLAG_COUNT_LINES,
+                    is_dir: false
+                }
+            ];
+            blocks? run_case_slice(
+                @utf8_cases[..],
+                0u64,
+                cfg,
+                reg,
+                utf8_path,
+                corpora.utf8_bytes,
+                single_thread,
+                "stress_utf8",
+                "diagnostic",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    match corpora.adversarial_file_len > 0u64 {
+        true -> {
+            let adv_path: @[u8] = @corpora.adversarial_file_buf[0u64..|support|::min_u64(corpora.adversarial_file_len, |types|::PATH_BUF_CAP)];
+            let adv_cases: [|types|::CaseSpec; 3] = [
+                |types|::CaseSpec {
+                    id: "stress_07_nearmiss_lit",
+                    pattern: "PM_RESUME",
+                    glob: "",
+                    flags: |types|::FLAG_LITERAL,
+                    is_dir: false
+                },
+                |types|::CaseSpec {
+                    id: "stress_08_nearmiss_regex",
+                    pattern: "\\bstatic\\s+inline\\s+[a-z_]+\\(",
+                    glob: "",
+                    flags: |types|::FLAG_NONE,
+                    is_dir: false
+                },
+                |types|::CaseSpec {
+                    id: "stress_09_dense_90pct_n",
+                    pattern: "DENSE_HIT_TOKEN",
+                    glob: "",
+                    flags: |types|::FLAG_LITERAL | |types|::FLAG_LINE_NUMBER,
+                    is_dir: false
+                }
+            ];
+            blocks? run_case_slice(
+                @adv_cases[..],
+                0u64,
+                cfg,
+                reg,
+                adv_path,
+                corpora.adversarial_bytes,
+                single_thread,
+                "stress_adversarial",
+                "diagnostic",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    match corpora.monorepo_tree_len > 0u64 {
+        true -> {
+            let mono_path: @[u8] = @corpora.monorepo_tree_buf[0u64..|support|::min_u64(corpora.monorepo_tree_len, |types|::PATH_BUF_CAP)];
+            let mono_cases: [|types|::CaseSpec; 1] = [|types|::CaseSpec { id: "stress_10_gitignore_tree", pattern: "MONOREPO_NEEDLE", glob: "", flags: |types|::FLAG_LINE_NUMBER | |types|::FLAG_LITERAL | |types|::FLAG_RESPECT_GITIGNORE, is_dir: true }];
+            blocks? run_case_slice(
+                @mono_cases[..],
+                0u64,
+                cfg,
+                reg,
+                mono_path,
+                0u64,
+                single_thread,
+                "stress_monorepo",
+                "diagnostic",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    match corpora.linux_single_len > 0u64 && corpora.patfile_64_len > 0u64 && corpora.patfile_256_len > 0u64 {
+        true -> {
+            let single_path: @[u8] = @corpora.linux_single_buf[0u64..|support|::min_u64(corpora.linux_single_len, |types|::PATH_BUF_CAP)];
+            let pf64_path: @[u8] = @corpora.patfile_64_buf[0u64..|support|::min_u64(corpora.patfile_64_len, |types|::PATH_BUF_CAP)];
+            let pf256_path: @[u8] = @corpora.patfile_256_buf[0u64..|support|::min_u64(corpora.patfile_256_len, |types|::PATH_BUF_CAP)];
+            let pf_cases: [|types|::CaseSpec; 2] = [
+                |types|::CaseSpec {
+                    id: "stress_11_patfile_32",
+                    pattern: pf64_path,
+                    glob: "",
+                    flags: |types|::FLAG_PATTERN_FILE | |types|::FLAG_LITERAL | |types|::FLAG_COUNT_LINES,
+                    is_dir: false
+                },
+                |types|::CaseSpec {
+                    id: "stress_12_patfile_128",
+                    pattern: pf256_path,
+                    glob: "",
+                    flags: |types|::FLAG_PATTERN_FILE | |types|::FLAG_LITERAL | |types|::FLAG_COUNT_LINES,
+                    is_dir: false
+                }
+            ];
+            blocks? run_case_slice(
+                @pf_cases[..],
+                0u64,
+                cfg,
+                reg,
+                single_path,
+                corpora.linux_single_bytes,
+                single_thread,
+                "stress_patfile",
+                "diagnostic",
+                false,
+                @mutable stats,
+                md_buf,
+                json_buf,
+                rep
+            );
+        },
+        false -> {}
+    };
+
+    |report|::print_section_footer(@stats, md_buf, rep);
+    stats
+}

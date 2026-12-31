@@ -1,0 +1,193 @@
+// Generic pinned-tarball fetcher for real multi-language benchmark corpora.
+// Downloads and extracts on demand into `<cache_dir>/corpora/` (gitignored)
+// so the repository stays bloat-free while every run targets real codebases:
+//   - C:          torvalds/linux v6.12 (+ 1.05 GB concatenated linux_1g.c)
+//   - Python/C:   python/cpython v3.13.1
+//   - Go:         golang/go go1.23.4
+//   - TypeScript: microsoft/TypeScript v5.7.2
+//   - Rust:       rust-lang/rust 1.84.0
+
+use bench_fetch.omg as fetcher;
+use support.omg;
+use bench/types.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/console/console.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+// Fetch and extract a pinned archive tarball into `<cache_dir>/corpora/` if
+// `<extract_dir>/<marker_rel>` does not yet exist. Returns extracted dir length (0 on failure).
+public machine ensure_tarball_corpus(
+    curl_exe: @[u8],
+    tar_exe: @[u8],
+    cache_dir: @[u8],
+    allow_fetch: bool8,
+    label: @[u8],
+    download_url: @[u8],
+    archive_rel: @[u8],
+    extract_dir_rel: @[u8],
+    marker_rel: @[u8],
+    out_tree: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    ensures result <= out_tree.length
+    reaches |proc_auth|::StandardOutput + |launch_auth|::ProgramLaunch + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let tree_len: u64 = |support|::join_path(cache_dir, extract_dir_rel, out_tree);
+    mutable marker_path: [u8; 512];
+    let marker_len: u64 = |support|::join_path(@out_tree[0u64..tree_len], marker_rel, @mutable marker_path[..]);
+    let already_extracted: bool8 = blocks? |support|::is_regular_file(@marker_path[0u64..marker_len]);
+    let ready: bool8 = match already_extracted {
+        true -> true,
+        false ->
+            match allow_fetch && curl_exe.length > 0u64 && tar_exe.length > 0u64 {
+                false -> false,
+                true -> {
+                    mutable archive_path: [u8; 512];
+                    let archive_len: u64 = |support|::join_path(cache_dir, archive_rel, @mutable archive_path[..]);
+                    mutable corpora_dir: [u8; 512];
+                    let corpora_len: u64 = |support|::join_path(cache_dir, "corpora", @mutable corpora_dir[..]);
+                    let downloaded: bool8 = match blocks? |support|::is_regular_file(@archive_path[0u64..archive_len]) {
+                        true -> true,
+                        false -> {
+                            mutable msg: [u8; 256];
+                            let m0: u64 = |support|::copy_slice(@mutable msg[..], "[fetch] Downloading ");
+                            let m1: u64 = |support|::push_bytes(@mutable msg[..], m0, label);
+                            let m2: u64 = |support|::push_bytes(@mutable msg[..], m1, "...");
+                            |console|::Console::write_line(@msg[0u64..m2]);
+                            blocks? |fetcher|::download_to_file(curl_exe, download_url, @archive_path[0u64..archive_len])
+                        }
+                    };
+                    match downloaded && blocks? |support|::ensure_dir_all(@corpora_dir[0u64..corpora_len]) {
+                        false -> false,
+                        true -> {
+                            mutable msg: [u8; 256];
+                            let m0: u64 = |support|::copy_slice(@mutable msg[..], "[fetch] Extracting ");
+                            let m1: u64 = |support|::push_bytes(@mutable msg[..], m0, label);
+                            let m2: u64 = |support|::push_bytes(@mutable msg[..], m1, "...");
+                            |console|::Console::write_line(@msg[0u64..m2]);
+                            let tar_args: [@[u8]; 4] = [
+                                "-xf",
+                                @archive_path[0u64..archive_len],
+                                "-C",
+                                @corpora_dir[0u64..corpora_len]
+                            ];
+                            let exit_code: u32 = blocks? |support|::run_inherited(tar_exe, @tar_args[..], ".");
+                            exit_code == 0u32 && blocks? |support|::is_regular_file(@marker_path[0u64..marker_len])
+                        }
+                    }
+                }
+            }
+    };
+    transition ready {
+        true -> tree_len,
+        false -> 0u64
+    }
+}
+
+// Prepare all real codebase corpora requested by `suite_kind`.
+public machine prepare_real_corpora(
+    curl_exe: @[u8],
+    tar_exe: @[u8],
+    ogrep_exe: @[u8],
+    cache_dir: @[u8],
+    allow_fetch: bool8,
+    suite_kind: u64,
+    corpora: @mutable |types|::CorpusSet
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable any_ready: bool8 = false;
+
+    match |types|::need_linux_tree(suite_kind) {
+        true -> {
+            let need_single: bool8 = |types|::need_linux_single(suite_kind);
+            let outcome: |fetcher|::CorpusOutcome = blocks? |fetcher|::fetch_linux_corpus(
+                curl_exe,
+                tar_exe,
+                ogrep_exe,
+                cache_dir,
+                allow_fetch,
+                need_single,
+                @mutable corpora.linux_tree_buf[..],
+                @mutable corpora.linux_single_buf[..]
+            );
+            corpora.linux_tree_len = outcome.tree_len;
+            corpora.linux_single_len = outcome.single_len;
+            corpora.linux_single_bytes = outcome.single_bytes;
+            match outcome.tree_len > 0u64 || outcome.single_len > 0u64 {
+                true -> {
+                    any_ready = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    match |types|::need_polyglot_trees(suite_kind) {
+        true -> {
+            corpora.cpython_tree_len = blocks? ensure_tarball_corpus(
+                curl_exe,
+                tar_exe,
+                cache_dir,
+                allow_fetch,
+                "python/cpython v3.13.1 (Python/C)",
+                "https://github.com/python/cpython/archive/refs/tags/v3.13.1.tar.gz",
+                "downloads/cpython-3.13.1.tar.gz",
+                "corpora/cpython-3.13.1",
+                "README.rst",
+                @mutable corpora.cpython_tree_buf[..]
+            );
+            corpora.go_tree_len = blocks? ensure_tarball_corpus(
+                curl_exe,
+                tar_exe,
+                cache_dir,
+                allow_fetch,
+                "golang/go go1.23.4 (Go)",
+                "https://github.com/golang/go/archive/refs/tags/go1.23.4.tar.gz",
+                "downloads/go-go1.23.4.tar.gz",
+                "corpora/go-go1.23.4",
+                "src/runtime/proc.go",
+                @mutable corpora.go_tree_buf[..]
+            );
+            corpora.ts_tree_len = blocks? ensure_tarball_corpus(
+                curl_exe,
+                tar_exe,
+                cache_dir,
+                allow_fetch,
+                "microsoft/TypeScript v5.7.2 (TS/JS/JSON)",
+                "https://github.com/microsoft/TypeScript/archive/refs/tags/v5.7.2.tar.gz",
+                "downloads/TypeScript-5.7.2.tar.gz",
+                "corpora/TypeScript-5.7.2",
+                "package.json",
+                @mutable corpora.ts_tree_buf[..]
+            );
+            corpora.rust_tree_len = blocks? ensure_tarball_corpus(
+                curl_exe,
+                tar_exe,
+                cache_dir,
+                allow_fetch,
+                "rust-lang/rust 1.84.0 (Rust)",
+                "https://github.com/rust-lang/rust/archive/refs/tags/1.84.0.tar.gz",
+                "downloads/rust-1.84.0.tar.gz",
+                "corpora/rust-1.84.0",
+                "Cargo.toml",
+                @mutable corpora.rust_tree_buf[..]
+            );
+            match corpora.cpython_tree_len > 0u64 || corpora.go_tree_len > 0u64 || corpora.ts_tree_len > 0u64 || corpora.rust_tree_len > 0u64 {
+                true -> {
+                    any_ready = true;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    any_ready
+}
