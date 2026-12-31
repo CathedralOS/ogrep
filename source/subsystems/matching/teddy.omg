@@ -92,6 +92,8 @@ public data TeddySearcher [copy] {
     // 32-byte nibble lookup tables for columns gap0, gap1, gap2 (16-byte table duplicated in low/high halves).
     lo_mask: [|simd|::Lanes<u8, 32>; 3];
     hi_mask: [|simd|::Lanes<u8, 32>; 3];
+    nibble_mask: |simd|::Lanes<u8, 32>;
+    zero_vec: |simd|::Lanes<u8, 32>;
 }
 
 // @Volatile: Keep in sync with BYTE_RANK in source/subsystems/matching/literal.omg.
@@ -645,6 +647,8 @@ public machine prepare_teddy(
                         }
                     };
                     populate_nibble_masks(@mutable searcher, count, 0u64, case_insensitive);
+                    searcher.nibble_mask = |u8x32|::splat(15u8);
+                    searcher.zero_vec = |u8x32|::splat(0u8);
                     searcher.valid = true;
                 },
                 false -> {}
@@ -1680,12 +1684,9 @@ machine pattern_matches_at(
             match {
                 offset > haystack.length || pattern_length > haystack.length - offset -> false,
                 pattern_start > TEDDY_PATTERN_BYTES_CAP || pattern_length > TEDDY_PATTERN_BYTES_CAP - pattern_start -> false,
-                _ ->
-                    |literal|::bytes_equal_fold(
-                        @haystack[offset..(offset + pattern_length)],
-                        @searcher.pattern_bytes[pattern_start..(pattern_start + pattern_length)],
-                        searcher.case_insensitive
-                    )
+                searcher.case_insensitive ->
+                    |literal|::matches_at_folded(haystack, @searcher.pattern_bytes[pattern_start..(pattern_start + pattern_length)], offset),
+                _ -> |literal|::matches_at_exact(haystack, @searcher.pattern_bytes[pattern_start..(pattern_start + pattern_length)], offset)
             }
         }
     };
@@ -1771,9 +1772,26 @@ machine verify_at_offset(
     reaches none
 {
     let bucket_mask: u8 = candidate_buckets_at(haystack, searcher, offset);
-    let hit_result: TeddyHit = match bucket_mask == 0u8 {
-        true -> teddy_miss(),
-        false -> {
+    let hit_result: TeddyHit = match {
+        bucket_mask == 0u8 -> teddy_miss(),
+        searcher.pattern_count <= 8u64 && (bucket_mask & (bucket_mask - 1u8)) == 0u8 -> {
+            let single_pattern: u64 = |integer|::trailing_zeros_u32(bucket_mask as u32) as u64;
+            match single_pattern < searcher.pattern_count && single_pattern < TEDDY_MAX_PATTERNS && pattern_matches_at(
+                    haystack,
+                    searcher,
+                    offset,
+                    single_pattern
+                ) {
+                true -> TeddyHit {
+                        found: true,
+                        offset: offset,
+                        pattern_index: single_pattern,
+                        match_len: searcher.pattern_lengths[single_pattern]
+                    },
+                false -> teddy_miss()
+            }
+        },
+        _ -> {
             let best_pattern_index: u64 = verify_buckets(haystack, searcher, offset, bucket_mask as u32, TEDDY_MAX_PATTERNS);
             match best_pattern_index < searcher.pattern_count && best_pattern_index < TEDDY_MAX_PATTERNS {
                 true -> TeddyHit {
@@ -2061,8 +2079,6 @@ public machine find_teddy_avx2(
                 start_offset >= limit || limit > haystack.length -> teddy_miss(),
                 limit - start_offset < 32u64 -> scan_teddy_scalar(haystack, searcher, limit, start_offset),
                 _ -> {
-                    let nibble_mask: |simd|::Lanes<u8, 32> = |u8x32|::splat(15u8);
-                    let zero_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
                     let stream_first: @[u8] = @haystack[searcher.gap0..];
                     match {
                         searcher.fingerprint_len == 3u64 -> {
@@ -2080,8 +2096,8 @@ public machine find_teddy_avx2(
                                                 limit,
                                                 start_offset,
                                                 searcher,
-                                                @nibble_mask,
-                                                @zero_vec
+                                                @searcher.nibble_mask,
+                                                @searcher.zero_vec
                                             ),
                                         false ->
                                             search_teddy3_avx2(
@@ -2092,8 +2108,8 @@ public machine find_teddy_avx2(
                                                 limit,
                                                 start_offset,
                                                 searcher,
-                                                @nibble_mask,
-                                                @zero_vec
+                                                @searcher.nibble_mask,
+                                                @searcher.zero_vec
                                             )
                                     },
                                 false -> teddy_miss()
@@ -2102,13 +2118,23 @@ public machine find_teddy_avx2(
                         searcher.fingerprint_len == 2u64 -> {
                             let stream_second: @[u8] = @haystack[searcher.gap1..];
                             match limit <= stream_first.length && limit <= stream_second.length {
-                                true -> search_teddy2_avx2(haystack, stream_first, stream_second, limit, start_offset, searcher, @nibble_mask, @zero_vec),
+                                true ->
+                                    search_teddy2_avx2(
+                                        haystack,
+                                        stream_first,
+                                        stream_second,
+                                        limit,
+                                        start_offset,
+                                        searcher,
+                                        @searcher.nibble_mask,
+                                        @searcher.zero_vec
+                                    ),
                                 false -> teddy_miss()
                             }
                         },
                         searcher.fingerprint_len == 1u64 -> {
                             match limit <= stream_first.length {
-                                true -> search_teddy1_avx2(haystack, stream_first, limit, start_offset, searcher, @nibble_mask, @zero_vec),
+                                true -> search_teddy1_avx2(haystack, stream_first, limit, start_offset, searcher, @searcher.nibble_mask, @searcher.zero_vec),
                                 false -> teddy_miss()
                             }
                         },

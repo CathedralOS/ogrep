@@ -987,10 +987,12 @@ machine check_unanchored_rules(
         false -> false,
         true -> {
             let rule: IgnoreRule = rules.rules[count - 1];
+            let rule_offset: u64 = rule.offset;
+            let rule_end: u64 = rule_offset +| rule.length;
             match (!rule.dir_only || is_dir) && (rule.last_literal == 0 || rule.last_literal == last_byte) && (rule.first_literal == 0 || rule.first_literal == first_byte)
-                    && rule.offset <= 32768 && rule.length <= 32768 - rule.offset {
+                    && rule_offset <= 32768 && rule.length <= 32768 - rule_offset && rule_offset <= rule_end && rule_end <= 32768 {
                 false -> false,
-                true -> glob_match(@rules.patterns[rule.offset..rule.offset + rule.length], basename)
+                true -> glob_match(@rules.patterns[rule_offset..rule_end], basename)
             }
         }
     };
@@ -1021,11 +1023,13 @@ machine check_rules(
         false -> false,
         true -> {
             let rule: IgnoreRule = rules.rules[count - 1];
+            let rule_offset: u64 = rule.offset;
+            let rule_end: u64 = rule_offset +| rule.length;
             match (!rule.dir_only || is_dir) && (rule.last_literal == 0 || rule.last_literal == last_byte) && (rule.first_literal == 0 || rule.first_literal == first_byte)
-                    && rule.offset <= 32768 && rule.length <= 32768 - rule.offset {
+                    && rule_offset <= 32768 && rule.length <= 32768 - rule_offset && rule_offset <= rule_end && rule_end <= 32768 {
                 false -> false,
                 true -> {
-                    let pattern: @[u8] = @rules.patterns[rule.offset..rule.offset + rule.length];
+                    let pattern: @[u8] = @rules.patterns[rule_offset..rule_end];
                     match {
                         !rule.anchored && rule.depth == 0 -> rel_path.length > 0 && glob_match(pattern, basename),
                         _ -> {
