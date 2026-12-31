@@ -1567,6 +1567,9 @@ machine run_chunk_worker(
         let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
         let is_teddy: bool8 = shared.matcher_kind == |parallel_directory|::MATCHER_TEDDY_PURE || shared.matcher_kind == |parallel_directory|::MATCHER_TEDDY_PREFILTERED;
         let simple_lit: bool8 = shared.matcher_kind == |parallel_directory|::MATCHER_PURE_LITERAL && !shared.config.whole_word && !shared.config.whole_line;
+        let range_exact_line: bool8 = shared.matcher_kind == |parallel_directory|::MATCHER_REGEX_PREFILTERED && (shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun)
+            && |regex|::range_hint(@shared.program).is_pure_range_run && !shared.config.whole_word && !shared.config.whole_line;
+        let exact_line_lit: bool8 = simple_lit || range_exact_line;
         let updated_line_num: u64 = match {
             is_teddy -> {
                 let teddy_pure: bool8 = shared.matcher_kind == |parallel_directory|::MATCHER_TEDDY_PURE && !shared.config.whole_word && !shared.config.whole_line;
@@ -1656,54 +1659,40 @@ machine run_chunk_worker(
                         scan_teddy_hits_chunk_avx2(shared, content, delim, delimiter_vec, false, dfa_ok, scratch, 0u64, base_line_num, writer, out_buf, state)
                 }
             },
-            simple_lit -> {
+            exact_line_lit -> {
                 match shared.config.output_mode {
                     |types|::OutputMode::CountLines -> {
-                        match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
-                            |types|::FindOffsetResult::NotFound -> base_line_num,
-                            |types|::FindOffsetResult::Found { offset } -> {
-                                state.matched_any = true;
-                                match shared.config.quiet {
-                                    true -> {
-                                        shared.stop_early.store(1u64, Publish);
-                                        base_line_num
-                                    },
-                                    false -> {
-                                        state.lines_matched = count_literal_lines_avx2(
-                                            content,
-                                            needle,
-                                            delim,
-                                            delimiter_vec,
-                                            @shared.literal_searcher,
-                                            offset,
-                                            state.lines_matched
-                                        );
-                                        base_line_num
-                                    }
-                                }
-                            }
-                        }
+                        dispatch_count_literal_lines(shared, content, needle, delim, delimiter_vec, state);
+                        base_line_num
                     },
-                    |types|::OutputMode::CountMatches -> {
-                        match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
-                            |types|::FindOffsetResult::NotFound -> base_line_num,
-                            |types|::FindOffsetResult::Found { offset } -> {
-                                state.matched_any = true;
-                                match {
-                                    shared.config.quiet -> {
-                                        shared.stop_early.store(1u64, Publish);
-                                    },
-                                    needle.length == 1u64 && !shared.case_insensitive -> {
-                                        state.matches_found = state.matches_found +| |literal|::count_byte_avx2(content, needle[0u64], 0u64, content.length);
-                                    },
-                                    _ -> {
-                                        state.matches_found = count_literal_matches_avx2(content, needle, @shared.literal_searcher, offset, state.matches_found);
-                                    }
-                                };
+                    |types|::OutputMode::CountMatches ->
+                        match simple_lit {
+                            true -> {
+                                dispatch_count_literal_matches(shared, content, needle, state);
                                 base_line_num
+                            },
+                            false -> {
+                                let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                                scan_hits_chunk_avx2(
+                                    shared,
+                                    content,
+                                    needle,
+                                    delim,
+                                    delimiter_vec,
+                                    dfa_ok,
+                                    scratch,
+                                    false,
+                                    1u64,
+                                    need_span,
+                                    0u64,
+                                    0u64,
+                                    base_line_num,
+                                    writer,
+                                    out_buf,
+                                    state
+                                )
                             }
-                        }
-                    },
+                        },
                     |types|::OutputMode::ListMatchingFiles -> {
                         match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
                             |types|::FindOffsetResult::NotFound -> base_line_num,
@@ -1715,12 +1704,15 @@ machine run_chunk_worker(
                         }
                     },
                     _ -> {
-                        match shared.plain_lines && needle.length > 0u64 {
+                        let has_effective_len: bool8 = (shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun) || needle.length > 0u64;
+                        match shared.plain_lines && has_effective_len {
                             true -> {
-                                scan_plain_literal(shared, content, needle, delim, delimiter_vec, 0u64, false, 0u64, 0u64, writer, out_buf, state);
+                                dispatch_scan_plain_literal(shared, content, needle, delim, delimiter_vec, writer, out_buf, state);
                                 base_line_num
                             },
-                            false ->
+                            false -> {
+                                let need_span: bool8 = !simple_lit && (shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
+                                    || (shared.config.output_mode in |types|::OutputMode::CountMatches));
                                 scan_hits_chunk_avx2(
                                     shared,
                                     content,
@@ -1731,7 +1723,7 @@ machine run_chunk_worker(
                                     scratch,
                                     false,
                                     1u64,
-                                    false,
+                                    need_span,
                                     0u64,
                                     0u64,
                                     base_line_num,
@@ -1739,64 +1731,23 @@ machine run_chunk_worker(
                                     out_buf,
                                     state
                                 )
+                            }
                         }
                     }
                 }
             },
             _ -> {
                 let is_regex_prefiltered: bool8 = shared.matcher_kind == |parallel_directory|::MATCHER_REGEX_PREFILTERED;
-                let quick_ok: bool8 = is_regex_prefiltered && |regex|::can_quick_check_prefix_hit(scratch, delim);
+                let quick_ok: bool8 = is_regex_prefiltered && !(shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun)
+                    && |regex|::can_quick_check_prefix_hit(scratch, delim);
                 let prefix_step: u64 = |regex|::anchored_prefix_step(scratch);
                 match {
                     is_regex_prefiltered && !shared.config.quiet && (shared.config.output_mode in |types|::OutputMode::CountLines) -> {
-                        match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
-                            |types|::FindOffsetResult::NotFound -> base_line_num,
-                            |types|::FindOffsetResult::Found { offset } -> {
-                                let new_count: u64 = count_regex_lines_avx2(
-                                    shared,
-                                    content,
-                                    needle,
-                                    delim,
-                                    delimiter_vec,
-                                    dfa_ok,
-                                    scratch,
-                                    quick_ok,
-                                    prefix_step,
-                                    0u64,
-                                    offset,
-                                    state.lines_matched
-                                );
-                                match new_count > state.lines_matched {
-                                    true -> {
-                                        state.matched_any = true;
-                                        state.lines_matched = new_count;
-                                    },
-                                    false -> {}
-                                };
-                                base_line_num
-                            }
-                        }
+                        dispatch_count_regex_lines(shared, content, needle, delim, delimiter_vec, dfa_ok, scratch, quick_ok, prefix_step, state);
+                        base_line_num
                     },
-                    is_regex_prefiltered && shared.plain_lines && needle.length > 0u64 -> {
-                        scan_plain_regex(
-                            shared,
-                            content,
-                            needle,
-                            delim,
-                            delimiter_vec,
-                            dfa_ok,
-                            scratch,
-                            quick_ok,
-                            prefix_step,
-                            0u64,
-                            0u64,
-                            false,
-                            0u64,
-                            0u64,
-                            writer,
-                            out_buf,
-                            state
-                        );
+                    is_regex_prefiltered && shared.plain_lines && (needle.length > 0u64 || (shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun)) -> {
+                        dispatch_scan_plain_regex(shared, content, needle, delim, delimiter_vec, dfa_ok, scratch, quick_ok, prefix_step, writer, out_buf, state);
                         base_line_num
                     },
                     _ -> {
@@ -2217,10 +2168,165 @@ machine run_chunk_worker(
     // No word or line constraint, prefix, color, or match counting.
     // Coalesce adjacent newline-terminated matching lines into a single
     // copy_bytes_range until a non-matching gap, buffer limit, or EOF.
+    machine scan_plain_pair_avx2<const Kernel: |literal|::PairCursorKernel>(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        advance_len: u64,
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        has_open_run: bool8,
+        run_start: u64,
+        run_end: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= content.length && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let found: |literal|::LiteralCursor = Kernel::next_hit(
+            content,
+            needle,
+            stream1,
+            stream2,
+            limit,
+            cursor,
+            block_base,
+            block_next,
+            block_low,
+            block_high,
+            @shared.literal_searcher
+        );
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = cursor;
+        mutable next_has_open_run: bool8 = has_open_run;
+        mutable next_run_start: u64 = run_start;
+        mutable next_run_end: u64 = run_end;
+        match found.hit == |literal|::VERIFY_NOT_FOUND {
+            true -> {
+                match has_open_run {
+                    true -> {
+                        _ = buffer_plain_line(content, run_start, run_end, writer, out_buf);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {
+                let offset: u64 = found.hit;
+                let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, offset, advance_len, delim, delimiter_vec);
+                state.matched_any = true;
+                let remaining_space: u64 = out_buf.length -| writer.buffer_pos;
+                let can_extend_run: bool8 = has_open_run && span.start == run_end +| 1u64 && span.end < content.length && span.end >= run_start
+                    && (span.end -| run_start) +| 1u64 <= remaining_space;
+                match can_extend_run {
+                    true -> {
+                        let advanced_cursor: u64 = span.end + 1u64;
+                        match advanced_cursor < limit && span.end >= cursor {
+                            true -> {
+                                next_cursor = advanced_cursor;
+                                next_has_open_run = true;
+                                next_run_start = run_start;
+                                next_run_end = span.end;
+                                should_continue = true;
+                            },
+                            false -> {
+                                _ = buffer_plain_line(content, run_start, span.end, writer, out_buf);
+                            }
+                        };
+                    },
+                    false -> {
+                        match has_open_run {
+                            true -> {
+                                _ = buffer_plain_line(content, run_start, run_end, writer, out_buf);
+                            },
+                            false -> {}
+                        };
+                        let updated_space: u64 = out_buf.length -| writer.buffer_pos;
+                        let can_start_run: bool8 = span.end < content.length && span.start <= span.end && (span.end -| span.start) +| 1u64 <= updated_space;
+                        match can_start_run {
+                            true -> {
+                                let advanced_cursor: u64 = span.end + 1u64;
+                                match advanced_cursor < limit && span.end >= cursor {
+                                    true -> {
+                                        next_cursor = advanced_cursor;
+                                        next_has_open_run = true;
+                                        next_run_start = span.start;
+                                        next_run_end = span.end;
+                                        should_continue = true;
+                                    },
+                                    false -> {
+                                        _ = buffer_plain_line(content, span.start, span.end, writer, out_buf);
+                                    }
+                                };
+                            },
+                            false -> {
+                                match state.streaming || updated_space > span.end -| span.start {
+                                    true -> append_plain_line_slow(content, span.start, span.end, writer, out_buf),
+                                    false -> {
+                                        state.deferred = true;
+                                        state.resume_offset = state.chunk_start +| span.start;
+                                    }
+                                };
+                                match !state.deferred && span.end < content.length && span.end >= cursor && span.end + 1u64 < limit {
+                                    true -> {
+                                        next_cursor = span.end + 1u64;
+                                        next_has_open_run = false;
+                                        next_run_start = 0u64;
+                                        next_run_end = 0u64;
+                                        should_continue = true;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                scan_plain_pair_avx2::<Kernel>(
+                    shared,
+                    content,
+                    needle,
+                    advance_len,
+                    stream1,
+                    stream2,
+                    limit,
+                    delim,
+                    delimiter_vec,
+                    next_cursor,
+                    found.block_base,
+                    found.block_next,
+                    found.block_low,
+                    found.block_high,
+                    next_has_open_run,
+                    next_run_start,
+                    next_run_end,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
+    }
+
     machine scan_plain_literal(
         shared: @ChunkShared,
         content: @[u8],
         needle: @[u8],
+        advance_len: u64,
         delim: u8,
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         cursor: u64,
@@ -2250,7 +2356,7 @@ machine run_chunk_worker(
                 };
             },
             |types|::FindOffsetResult::Found { offset } -> {
-                let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, offset, needle.length, delim, delimiter_vec);
+                let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, offset, advance_len, delim, delimiter_vec);
                 state.matched_any = true;
                 let remaining_space: u64 = out_buf.length -| writer.buffer_pos;
                 let can_extend_run: bool8 = has_open_run && span.start == run_end +| 1u64 && span.end < content.length && span.end >= run_start
@@ -2326,6 +2432,7 @@ machine run_chunk_worker(
                     shared,
                     content,
                     needle,
+                    advance_len,
                     delim,
                     delimiter_vec,
                     next_cursor,
@@ -2338,6 +2445,360 @@ machine run_chunk_worker(
                 ),
             false -> {}
         }
+    }
+
+    machine dispatch_scan_plain_literal(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let is_range: bool8 = shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun;
+        let effective_len: u64 = match is_range {
+            true -> shared.literal_searcher.needle_len,
+            false -> needle.length
+        };
+        match {
+            is_range && effective_len >= 2u64 && content.length >= effective_len -> {
+                let limit: u64 = (content.length - effective_len) + 1u64;
+                let stride: u64 = effective_len - 1u64;
+                let stream2: @[u8] = @content[stride..];
+                match limit <= content.length && limit <= stream2.length {
+                    true ->
+                        scan_plain_pair_avx2::<|literal|::RangePairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            effective_len,
+                            content,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    false -> {}
+                };
+            },
+            !is_range && needle.length >= 2u64 && content.length >= needle.length && shared.literal_searcher.rare1_index < needle.length && shared.literal_searcher.rare2_index < needle.length -> {
+                let limit: u64 = (content.length - needle.length) + 1u64;
+                let stream1: @[u8] = @content[shared.literal_searcher.rare1_index..];
+                let stream2: @[u8] = @content[shared.literal_searcher.rare2_index..];
+                match shared.literal_searcher.scan_kind {
+                    |literal|::LiteralScanKind::ExactPair2 ->
+                        scan_plain_pair_avx2::<|literal|::ExactPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactBytesPair2Folded ->
+                        scan_plain_pair_avx2::<|literal|::ExactPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldedPair2 ->
+                        scan_plain_pair_avx2::<|literal|::FoldedPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactPair ->
+                        scan_plain_pair_avx2::<|literal|::ExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldedPair ->
+                        scan_plain_pair_avx2::<|literal|::FoldedPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldExactPair ->
+                        scan_plain_pair_avx2::<|literal|::FoldExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldExactPair2 ->
+                        scan_plain_pair_avx2::<|literal|::FoldExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactFoldPair ->
+                        scan_plain_pair_avx2::<|literal|::ExactFoldPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactFoldPair2 ->
+                        scan_plain_pair_avx2::<|literal|::ExactFoldPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    _ -> scan_plain_literal(shared, content, needle, needle.length, delim, delimiter_vec, 0u64, false, 0u64, 0u64, writer, out_buf, state)
+                };
+            },
+            _ -> scan_plain_literal(shared, content, needle, effective_len, delim, delimiter_vec, 0u64, false, 0u64, 0u64, writer, out_buf, state)
+        };
+    }
+
+    machine count_literal_matches_pair_avx2<const Kernel: |literal|::PairCursorKernel>(
+        content: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        searcher: @|literal|::LiteralSearcher,
+        found: |literal|::LiteralCursor,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= content.length && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches none
+    {
+        let next: u64 = found.hit +| needle.length;
+        let count: u64 = total +| 1u64;
+        mutable should_continue: bool8 = false;
+        mutable next_found: |literal|::LiteralCursor = found;
+        match next > found.hit && next < limit {
+            false -> {},
+            true -> {
+                next_found = Kernel::next_hit(
+                    content,
+                    needle,
+                    stream1,
+                    stream2,
+                    limit,
+                    next,
+                    found.block_base,
+                    found.block_next,
+                    found.block_low,
+                    found.block_high,
+                    searcher
+                );
+                should_continue = next_found.hit != |literal|::VERIFY_NOT_FOUND;
+            }
+        };
+        transition should_continue {
+            true -> count_literal_matches_pair_avx2::<Kernel>(content, needle, stream1, stream2, limit, searcher, next_found, count),
+            false -> count
+        }
+    }
+
+    machine run_count_literal_matches_pair<const Kernel: |literal|::PairCursorKernel>(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= content.length && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches none
+    {
+        let first: |literal|::LiteralCursor = Kernel::next_hit(content, needle, stream1, stream2, limit, 0u64, 0u64, 0u64, 0u64, 0u64, @shared.literal_searcher);
+        match first.hit == |literal|::VERIFY_NOT_FOUND {
+            true -> {},
+            false -> {
+                state.matched_any = true;
+                match shared.config.quiet {
+                    true -> {
+                        shared.stop_early.store(1u64, Publish);
+                    },
+                    false -> {
+                        state.matches_found = count_literal_matches_pair_avx2::<Kernel>(
+                            content,
+                            needle,
+                            stream1,
+                            stream2,
+                            limit,
+                            @shared.literal_searcher,
+                            first,
+                            state.matches_found
+                        );
+                    }
+                };
+            }
+        };
     }
 
     machine count_literal_matches_avx2(
@@ -2372,9 +2833,219 @@ machine run_chunk_worker(
         }
     }
 
+    machine dispatch_count_literal_matches(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        match {
+            needle.length == 1u64 && !shared.case_insensitive -> {
+                match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
+                    |types|::FindOffsetResult::NotFound -> {},
+                    |types|::FindOffsetResult::Found { offset as _ } -> {
+                        state.matched_any = true;
+                        match shared.config.quiet {
+                            true -> {
+                                shared.stop_early.store(1u64, Publish);
+                            },
+                            false -> {
+                                state.matches_found = state.matches_found +| |literal|::count_byte_avx2(content, needle[0u64], 0u64, content.length);
+                            }
+                        };
+                    }
+                };
+            },
+            needle.length >= 2u64 && content.length >= needle.length && shared.literal_searcher.rare1_index < needle.length && shared.literal_searcher.rare2_index < needle.length -> {
+                let limit: u64 = (content.length - needle.length) + 1u64;
+                let stream1: @[u8] = @content[shared.literal_searcher.rare1_index..];
+                let stream2: @[u8] = @content[shared.literal_searcher.rare2_index..];
+                match shared.literal_searcher.scan_kind {
+                    |literal|::LiteralScanKind::ExactPair2 ->
+                        run_count_literal_matches_pair::<|literal|::ExactPair2Kernel>(shared, content, needle, stream1, stream2, limit, state),
+                    |literal|::LiteralScanKind::ExactBytesPair2Folded ->
+                        run_count_literal_matches_pair::<|literal|::ExactPair2Kernel>(shared, content, needle, stream1, stream2, limit, state),
+                    |literal|::LiteralScanKind::FoldedPair2 ->
+                        run_count_literal_matches_pair::<|literal|::FoldedPair2Kernel>(shared, content, needle, stream1, stream2, limit, state),
+                    |literal|::LiteralScanKind::ExactPair ->
+                        run_count_literal_matches_pair::<|literal|::ExactPairKernel>(shared, content, needle, stream1, stream2, limit, state),
+                    |literal|::LiteralScanKind::FoldedPair ->
+                        run_count_literal_matches_pair::<|literal|::FoldedPairKernel>(shared, content, needle, stream1, stream2, limit, state),
+                    |literal|::LiteralScanKind::FoldExactPair ->
+                        run_count_literal_matches_pair::<|literal|::FoldExactPairKernel>(shared, content, needle, stream1, stream2, limit, state),
+                    |literal|::LiteralScanKind::FoldExactPair2 ->
+                        run_count_literal_matches_pair::<|literal|::FoldExactPairKernel>(shared, content, needle, stream1, stream2, limit, state),
+                    |literal|::LiteralScanKind::ExactFoldPair ->
+                        run_count_literal_matches_pair::<|literal|::ExactFoldPairKernel>(shared, content, needle, stream1, stream2, limit, state),
+                    |literal|::LiteralScanKind::ExactFoldPair2 ->
+                        run_count_literal_matches_pair::<|literal|::ExactFoldPairKernel>(shared, content, needle, stream1, stream2, limit, state),
+                    _ -> {
+                        match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
+                            |types|::FindOffsetResult::NotFound -> {},
+                            |types|::FindOffsetResult::Found { offset } -> {
+                                state.matched_any = true;
+                                match shared.config.quiet {
+                                    true -> {
+                                        shared.stop_early.store(1u64, Publish);
+                                    },
+                                    false -> {
+                                        state.matches_found = count_literal_matches_avx2(content, needle, @shared.literal_searcher, offset, state.matches_found);
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            },
+            _ -> {
+                match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
+                    |types|::FindOffsetResult::NotFound -> {},
+                    |types|::FindOffsetResult::Found { offset } -> {
+                        state.matched_any = true;
+                        match shared.config.quiet {
+                            true -> {
+                                shared.stop_early.store(1u64, Publish);
+                            },
+                            false -> {
+                                state.matches_found = count_literal_matches_avx2(content, needle, @shared.literal_searcher, offset, state.matches_found);
+                            }
+                        };
+                    }
+                };
+            }
+        };
+    }
+
+    machine count_literal_lines_pair_avx2<const Kernel: |literal|::PairCursorKernel>(
+        content: @[u8],
+        needle: @[u8],
+        advance_len: u64,
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        delim: u8,
+        delimiter: @|simd|::Lanes<u8, 32>,
+        searcher: @|literal|::LiteralSearcher,
+        found: |literal|::LiteralCursor,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= content.length && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches none
+    {
+        let next_total: u64 = total +| 1u64;
+        let start: u64 = found.hit +| advance_len;
+        let line_end: u64 = match content.length >= 32u64 && start <= content.length - 32u64 {
+            true -> {
+                let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, start);
+                let equal: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, delimiter);
+                let bits: u32 = |u8x32|::to_bitmask(@equal);
+                match bits != 0u32 {
+                    true -> start +% (|integer|::trailing_zeros_u32(bits) as u64),
+                    false -> |literal|::find_line_end_avx2_vec(content, start +% 32u64, delim, delimiter)
+                }
+            },
+            false -> |literal|::find_line_end_avx2_vec(content, start, delim, delimiter)
+        };
+        let next_start: u64 = match line_end < content.length {
+            true -> line_end + 1u64,
+            false -> content.length
+        };
+        mutable should_continue: bool8 = false;
+        mutable next_found: |literal|::LiteralCursor = found;
+        match next_start >= limit || next_start <= found.hit {
+            true -> {},
+            false -> {
+                next_found = Kernel::next_hit(
+                    content,
+                    needle,
+                    stream1,
+                    stream2,
+                    limit,
+                    next_start,
+                    found.block_base,
+                    found.block_next,
+                    found.block_low,
+                    found.block_high,
+                    searcher
+                );
+                should_continue = next_found.hit != |literal|::VERIFY_NOT_FOUND;
+            }
+        };
+        transition should_continue {
+            true ->
+                count_literal_lines_pair_avx2::<Kernel>(
+                    content,
+                    needle,
+                    advance_len,
+                    stream1,
+                    stream2,
+                    limit,
+                    delim,
+                    delimiter,
+                    searcher,
+                    next_found,
+                    next_total
+                ),
+            false -> next_total
+        }
+    }
+
+    machine run_count_literal_lines_pair<const Kernel: |literal|::PairCursorKernel>(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        advance_len: u64,
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= content.length && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches none
+    {
+        let first: |literal|::LiteralCursor = Kernel::next_hit(content, needle, stream1, stream2, limit, 0u64, 0u64, 0u64, 0u64, 0u64, @shared.literal_searcher);
+        match first.hit == |literal|::VERIFY_NOT_FOUND {
+            true -> {},
+            false -> {
+                state.matched_any = true;
+                match shared.config.quiet {
+                    true -> {
+                        shared.stop_early.store(1u64, Publish);
+                    },
+                    false -> {
+                        state.lines_matched = count_literal_lines_pair_avx2::<Kernel>(
+                            content,
+                            needle,
+                            advance_len,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            @shared.literal_searcher,
+                            first,
+                            state.lines_matched
+                        );
+                    }
+                };
+            }
+        };
+    }
+
     machine count_literal_lines_avx2(
         content: @[u8],
         needle: @[u8],
+        advance_len: u64,
         delim: u8,
         delimiter: @|simd|::Lanes<u8, 32>,
         searcher: @|literal|::LiteralSearcher,
@@ -2386,7 +3057,7 @@ machine run_chunk_worker(
         reaches none
     {
         let next_total: u64 = total +| 1u64;
-        let start: u64 = hit_offset +| needle.length;
+        let start: u64 = hit_offset +| advance_len;
         let line_end: u64 = match content.length >= 32u64 && start <= content.length - 32u64 {
             true -> {
                 let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, start);
@@ -2417,15 +3088,456 @@ machine run_chunk_worker(
                 }
         };
         transition should_continue {
-            true -> count_literal_lines_avx2(content, needle, delim, delimiter, searcher, next_hit_offset, next_total),
+            true -> count_literal_lines_avx2(content, needle, advance_len, delim, delimiter, searcher, next_hit_offset, next_total),
             false -> next_total
         }
+    }
+
+    machine dispatch_count_literal_lines(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        let is_range: bool8 = shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun;
+        let effective_len: u64 = match is_range {
+            true -> shared.literal_searcher.needle_len,
+            false -> needle.length
+        };
+        match {
+            is_range && effective_len >= 2u64 && content.length >= effective_len -> {
+                let limit: u64 = (content.length - effective_len) + 1u64;
+                let stride: u64 = effective_len - 1u64;
+                let stream2: @[u8] = @content[stride..];
+                match limit <= content.length && limit <= stream2.length {
+                    true ->
+                        run_count_literal_lines_pair::<|literal|::RangePairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            effective_len,
+                            content,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    false -> {}
+                };
+            },
+            !is_range && needle.length >= 2u64 && content.length >= needle.length && shared.literal_searcher.rare1_index < needle.length && shared.literal_searcher.rare2_index < needle.length -> {
+                let limit: u64 = (content.length - needle.length) + 1u64;
+                let stream1: @[u8] = @content[shared.literal_searcher.rare1_index..];
+                let stream2: @[u8] = @content[shared.literal_searcher.rare2_index..];
+                match shared.literal_searcher.scan_kind {
+                    |literal|::LiteralScanKind::ExactPair2 ->
+                        run_count_literal_lines_pair::<|literal|::ExactPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactBytesPair2Folded ->
+                        run_count_literal_lines_pair::<|literal|::ExactPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldedPair2 ->
+                        run_count_literal_lines_pair::<|literal|::FoldedPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactPair ->
+                        run_count_literal_lines_pair::<|literal|::ExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldedPair ->
+                        run_count_literal_lines_pair::<|literal|::FoldedPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldExactPair ->
+                        run_count_literal_lines_pair::<|literal|::FoldExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldExactPair2 ->
+                        run_count_literal_lines_pair::<|literal|::FoldExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactFoldPair ->
+                        run_count_literal_lines_pair::<|literal|::ExactFoldPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactFoldPair2 ->
+                        run_count_literal_lines_pair::<|literal|::ExactFoldPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            state
+                        ),
+                    _ -> {
+                        match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
+                            |types|::FindOffsetResult::NotFound -> {},
+                            |types|::FindOffsetResult::Found { offset } -> {
+                                state.matched_any = true;
+                                match shared.config.quiet {
+                                    true -> {
+                                        shared.stop_early.store(1u64, Publish);
+                                    },
+                                    false -> {
+                                        state.lines_matched = count_literal_lines_avx2(
+                                            content,
+                                            needle,
+                                            needle.length,
+                                            delim,
+                                            delimiter_vec,
+                                            @shared.literal_searcher,
+                                            offset,
+                                            state.lines_matched
+                                        );
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            },
+            _ -> {
+                match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
+                    |types|::FindOffsetResult::NotFound -> {},
+                    |types|::FindOffsetResult::Found { offset } -> {
+                        state.matched_any = true;
+                        match shared.config.quiet {
+                            true -> {
+                                shared.stop_early.store(1u64, Publish);
+                            },
+                            false -> {
+                                state.lines_matched = count_literal_lines_avx2(
+                                    content,
+                                    needle,
+                                    effective_len,
+                                    delim,
+                                    delimiter_vec,
+                                    @shared.literal_searcher,
+                                    offset,
+                                    state.lines_matched
+                                );
+                            }
+                        };
+                    }
+                };
+            }
+        };
+    }
+
+    machine count_regex_lines_pair_avx2<const Kernel: |literal|::PairCursorKernel>(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        advance_len: u64,
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        delim: u8,
+        delimiter: @|simd|::Lanes<u8, 32>,
+        dfa_ok: bool8,
+        scratch: @mutable |regex|::RegexScratch,
+        quick_ok: bool8,
+        prefix_step: u64,
+        line_floor: u64,
+        found: |literal|::LiteralCursor,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= content.length && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches none
+    {
+        let hit_offset: u64 = found.hit;
+        let quick: u8 = match quick_ok {
+            true -> |regex|::quick_check_prefix_hit(scratch, content, hit_offset),
+            false -> |regex|::PREFIX_HIT_FALLBACK
+        };
+        mutable should_continue: bool8 = false;
+        mutable next_line_floor: u64 = line_floor;
+        mutable next_found: |literal|::LiteralCursor = found;
+        mutable result_total: u64 = total;
+        match {
+            quick == |regex|::PREFIX_HIT_NO -> {
+                let next_scan: u64 = hit_offset +| prefix_step;
+                match next_scan < limit && next_scan > hit_offset {
+                    false -> {},
+                    true -> {
+                        next_found = Kernel::next_hit(
+                            content,
+                            needle,
+                            stream1,
+                            stream2,
+                            limit,
+                            next_scan,
+                            found.block_base,
+                            found.block_next,
+                            found.block_low,
+                            found.block_high,
+                            @shared.literal_searcher
+                        );
+                        should_continue = next_found.hit != |literal|::VERIFY_NOT_FOUND;
+                    }
+                };
+            },
+            quick == |regex|::PREFIX_HIT_YES -> {
+                let next_total: u64 = total +| 1u64;
+                result_total = next_total;
+                let start: u64 = hit_offset +| advance_len;
+                let line_end: u64 = match content.length >= 32u64 && start <= content.length - 32u64 {
+                    true -> {
+                        let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, start);
+                        let equal: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, delimiter);
+                        let bits: u32 = |u8x32|::to_bitmask(@equal);
+                        match bits != 0u32 {
+                            true -> start +% (|integer|::trailing_zeros_u32(bits) as u64),
+                            false -> |literal|::find_line_end_avx2_vec(content, start +% 32u64, delim, delimiter)
+                        }
+                    },
+                    false -> |literal|::find_line_end_avx2_vec(content, start, delim, delimiter)
+                };
+                let next_start: u64 = match line_end < content.length {
+                    true -> line_end + 1u64,
+                    false -> content.length
+                };
+                match next_start >= limit || next_start <= hit_offset {
+                    true -> {},
+                    false -> {
+                        next_found = Kernel::next_hit(
+                            content,
+                            needle,
+                            stream1,
+                            stream2,
+                            limit,
+                            next_start,
+                            found.block_base,
+                            found.block_next,
+                            found.block_low,
+                            found.block_high,
+                            @shared.literal_searcher
+                        );
+                        match next_found.hit != |literal|::VERIFY_NOT_FOUND {
+                            true -> {
+                                next_line_floor = next_start;
+                                should_continue = true;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            },
+            _ -> {
+                let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, line_floor, hit_offset, advance_len, delim, delimiter);
+                let matched: bool8 = span.start <= span.end && span.end <= content.length && |regex|::is_match_line_from_hit(
+                    @shared.program,
+                    scratch,
+                    @content[span.start..span.end],
+                    hit_offset -| span.start,
+                    dfa_ok
+                );
+                let next_total: u64 = match matched {
+                    true -> total +| 1u64,
+                    false -> total
+                };
+                result_total = next_total;
+                let next_start: u64 = match span.end < content.length {
+                    true -> span.end + 1u64,
+                    false -> content.length
+                };
+                match next_start >= limit || next_start <= hit_offset {
+                    true -> {},
+                    false -> {
+                        next_found = Kernel::next_hit(
+                            content,
+                            needle,
+                            stream1,
+                            stream2,
+                            limit,
+                            next_start,
+                            found.block_base,
+                            found.block_next,
+                            found.block_low,
+                            found.block_high,
+                            @shared.literal_searcher
+                        );
+                        match next_found.hit != |literal|::VERIFY_NOT_FOUND {
+                            true -> {
+                                next_line_floor = next_start;
+                                should_continue = true;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                count_regex_lines_pair_avx2::<Kernel>(
+                    shared,
+                    content,
+                    needle,
+                    advance_len,
+                    stream1,
+                    stream2,
+                    limit,
+                    delim,
+                    delimiter,
+                    dfa_ok,
+                    scratch,
+                    quick_ok,
+                    prefix_step,
+                    next_line_floor,
+                    next_found,
+                    result_total
+                ),
+            false -> result_total
+        }
+    }
+
+    machine run_count_regex_lines_pair<const Kernel: |literal|::PairCursorKernel>(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        advance_len: u64,
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        dfa_ok: bool8,
+        scratch: @mutable |regex|::RegexScratch,
+        quick_ok: bool8,
+        prefix_step: u64,
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= content.length && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches none
+    {
+        let first: |literal|::LiteralCursor = Kernel::next_hit(content, needle, stream1, stream2, limit, 0u64, 0u64, 0u64, 0u64, 0u64, @shared.literal_searcher);
+        match first.hit == |literal|::VERIFY_NOT_FOUND {
+            true -> {},
+            false -> {
+                let new_count: u64 = count_regex_lines_pair_avx2::<Kernel>(
+                    shared,
+                    content,
+                    needle,
+                    advance_len,
+                    stream1,
+                    stream2,
+                    limit,
+                    delim,
+                    delimiter_vec,
+                    dfa_ok,
+                    scratch,
+                    quick_ok,
+                    prefix_step,
+                    0u64,
+                    first,
+                    state.lines_matched
+                );
+                match new_count > state.lines_matched {
+                    true -> {
+                        state.matched_any = true;
+                        state.lines_matched = new_count;
+                    },
+                    false -> {}
+                };
+            }
+        };
     }
 
     machine count_regex_lines_avx2(
         shared: @ChunkShared,
         content: @[u8],
         needle: @[u8],
+        advance_len: u64,
         delim: u8,
         delimiter: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
@@ -2466,7 +3578,7 @@ machine run_chunk_worker(
             quick == |regex|::PREFIX_HIT_YES -> {
                 let next_total: u64 = total +| 1u64;
                 result_total = next_total;
-                let start: u64 = hit_offset +| needle.length;
+                let start: u64 = hit_offset +| advance_len;
                 let line_end: u64 = match content.length >= 32u64 && start <= content.length - 32u64 {
                     true -> {
                         let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, start);
@@ -2497,7 +3609,7 @@ machine run_chunk_worker(
                 };
             },
             _ -> {
-                let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, line_floor, hit_offset, needle.length, delim, delimiter);
+                let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, line_floor, hit_offset, advance_len, delim, delimiter);
                 let matched: bool8 = span.start <= span.end && span.end <= content.length && |regex|::is_match_line_from_hit(
                     @shared.program,
                     scratch,
@@ -2534,6 +3646,7 @@ machine run_chunk_worker(
                     shared,
                     content,
                     needle,
+                    advance_len,
                     delim,
                     delimiter,
                     dfa_ok,
@@ -2548,10 +3661,506 @@ machine run_chunk_worker(
         }
     }
 
+    machine dispatch_count_regex_lines(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        dfa_ok: bool8,
+        scratch: @mutable |regex|::RegexScratch,
+        quick_ok: bool8,
+        prefix_step: u64,
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        let is_range: bool8 = shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun;
+        let effective_len: u64 = match is_range {
+            true -> shared.literal_searcher.needle_len,
+            false -> needle.length
+        };
+        match {
+            is_range && effective_len >= 2u64 && content.length >= effective_len -> {
+                let limit: u64 = (content.length - effective_len) + 1u64;
+                let stride: u64 = effective_len - 1u64;
+                let stream2: @[u8] = @content[stride..];
+                match limit <= content.length && limit <= stream2.length {
+                    true ->
+                        run_count_regex_lines_pair::<|literal|::RangePairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            effective_len,
+                            content,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    false -> {}
+                };
+            },
+            !is_range && needle.length >= 2u64 && content.length >= needle.length && shared.literal_searcher.rare1_index < needle.length && shared.literal_searcher.rare2_index < needle.length -> {
+                let limit: u64 = (content.length - needle.length) + 1u64;
+                let stream1: @[u8] = @content[shared.literal_searcher.rare1_index..];
+                let stream2: @[u8] = @content[shared.literal_searcher.rare2_index..];
+                match shared.literal_searcher.scan_kind {
+                    |literal|::LiteralScanKind::ExactPair2 ->
+                        run_count_regex_lines_pair::<|literal|::ExactPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactBytesPair2Folded ->
+                        run_count_regex_lines_pair::<|literal|::ExactPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldedPair2 ->
+                        run_count_regex_lines_pair::<|literal|::FoldedPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactPair ->
+                        run_count_regex_lines_pair::<|literal|::ExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldedPair ->
+                        run_count_regex_lines_pair::<|literal|::FoldedPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldExactPair ->
+                        run_count_regex_lines_pair::<|literal|::FoldExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldExactPair2 ->
+                        run_count_regex_lines_pair::<|literal|::FoldExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactFoldPair ->
+                        run_count_regex_lines_pair::<|literal|::ExactFoldPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactFoldPair2 ->
+                        run_count_regex_lines_pair::<|literal|::ExactFoldPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            state
+                        ),
+                    _ -> {
+                        match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
+                            |types|::FindOffsetResult::NotFound -> {},
+                            |types|::FindOffsetResult::Found { offset } -> {
+                                let new_count: u64 = count_regex_lines_avx2(
+                                    shared,
+                                    content,
+                                    needle,
+                                    needle.length,
+                                    delim,
+                                    delimiter_vec,
+                                    dfa_ok,
+                                    scratch,
+                                    quick_ok,
+                                    prefix_step,
+                                    0u64,
+                                    offset,
+                                    state.lines_matched
+                                );
+                                match new_count > state.lines_matched {
+                                    true -> {
+                                        state.matched_any = true;
+                                        state.lines_matched = new_count;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    }
+                };
+            },
+            _ -> {
+                match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
+                    |types|::FindOffsetResult::NotFound -> {},
+                    |types|::FindOffsetResult::Found { offset } -> {
+                        let new_count: u64 = count_regex_lines_avx2(
+                            shared,
+                            content,
+                            needle,
+                            effective_len,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            offset,
+                            state.lines_matched
+                        );
+                        match new_count > state.lines_matched {
+                            true -> {
+                                state.matched_any = true;
+                                state.lines_matched = new_count;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            }
+        };
+    }
+
+    machine scan_plain_regex_pair_avx2<const Kernel: |literal|::PairCursorKernel>(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        advance_len: u64,
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        dfa_ok: bool8,
+        scratch: @mutable |regex|::RegexScratch,
+        quick_ok: bool8,
+        prefix_step: u64,
+        line_floor: u64,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        has_open_run: bool8,
+        run_start: u64,
+        run_end: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= content.length && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let found: |literal|::LiteralCursor = Kernel::next_hit(
+            content,
+            needle,
+            stream1,
+            stream2,
+            limit,
+            cursor,
+            block_base,
+            block_next,
+            block_low,
+            block_high,
+            @shared.literal_searcher
+        );
+        mutable should_continue: bool8 = false;
+        mutable next_line_floor: u64 = line_floor;
+        mutable next_cursor: u64 = cursor;
+        mutable next_has_open_run: bool8 = has_open_run;
+        mutable next_run_start: u64 = run_start;
+        mutable next_run_end: u64 = run_end;
+        match found.hit == |literal|::VERIFY_NOT_FOUND {
+            true -> {
+                match has_open_run {
+                    true -> {
+                        _ = buffer_plain_line(content, run_start, run_end, writer, out_buf);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {
+                let offset: u64 = found.hit;
+                let quick: u8 = match quick_ok {
+                    true -> |regex|::quick_check_prefix_hit(scratch, content, offset),
+                    false -> |regex|::PREFIX_HIT_FALLBACK
+                };
+                match quick == |regex|::PREFIX_HIT_NO {
+                    true -> {
+                        let next_scan: u64 = offset +| prefix_step;
+                        match next_scan < limit && next_scan > cursor {
+                            true -> {
+                                next_cursor = next_scan;
+                                should_continue = true;
+                            },
+                            false -> {
+                                match has_open_run {
+                                    true -> {
+                                        _ = buffer_plain_line(content, run_start, run_end, writer, out_buf);
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    },
+                    false -> {
+                        let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, line_floor, offset, advance_len, delim, delimiter_vec);
+                        let matched: bool8 = match quick == |regex|::PREFIX_HIT_YES {
+                            true -> true,
+                            false ->
+                                span.start <= span.end && span.end <= content.length && |regex|::is_match_line_from_hit(
+                                    @shared.program,
+                                    scratch,
+                                    @content[span.start..span.end],
+                                    offset -| span.start,
+                                    dfa_ok
+                                )
+                        };
+                        match matched {
+                            false -> {
+                                let advanced_cursor: u64 = span.end +| 1u64;
+                                match span.end < content.length && advanced_cursor < limit && advanced_cursor > cursor {
+                                    true -> {
+                                        next_line_floor = advanced_cursor;
+                                        next_cursor = advanced_cursor;
+                                        should_continue = true;
+                                    },
+                                    false -> {
+                                        match has_open_run {
+                                            true -> {
+                                                _ = buffer_plain_line(content, run_start, run_end, writer, out_buf);
+                                            },
+                                            false -> {}
+                                        };
+                                    }
+                                };
+                            },
+                            true -> {
+                                state.matched_any = true;
+                                let remaining_space: u64 = out_buf.length -| writer.buffer_pos;
+                                let can_extend_run: bool8 = has_open_run && span.start == run_end +| 1u64 && span.end < content.length && span.end >= run_start
+                                    && (span.end -| run_start) +| 1u64 <= remaining_space;
+                                match can_extend_run {
+                                    true -> {
+                                        let advanced_cursor: u64 = span.end + 1u64;
+                                        match advanced_cursor < limit && span.end >= cursor {
+                                            true -> {
+                                                next_line_floor = advanced_cursor;
+                                                next_cursor = advanced_cursor;
+                                                next_has_open_run = true;
+                                                next_run_start = run_start;
+                                                next_run_end = span.end;
+                                                should_continue = true;
+                                            },
+                                            false -> {
+                                                _ = buffer_plain_line(content, run_start, span.end, writer, out_buf);
+                                            }
+                                        };
+                                    },
+                                    false -> {
+                                        match has_open_run {
+                                            true -> {
+                                                _ = buffer_plain_line(content, run_start, run_end, writer, out_buf);
+                                            },
+                                            false -> {}
+                                        };
+                                        let updated_space: u64 = out_buf.length -| writer.buffer_pos;
+                                        let can_start_run: bool8 = span.end < content.length && span.start <= span.end && (span.end -| span.start) +| 1u64 <= updated_space;
+                                        match can_start_run {
+                                            true -> {
+                                                let advanced_cursor: u64 = span.end + 1u64;
+                                                match advanced_cursor < limit && span.end >= cursor {
+                                                    true -> {
+                                                        next_line_floor = advanced_cursor;
+                                                        next_cursor = advanced_cursor;
+                                                        next_has_open_run = true;
+                                                        next_run_start = span.start;
+                                                        next_run_end = span.end;
+                                                        should_continue = true;
+                                                    },
+                                                    false -> {
+                                                        _ = buffer_plain_line(content, span.start, span.end, writer, out_buf);
+                                                    }
+                                                };
+                                            },
+                                            false -> {
+                                                match state.streaming || updated_space > span.end -| span.start {
+                                                    true -> append_plain_line_slow(content, span.start, span.end, writer, out_buf),
+                                                    false -> {
+                                                        state.deferred = true;
+                                                        state.resume_offset = state.chunk_start +| span.start;
+                                                    }
+                                                };
+                                                match !state.deferred && span.end < content.length && span.end >= cursor && span.end + 1u64 < limit {
+                                                    true -> {
+                                                        let advanced_cursor: u64 = span.end + 1u64;
+                                                        next_line_floor = advanced_cursor;
+                                                        next_cursor = advanced_cursor;
+                                                        next_has_open_run = false;
+                                                        next_run_start = 0u64;
+                                                        next_run_end = 0u64;
+                                                        should_continue = true;
+                                                    },
+                                                    false -> {}
+                                                };
+                                            }
+                                        };
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                scan_plain_regex_pair_avx2::<Kernel>(
+                    shared,
+                    content,
+                    needle,
+                    advance_len,
+                    stream1,
+                    stream2,
+                    limit,
+                    delim,
+                    delimiter_vec,
+                    dfa_ok,
+                    scratch,
+                    quick_ok,
+                    prefix_step,
+                    next_line_floor,
+                    next_cursor,
+                    found.block_base,
+                    found.block_next,
+                    found.block_low,
+                    found.block_high,
+                    next_has_open_run,
+                    next_run_start,
+                    next_run_end,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
+    }
+
     machine scan_plain_regex(
         shared: @ChunkShared,
         content: @[u8],
         needle: @[u8],
+        advance_len: u64,
         delim: u8,
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
@@ -2610,14 +4219,7 @@ machine run_chunk_worker(
                         };
                     },
                     false -> {
-                        let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(
-                            content,
-                            line_floor,
-                            offset,
-                            needle.length,
-                            delim,
-                            delimiter_vec
-                        );
+                        let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, line_floor, offset, advance_len, delim, delimiter_vec);
                         let matched: bool8 = match quick == |regex|::PREFIX_HIT_YES {
                             true -> true,
                             false ->
@@ -2732,6 +4334,7 @@ machine run_chunk_worker(
                     shared,
                     content,
                     needle,
+                    advance_len,
                     delim,
                     delimiter_vec,
                     dfa_ok,
@@ -2749,6 +4352,370 @@ machine run_chunk_worker(
                 ),
             false -> {}
         }
+    }
+
+    machine dispatch_scan_plain_regex(
+        shared: @ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        dfa_ok: bool8,
+        scratch: @mutable |regex|::RegexScratch,
+        quick_ok: bool8,
+        prefix_step: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let is_range: bool8 = shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun;
+        let effective_len: u64 = match is_range {
+            true -> shared.literal_searcher.needle_len,
+            false -> needle.length
+        };
+        match {
+            is_range && effective_len >= 2u64 && content.length >= effective_len -> {
+                let limit: u64 = (content.length - effective_len) + 1u64;
+                let stride: u64 = effective_len - 1u64;
+                let stream2: @[u8] = @content[stride..];
+                match limit <= content.length && limit <= stream2.length {
+                    true ->
+                        scan_plain_regex_pair_avx2::<|literal|::RangePairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            effective_len,
+                            content,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    false -> {}
+                };
+            },
+            !is_range && needle.length >= 2u64 && content.length >= needle.length && shared.literal_searcher.rare1_index < needle.length && shared.literal_searcher.rare2_index < needle.length -> {
+                let limit: u64 = (content.length - needle.length) + 1u64;
+                let stream1: @[u8] = @content[shared.literal_searcher.rare1_index..];
+                let stream2: @[u8] = @content[shared.literal_searcher.rare2_index..];
+                match shared.literal_searcher.scan_kind {
+                    |literal|::LiteralScanKind::ExactPair2 ->
+                        scan_plain_regex_pair_avx2::<|literal|::ExactPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactBytesPair2Folded ->
+                        scan_plain_regex_pair_avx2::<|literal|::ExactPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldedPair2 ->
+                        scan_plain_regex_pair_avx2::<|literal|::FoldedPair2Kernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactPair ->
+                        scan_plain_regex_pair_avx2::<|literal|::ExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldedPair ->
+                        scan_plain_regex_pair_avx2::<|literal|::FoldedPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldExactPair ->
+                        scan_plain_regex_pair_avx2::<|literal|::FoldExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::FoldExactPair2 ->
+                        scan_plain_regex_pair_avx2::<|literal|::FoldExactPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactFoldPair ->
+                        scan_plain_regex_pair_avx2::<|literal|::ExactFoldPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    |literal|::LiteralScanKind::ExactFoldPair2 ->
+                        scan_plain_regex_pair_avx2::<|literal|::ExactFoldPairKernel>(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            stream1,
+                            stream2,
+                            limit,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        ),
+                    _ ->
+                        scan_plain_regex(
+                            shared,
+                            content,
+                            needle,
+                            needle.length,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            quick_ok,
+                            prefix_step,
+                            0u64,
+                            0u64,
+                            false,
+                            0u64,
+                            0u64,
+                            writer,
+                            out_buf,
+                            state
+                        )
+                };
+            },
+            _ ->
+                scan_plain_regex(
+                    shared,
+                    content,
+                    needle,
+                    effective_len,
+                    delim,
+                    delimiter_vec,
+                    dfa_ok,
+                    scratch,
+                    quick_ok,
+                    prefix_step,
+                    0u64,
+                    0u64,
+                    false,
+                    0u64,
+                    0u64,
+                    writer,
+                    out_buf,
+                    state
+                )
+        };
     }
 
     machine scan_hits_chunk_avx2(

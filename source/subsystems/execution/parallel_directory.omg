@@ -1741,6 +1741,9 @@ machine scan_prefiltered_avx2(
     let needle_len: u64 = min_u64(shared.literal_len, 256u64);
     let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
     let simple_lit: bool8 = shared.matcher_kind == MATCHER_PURE_LITERAL && !shared.config.whole_word && !shared.config.whole_line;
+    let range_exact_line: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && (shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun)
+        && |regex|::range_hint(@shared.program).is_pure_range_run && !shared.config.whole_word && !shared.config.whole_line;
+    let exact_line_lit: bool8 = simple_lit || range_exact_line;
     let quick_ok: bool8 = local.quick_ok;
     let prefix_step: u64 = local.prefix_step;
     let need_span: bool8 = shared.need_span;
@@ -1847,7 +1850,7 @@ machine scan_prefiltered_avx2(
             };
         },
         false ->
-            match simple_lit {
+            match exact_line_lit {
                 true -> {
                     match shared.config.output_mode {
                         |types|::OutputMode::CountLines -> {
@@ -1862,9 +1865,14 @@ machine scan_prefiltered_avx2(
                                         true -> {},
                                         false -> {
                                             state.matched_any = true;
+                                            let advance_len: u64 = match shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun {
+                                                true -> shared.literal_searcher.needle_len,
+                                                false -> needle.length
+                                            };
                                             state.lines_matched = count_literal_lines_avx2(
                                                 content,
                                                 needle,
+                                                advance_len,
                                                 delim,
                                                 @delimiter_vec,
                                                 @shared.literal_searcher,
@@ -1878,24 +1886,51 @@ machine scan_prefiltered_avx2(
                                 }
                             };
                         },
-                        |types|::OutputMode::CountMatches -> {
-                            let first_hit: |types|::FindOffsetResult = match has_known_first {
-                                true -> |types|::FindOffsetResult::Found { offset: known_first },
-                                false -> |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher)
-                            };
-                            match first_hit {
-                                |types|::FindOffsetResult::NotFound -> {},
-                                |types|::FindOffsetResult::Found { offset as _ } -> {
-                                    match !binary_checked && is_binary_avx2(content, @shared.config) {
-                                        true -> {},
-                                        false -> {
-                                            state.matched_any = true;
-                                            state.matches_found = |literal|::count_literal_in_buffer(content, needle, shared.case_insensitive);
+                        |types|::OutputMode::CountMatches ->
+                            match simple_lit {
+                                true -> {
+                                    let first_hit: |types|::FindOffsetResult = match has_known_first {
+                                        true -> |types|::FindOffsetResult::Found { offset: known_first },
+                                        false -> |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher)
+                                    };
+                                    match first_hit {
+                                        |types|::FindOffsetResult::NotFound -> {},
+                                        |types|::FindOffsetResult::Found { offset as _ } -> {
+                                            match !binary_checked && is_binary_avx2(content, @shared.config) {
+                                                true -> {},
+                                                false -> {
+                                                    state.matched_any = true;
+                                                    state.matches_found = |literal|::count_literal_in_buffer(content, needle, shared.case_insensitive);
+                                                }
+                                            };
                                         }
                                     };
-                                }
-                            };
-                        },
+                                },
+                                false ->
+                                    scan_hits_avx2(
+                                        content,
+                                        path,
+                                        shared,
+                                        @mutable local.scratch,
+                                        local.dfa_ok,
+                                        quick_ok,
+                                        prefix_step,
+                                        need_span,
+                                        needle,
+                                        delim,
+                                        @delimiter_vec,
+                                        binary_checked,
+                                        0u64,
+                                        0u64,
+                                        0u64,
+                                        first_line,
+                                        has_known_first,
+                                        known_first,
+                                        writer,
+                                        out_buf,
+                                        state
+                                    )
+                            },
                         |types|::OutputMode::ListMatchingFiles -> {
                             let first_hit: |types|::FindOffsetResult = match has_known_first {
                                 true -> |types|::FindOffsetResult::Found { offset: known_first },
@@ -1971,6 +2006,7 @@ machine scan_prefiltered_avx2(
     machine count_literal_lines_avx2(
         content: @[u8],
         needle: @[u8],
+        advance_len: u64,
         delim: u8,
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         searcher: @|literal|::LiteralSearcher,
@@ -1989,7 +2025,19 @@ machine scan_prefiltered_avx2(
         match has_max && next_total >= max_count {
             true -> {},
             false -> {
-                let line_end: u64 = |literal|::find_line_end_avx2_vec(content, hit_offset +| needle.length, delim, delimiter_vec);
+                let after_hit: u64 = hit_offset +| advance_len;
+                let line_end: u64 = match content.length >= 32u64 && after_hit <= content.length - 32u64 {
+                    true -> {
+                        let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, after_hit);
+                        let equal: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, delimiter_vec);
+                        let bits: u32 = |u8x32|::to_bitmask(@equal);
+                        match bits != 0u32 {
+                            true -> after_hit +% (|integer|::trailing_zeros_u32(bits) as u64),
+                            false -> |literal|::find_line_end_avx2_vec(content, after_hit +% 32u64, delim, delimiter_vec)
+                        }
+                    },
+                    false -> |literal|::find_line_end_avx2_vec(content, after_hit, delim, delimiter_vec)
+                };
                 let next_start: u64 = match line_end < content.length {
                     true -> line_end + 1u64,
                     false -> content.length
@@ -2008,7 +2056,7 @@ machine scan_prefiltered_avx2(
             }
         };
         transition should_continue {
-            true -> count_literal_lines_avx2(content, needle, delim, delimiter_vec, searcher, next_hit_offset, has_max, max_count, next_total),
+            true -> count_literal_lines_avx2(content, needle, advance_len, delim, delimiter_vec, searcher, next_hit_offset, has_max, max_count, next_total),
             false -> next_total
         }
     }
@@ -2284,7 +2332,19 @@ machine scan_prefiltered_avx2(
         match has_max && next_total >= max_count {
             true -> {},
             false -> {
-                let line_end: u64 = |literal|::find_line_end_avx2_vec(content, hit.offset +| hit.match_len, delim, delimiter_vec);
+                let after_hit: u64 = hit.offset +| hit.match_len;
+                let line_end: u64 = match content.length >= 32u64 && after_hit <= content.length - 32u64 {
+                    true -> {
+                        let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, after_hit);
+                        let equal: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, delimiter_vec);
+                        let bits: u32 = |u8x32|::to_bitmask(@equal);
+                        match bits != 0u32 {
+                            true -> after_hit +% (|integer|::trailing_zeros_u32(bits) as u64),
+                            false -> |literal|::find_line_end_avx2_vec(content, after_hit +% 32u64, delim, delimiter_vec)
+                        }
+                    },
+                    false -> |literal|::find_line_end_avx2_vec(content, after_hit, delim, delimiter_vec)
+                };
                 let next_start: u64 = match line_end < content.length {
                     true -> line_end + 1u64,
                     false -> content.length
@@ -4897,7 +4957,8 @@ machine init_worker_matcher(
         @shared.program,
         @mutable local.scratch
     );
-    let quick_ok: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && |regex|::can_quick_check_prefix_hit(@local.scratch, shared.delim);
+    let quick_ok: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && !(shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun)
+        && |regex|::can_quick_check_prefix_hit(@local.scratch, shared.delim);
     let prefix_step: u64 = |regex|::anchored_prefix_step(@local.scratch);
     local.dfa_ok = dfa_ok;
     local.quick_ok = quick_ok;

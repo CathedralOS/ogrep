@@ -51,6 +51,7 @@ use source/foundation/types.omg;
 use source/subsystems/matching/literal.omg as prefilter;
 use source/subsystems/matching/unicode.omg;
 use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/integer.omg;
 use {strings}/encodings/ascii.omg as strings_ascii;
 
 public data CompileResult [copy] {
@@ -80,6 +81,18 @@ public data MultiLiteralHint [copy] {
     pattern_bytes: [u8; 4096];
     pattern_starts: [u64; 64];
     pattern_lengths: [u64; 64];
+}
+
+// Mandatory contiguous ASCII byte-range run extracted from a compiled regex
+// spine (e.g. [0-9]{4}, [A-Z]{6,}, [0-9]{4}-[0-9]{2}) for SIMD range-run
+// prefiltering when no strong literal prefix exists.
+public data RangeHint [copy] {
+    active: bool8;
+    is_pure_range_run: bool8;
+    fold_ascii: bool8;
+    range_lo: u8;
+    range_hi: u8;
+    min_run: u64;
 }
 
 public data Op [copy] {
@@ -140,6 +153,7 @@ public data RegexProgram {
     // Extracted prefilter hints and Unicode dispatch metadata.
     hint: LiteralHint; // Single required literal run (prefix when is_prefix; exact bypass when is_pure_literal).
     multi_hint: MultiLiteralHint; // Top-level alternation prefixes for Teddy when 2..=64 branches have literal heads.
+    range_hint: RangeHint; // Mandatory ASCII byte-range run for prefix-less regex prefiltering.
     uses_unicode: bool8; // True iff any live instruction uses a Unicode-aware opcode (triggers UTF-8 VM on bytes >= 128).
 }
 
@@ -153,6 +167,12 @@ public machine multi_literal_hint(
     program: @RegexProgram
 ) -> MultiLiteralHint {
     program.multi_hint
+}
+
+public machine range_hint(
+    program: @RegexProgram
+) -> RangeHint {
+    program.range_hint
 }
 
 machine ascii_space(
@@ -1821,16 +1841,354 @@ machine wrap(
     body.facts.pure = false;
 }
 
+data ClassRange [copy] {
+    valid: bool8;
+    fold_ascii: bool8;
+    range_lo: u8;
+    range_hi: u8;
+}
+
+machine range_mask_u64(
+    start_bit: u64,
+    end_bit: u64
+) -> u64
+    requires start_bit <= end_bit && end_bit < 64u64
+    reaches none
+{
+    let low_mask: u64 = (1u64 << start_bit) - 1u64;
+    let high_mask: u64 = match end_bit == 63u64 {
+        true -> 0xffffffffffffffffu64,
+        false -> (1u64 << (end_bit + 1u64)) - 1u64
+    };
+    high_mask ^ low_mask
+}
+
+machine classify_byte_class(
+    byte_class: @ByteClass
+) -> ClassRange
+    reaches none
+{
+    let bits0: u64 = byte_class.bits[0u64];
+    let bits1: u64 = byte_class.bits[1u64];
+    let bits2: u64 = byte_class.bits[2u64];
+    let bits3: u64 = byte_class.bits[3u64];
+    let invalid: ClassRange = ClassRange {
+        valid: false,
+        fold_ascii: false,
+        range_lo: 0u8,
+        range_hi: 0u8
+    };
+    let classified: ClassRange = match bits2 != 0u64 || bits3 != 0u64 || (bits0 & 0x7ffu64) != 0u64 || (bits0 == 0u64 && bits1 == 0u64) {
+        true -> invalid,
+        false -> {
+            let upper_half: u64 = bits1 & 0x00000000ffffffffu64;
+            let lower_half: u64 = bits1 >> 32u64;
+            let folded_match: ClassRange = match bits0 == 0u64 && upper_half == lower_half && lower_half != 0u64 {
+                true -> {
+                    let lo_bit: u64 = |integer|::trailing_zeros_u64(lower_half) as u64;
+                    let hi_bit: u64 = 63u64 -| (|integer|::leading_zeros_u64(lower_half) as u64);
+                    match lo_bit >= 1u64 && hi_bit <= 26u64 && lo_bit <= hi_bit {
+                        true -> {
+                            let expected_mask: u64 = range_mask_u64(lo_bit, hi_bit);
+                            match lower_half == expected_mask {
+                                true -> ClassRange {
+                                        valid: true,
+                                        fold_ascii: true,
+                                        range_lo: (96u64 + lo_bit) as u8,
+                                        range_hi: (96u64 + hi_bit) as u8
+                                    },
+                                false -> invalid
+                            }
+                        },
+                        false -> invalid
+                    }
+                },
+                false -> invalid
+            };
+            match folded_match.valid {
+                true -> folded_match,
+                false -> {
+                    let lo: u64 = match bits0 != 0u64 {
+                        true -> |integer|::trailing_zeros_u64(bits0) as u64,
+                        false -> 64u64 + (|integer|::trailing_zeros_u64(bits1) as u64)
+                    };
+                    let hi: u64 = match bits1 != 0u64 {
+                        true -> 64u64 + (63u64 -| (|integer|::leading_zeros_u64(bits1) as u64)),
+                        false -> 63u64 -| (|integer|::leading_zeros_u64(bits0) as u64)
+                    };
+                    match lo > 10u64 && hi < 128u64 && lo <= hi && hi - lo <= 35u64 {
+                        true -> {
+                            let expected0: u64 = match lo < 64u64 {
+                                true -> {
+                                    let end0: u64 = match hi < 64u64 {
+                                        true -> hi,
+                                        false -> 63u64
+                                    };
+                                    range_mask_u64(lo, end0)
+                                },
+                                false -> 0u64
+                            };
+                            let expected1: u64 = match hi >= 64u64 {
+                                true -> {
+                                    let start1: u64 = match lo >= 64u64 {
+                                        true -> lo - 64u64,
+                                        false -> 0u64
+                                    };
+                                    let end1: u64 = hi - 64u64;
+                                    range_mask_u64(start1, end1)
+                                },
+                                false -> 0u64
+                            };
+                            match bits0 == expected0 && bits1 == expected1 {
+                                true -> ClassRange {
+                                        valid: true,
+                                        fold_ascii: false,
+                                        range_lo: lo as u8,
+                                        range_hi: hi as u8
+                                    },
+                                false -> invalid
+                            }
+                        },
+                        false -> invalid
+                    }
+                }
+            }
+        }
+    };
+    classified
+}
+
+machine pick_better_range(
+    best: RangeHint,
+    candidate_lo: u8,
+    candidate_hi: u8,
+    candidate_fold: bool8,
+    candidate_run: u64
+) -> RangeHint
+    reaches none
+{
+    let candidate_span: u64 = (candidate_hi -% candidate_lo) as u64;
+    let best_span: u64 = (best.range_hi -% best.range_lo) as u64;
+    let candidate_better: bool8 = candidate_run > 0u64 && (!best.active || candidate_run > best.min_run || (candidate_run == best.min_run && candidate_span < best_span));
+    transition candidate_better {
+        true ->
+            RangeHint {
+                active: true,
+                is_pure_range_run: false,
+                fold_ascii: candidate_fold,
+                range_lo: candidate_lo,
+                range_hi: candidate_hi,
+                min_run: candidate_run
+            },
+        false -> best
+    }
+}
+
+machine is_assertion_op(
+    opcode: Op
+) -> bool8
+    reaches none
+{
+    transition opcode {
+        Op::AssertLineStart -> true,
+        Op::AssertLineEnd -> true,
+        Op::AssertWordBoundary -> true,
+        Op::AssertNonWordBoundary -> true,
+        Op::AssertNoWordBefore -> true,
+        Op::AssertNoWordAfter -> true,
+        Op::AssertTextStart -> true,
+        Op::AssertTextEnd -> true,
+        Op::UnicodeWordBoundary -> true,
+        Op::UnicodeNonWordBoundary -> true,
+        Op::UnicodeNoWordBefore -> true,
+        Op::UnicodeNoWordAfter -> true,
+        _ -> false
+    }
+}
+
+machine extract_range_hint(
+    program: @RegexProgram,
+    whole_word: bool8,
+    whole_line: bool8
+) -> RangeHint
+    reaches none
+{
+    let empty_hint: RangeHint = RangeHint {
+        active: false,
+        is_pure_range_run: false,
+        fold_ascii: false,
+        range_lo: 0u8,
+        range_hi: 0u8,
+        min_run: 0u64
+    };
+    walk_spine(program, program.entry, 0u64, empty_hint, false, 0u8, 0u8, false, 0u64, false, false, false, whole_word, whole_line)
+
+    machine walk_spine(
+        program: @RegexProgram,
+        pc: u64,
+        steps: u64,
+        best: RangeHint,
+        cur_valid: bool8,
+        cur_lo: u8,
+        cur_hi: u8,
+        cur_fold: bool8,
+        cur_len: u64,
+        seen_non_range: bool8,
+        seen_first_run: bool8,
+        seen_second_run: bool8,
+        whole_word: bool8,
+        whole_line: bool8
+    ) -> RangeHint
+        requires steps <= 512u64
+        reaches none
+        terminates by 512u64 - steps
+    {
+        let finished_best: RangeHint = match cur_valid {
+            true -> pick_better_range(best, cur_lo, cur_hi, cur_fold, cur_len),
+            false -> best
+        };
+        let in_bounds: bool8 = steps < 512u64 && pc < program.count && pc < 512u64;
+        let inst: Instruction = match in_bounds {
+            true -> program.code[pc],
+            false -> Instruction {
+                    op: Op::Split,
+                    byte: 0u8,
+                    codepoint: 0u32,
+                    next: 512u64,
+                    branch: 512u64,
+                    lazy: false
+                }
+        };
+        let next_pc_raw: u64 = inst.next;
+        let has_self_loop: bool8 = in_bounds && next_pc_raw < program.count && next_pc_raw < 512u64 && (program.code[next_pc_raw].op in Op::Split)
+            && program.code[next_pc_raw].branch == pc;
+        let next_pc: u64 = match has_self_loop {
+            true -> program.code[next_pc_raw].next,
+            false -> next_pc_raw
+        };
+        let class_range: ClassRange = match in_bounds && (inst.op in Op::Class) && (inst.byte as u64) < program.class_count && (inst.byte as u64) < 32u64 {
+            true -> classify_byte_class(@program.classes[inst.byte as u64]),
+            false -> ClassRange {
+                    valid: false,
+                    fold_ascii: false,
+                    range_lo: 0u8,
+                    range_hi: 0u8
+                }
+        };
+        let is_assert: bool8 = in_bounds && is_assertion_op(inst.op);
+        transition {
+            !in_bounds -> finished_best,
+            inst.op in Op::Match ->
+                RangeHint {
+                    active: finished_best.active,
+                    is_pure_range_run: finished_best.active && !seen_non_range && !seen_second_run && !whole_word && !whole_line,
+                    fold_ascii: finished_best.fold_ascii,
+                    range_lo: finished_best.range_lo,
+                    range_hi: finished_best.range_hi,
+                    min_run: finished_best.min_run
+                },
+            inst.op in Op::Split -> finished_best,
+            inst.op in Op::Jump ->
+                walk_spine(
+                    program,
+                    inst.next,
+                    steps + 1u64,
+                    best,
+                    cur_valid,
+                    cur_lo,
+                    cur_hi,
+                    cur_fold,
+                    cur_len,
+                    seen_non_range,
+                    seen_first_run,
+                    seen_second_run,
+                    whole_word,
+                    whole_line
+                ),
+            is_assert ->
+                walk_spine(
+                    program,
+                    inst.next,
+                    steps + 1u64,
+                    finished_best,
+                    false,
+                    0u8,
+                    0u8,
+                    false,
+                    0u64,
+                    true,
+                    seen_first_run,
+                    seen_second_run,
+                    whole_word,
+                    whole_line
+                ),
+            class_range.valid && cur_valid && class_range.range_lo == cur_lo && class_range.range_hi == cur_hi && class_range.fold_ascii == cur_fold ->
+                walk_spine(
+                    program,
+                    next_pc,
+                    steps + 1u64,
+                    best,
+                    true,
+                    cur_lo,
+                    cur_hi,
+                    cur_fold,
+                    cur_len +| 1u64,
+                    seen_non_range,
+                    true,
+                    seen_second_run,
+                    whole_word,
+                    whole_line
+                ),
+            class_range.valid ->
+                walk_spine(
+                    program,
+                    next_pc,
+                    steps + 1u64,
+                    finished_best,
+                    true,
+                    class_range.range_lo,
+                    class_range.range_hi,
+                    class_range.fold_ascii,
+                    1u64,
+                    seen_non_range,
+                    true,
+                    seen_first_run || seen_second_run,
+                    whole_word,
+                    whole_line
+                ),
+            _ ->
+                walk_spine(
+                    program,
+                    next_pc,
+                    steps + 1u64,
+                    finished_best,
+                    false,
+                    0u8,
+                    0u8,
+                    false,
+                    0u64,
+                    true,
+                    seen_first_run,
+                    seen_second_run,
+                    whole_word,
+                    whole_line
+                )
+        }
+    }
+}
+
 // A failed compile leaves no searchable entry. Only live slots are reset.
 machine reset_program(
     program: @mutable RegexProgram
 ) {
     mutable empty: LiteralHint;
     mutable empty_multi: MultiLiteralHint;
+    mutable empty_range: RangeHint;
     program.count = 0;
     program.class_count = 0;
     program.hint = empty;
     program.multi_hint = empty_multi;
+    program.range_hint = empty_range;
     program.uses_unicode = false;
     program.entry = 512;
 }
@@ -1868,6 +2226,7 @@ machine finish_program(
             program.entry = body.entry;
             program.hint = hint_for(body.facts);
             program.multi_hint = build_multi_hint(collector, @program.hint, whole_word, whole_line);
+            program.range_hint = extract_range_hint(program, whole_word, whole_line);
             program.uses_unicode = scan_has_unicode(program, 0u64);
             |types|::SearchError::None
         },
@@ -4998,6 +5357,7 @@ public machine test_regex()
     test_multi_pattern(@mutable fixture);
     test_unicode_regex(@mutable fixture);
     test_multi_literal_hint(@mutable fixture);
+    test_range_hint(@mutable fixture);
     test_replacement();
 }
 
@@ -5401,4 +5761,57 @@ machine test_multi_literal_hint(
     // Alternation with an unprefixed branch disables multi_hint.
     prepare(fixture, "foo|\\d+", false, false, false);
     check(!fixture.program.multi_hint.active);
+}
+
+machine test_range_hint(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    // Pure exact range runs: [0-9]{4} and [A-Z]{6,}.
+    prepare(fixture, "[0-9]{4}", false, false, false);
+    let digits4: RangeHint = range_hint(@fixture.program);
+    check(digits4.active && digits4.is_pure_range_run && !digits4.fold_ascii);
+    check(digits4.range_lo == 48u8 && digits4.range_hi == 57u8 && digits4.min_run == 4u64);
+
+    prepare(fixture, "[A-Z]{6,}", false, false, false);
+    let upper6: RangeHint = range_hint(@fixture.program);
+    check(upper6.active && upper6.is_pure_range_run && !upper6.fold_ascii);
+    check(upper6.range_lo == 65u8 && upper6.range_hi == 90u8 && upper6.min_run == 6u64);
+
+    // Date-like composite regex: mandatory [0-9]{4} run, not pure.
+    prepare(fixture, "[0-9]{4}-[0-9]{2}-[0-9]{2}", false, false, false);
+    let date_hint: RangeHint = range_hint(@fixture.program);
+    check(date_hint.active && !date_hint.is_pure_range_run && !date_hint.fold_ascii);
+    check(date_hint.range_lo == 48u8 && date_hint.range_hi == 57u8 && date_hint.min_run == 4u64);
+
+    // Word-bounded range run: active prefilter, not pure.
+    prepare(fixture, "\\b[A-Z]{6,}\\b", false, false, false);
+    let bounded_upper: RangeHint = range_hint(@fixture.program);
+    check(bounded_upper.active && !bounded_upper.is_pure_range_run && bounded_upper.min_run == 6u64);
+
+    // ASCII case-insensitive letter range: [a-z]{5,} with -i (ASCII mode).
+    check(compile_regex_with_unicode("[a-z]{5,}", true, false, false, false, @mutable fixture.program) in CompileResult::Ok);
+    let folded_alpha: RangeHint = range_hint(@fixture.program);
+    check(folded_alpha.active && folded_alpha.is_pure_range_run && folded_alpha.fold_ascii);
+    check(folded_alpha.range_lo == 97u8 && folded_alpha.range_hi == 122u8 && folded_alpha.min_run == 5u64);
+
+    // Whole-word disables is_pure_range_run while keeping active prefilter.
+    prepare(fixture, "[0-9]{4}", false, true, false);
+    let whole_word_digits: RangeHint = range_hint(@fixture.program);
+    check(whole_word_digits.active && !whole_word_digits.is_pure_range_run && whole_word_digits.min_run == 4u64);
+
+    // Negative cases: fail closed on Unicode \d{4}, alternation, optional, negated class.
+    check(compile_regex_with_unicode("\\d{4}", false, false, false, true, @mutable fixture.program) in CompileResult::Ok);
+    check(!fixture.program.range_hint.active);
+
+    prepare(fixture, "[0-9]{4}|foo", false, false, false);
+    check(!fixture.program.range_hint.active);
+
+    prepare(fixture, "([0-9]{4})?", false, false, false);
+    check(!fixture.program.range_hint.active);
+
+    prepare(fixture, "[^a]{4}", false, false, false);
+    check(!fixture.program.range_hint.active);
 }
