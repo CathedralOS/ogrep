@@ -387,6 +387,7 @@ public data GlobRule [copy] {
     directory_only: bool8; // True if raw pattern ended in `/`; skipped when testing regular files.
     negated: bool8; // Leading `!` or forced negation (`--glob !pat`): rejects on match.
     case_insensitive: bool8; // True for `--iglob`; ASCII-folds letter comparisons and bracket ranges.
+    simple_suffix: bool8; // True for literal `*.ext`-style basename globs (no metacharacters after leading `*`).
 }
 
 public data GlobFilterSet [copy] {
@@ -395,6 +396,7 @@ public data GlobFilterSet [copy] {
     used: u64; // Used bytes in `pattern_bytes[0..used]`; invariant `used <= 4096`.
     rule_count: u64; // Active rules in `rules[0..rule_count]`; invariant `rule_count <= 64`.
     has_positive_rule: bool8; // True once any non-negated rule is added; flips unmatched file default to reject.
+    has_relative_rule: bool8; // True once any rule contains a non-trailing `/` (requires full relative path).
 }
 
 machine has_slash(
@@ -409,6 +411,23 @@ machine has_slash(
         cursor >= end || cursor >= pattern.length -> false,
         pattern[cursor] == 47 -> true,
         _ -> has_slash(pattern, cursor + 1, end)
+    }
+}
+
+machine is_plain_suffix_bytes(
+    pattern: @[u8],
+    cursor: u64,
+    end: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let is_meta: bool8 = cursor < end && cursor < pattern.length && (pattern[cursor] == 42 || pattern[cursor] == 63 || pattern[cursor] == 91 || pattern[cursor] == 92
+        || pattern[cursor] == 123 || pattern[cursor] == 125 || pattern[cursor] == 47);
+    transition {
+        cursor >= end || cursor >= pattern.length -> true,
+        is_meta -> false,
+        _ -> is_plain_suffix_bytes(pattern, cursor + 1, end)
     }
 }
 
@@ -434,13 +453,17 @@ machine describe_rule(
         true -> end - start,
         false -> 0
     };
+    let is_relative: bool8 = has_slash(pattern, 0, end);
+    let is_simple_suffix: bool8 = !is_relative && !directory_only && !case_insensitive && length >= 2 && start < pattern.length && pattern[start] == 42
+        && is_plain_suffix_bytes(pattern, start + 1, end);
     GlobRule {
         offset: start,
         length: length,
-        relative: has_slash(pattern, 0, end),
+        relative: is_relative,
         directory_only: directory_only,
         negated: negated,
-        case_insensitive: case_insensitive
+        case_insensitive: case_insensitive,
+        simple_suffix: is_simple_suffix
     }
 }
 
@@ -455,6 +478,12 @@ machine matches_rule(
 {
     let result_value: bool8 = match {
         rule.length == 0 || rule.offset > patterns.length || rule.length > patterns.length - rule.offset -> false,
+        rule.simple_suffix && rule.length >= 2 -> {
+            let pattern: @[u8] = @patterns[rule.offset..rule.offset + rule.length];
+            let suffix_len: u64 = pattern.length - 1u64;
+            let suffix: @[u8] = @pattern[1u64..pattern.length];
+            basename.length >= suffix_len && |slice|::bytes_equal(@basename[basename.length - suffix_len..basename.length], suffix)
+        },
         _ -> {
             let pattern: @[u8] = @patterns[rule.offset..rule.offset + rule.length];
             match {
@@ -508,6 +537,7 @@ public machine add_glob_rule(
             set.used = offset + rule.length;
             set.rule_count = slot + 1;
             set.has_positive_rule = set.has_positive_rule || !rule.negated;
+            set.has_relative_rule = set.has_relative_rule || rule.relative;
             true
         }
     };

@@ -5,10 +5,12 @@
 // Module layout under `source/subsystems/matching/teddy/`:
 //   - types.omg : TeddySearcher, TeddyHit, BYTE_RANK rare-column prep, verifier
 //   - slim.omg  : 8-bucket stream-major 128B Slim Teddy AVX2/NEON + scalar
+//   - fat.omg   : 16-bucket stream-major 64B Fat Teddy AVX2/NEON (17..=256 patterns)
 //   - tests.omg : Unit test suite registered in `source/tests.omg`
 
 use source/subsystems/matching/teddy/types.omg as ttypes;
 use source/subsystems/matching/teddy/slim.omg;
+use source/subsystems/matching/teddy/fat.omg;
 use {omega}/language/core/hardware/x86_64.omg as x86;
 
 public machine prepare_teddy_anchored(
@@ -55,7 +57,10 @@ public machine find_teddy_avx2(
     requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2)
     reaches none
 {
-    |slim|::find_teddy_avx2(haystack, start_offset, searcher)
+    transition searcher.use_fat {
+        true -> |fat|::find_teddy_fat_avx2(haystack, start_offset, searcher),
+        false -> |slim|::find_teddy_avx2(haystack, start_offset, searcher)
+    }
 }
 
 public machine find_teddy(

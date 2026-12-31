@@ -95,227 +95,188 @@ public machine chunk_worker_main(
     };
 }
 
-machine run_chunk_worker(
+data ChunkWorkerBuffers {
+    read_bytes: [u8; 2097152]; // CHUNK_LINE_CAP (2 MiB)
+    out_bytes: [u8; 2097152]; // CHUNK_OUT_CAP (2 MiB)
+    format_bytes: [u8; 65536]; // NUMBERED_FLUSH_BYTES (64 KiB)
+}
+
+machine run_chunk_worker_with_buffers(
     shared: @|pftypes|::ChunkShared,
     worker_id: u64,
     probe_handle: |fast_io|::FastFileHandle,
-    drain: bool8
+    drain: bool8,
+    worker_buffers: @mutable ChunkWorkerBuffers
 )
+    requires worker_id < shared.worker_count && worker_id < 64u64
     requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
     blocks?
     terminates?
     reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
 {
-    match worker_id >= shared.worker_count || worker_id >= 64u64 {
-        true -> {},
+    mutable state: |pftypes|::ChunkFileState = |pftypes|::ChunkFileState {
+        lines_matched: 0u64,
+        matches_found: 0u64,
+        matched_any: false,
+        streaming: false,
+        deferred: false,
+        regions: 0u64,
+        slice_index: 0u64,
+        chunk_start: 0u64,
+        resume_offset: 0u64,
+        line_number: 0u64
+    };
+    let read_slice: @mutable [u8] = @mutable worker_buffers.read_bytes[..];
+    let out_slice: @mutable [u8] = @mutable worker_buffers.out_bytes[..];
+    let format_slice: @mutable [u8] = @mutable worker_buffers.format_bytes[..];
+    mutable writer: |output|::OutputWriter = |output|::new_writer(
+        out_slice.length,
+        shared.use_color,
+        shared.show_filename,
+        shared.show_line_number,
+        shared.config.null_delimited
+    );
+    let path_len: u64 = |pftypes|::min_u64(shared.path_len, 4096u64);
+    mutable handle: |fast_io|::FastFileHandle = match worker_id == 0u64 {
+        true -> probe_handle,
+        false -> blocks? |fast_io|::PlatformFastIo::fast_open_file_read(@shared.path_bytes[0u64..path_len])
+    };
+    match handle.valid {
         false -> {
-            mutable state: |pftypes|::ChunkFileState = |pftypes|::ChunkFileState {
-                lines_matched: 0u64,
-                matches_found: 0u64,
-                matched_any: false,
-                streaming: false,
-                deferred: false,
-                regions: 0u64,
-                slice_index: 0u64,
-                chunk_start: 0u64,
-                resume_offset: 0u64,
-                line_number: 0u64
+            shared.had_error.store(1u64, Publish);
+        },
+        true -> {
+            // The first worker ready to read starts the ordered prefix,
+            // even while the launcher is still starting other threads.
+            let first: u64 = match {
+                drain -> shared.next_flush.load(Receive),
+                _ -> shared.next_slice.fetch_add(1u64, NoOrdering)
             };
-            let out_alloc_cap: u64 = match shared.use_output_buffer {
-                true -> |pftypes|::CHUNK_OUT_CAP,
-                false -> 4096u64
+            let initial_line: u64 = match drain {
+                true -> shared.next_line.load(Receive),
+                false -> 1u64
             };
-            let format_alloc_cap: u64 = match shared.show_line_number {
-                true -> |pftypes|::NUMBERED_FLUSH_BYTES,
-                false -> 4096u64
-            };
-            match |pages|::allocate_bytes(|pftypes|::CHUNK_LINE_CAP) {
-                |pages|::ZeroedAllocation::<u8>::Failed -> {
-                    shared.had_error.store(1u64, Publish);
-                },
-                |pages|::ZeroedAllocation::<u8>::Ready { storage as read_page } -> {
-                    match |pages|::allocate_bytes(out_alloc_cap) {
-                        |pages|::ZeroedAllocation::<u8>::Failed -> {
-                            |pages|::release_plain::<u8>(move read_page);
-                            shared.had_error.store(1u64, Publish);
+            match first < shared.slice_count {
+                false -> {},
+                true -> {
+                    let delim: u8 = |pftypes|::delimiter_byte(shared.config.null_delimited);
+                    let delimiter_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(delim);
+                    let skip_scratch: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL || shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE;
+                    match skip_scratch {
+                        true -> {
+                            mutable dummy_scratch: |rtypes|::RegexScratch;
+                            let empty_plan: |motif|::MotifFilterPlan = |literal|::empty_motif_filter_plan();
+                            mutable dummy_candidates: [|motif|::CandidateSpan; 1];
+                            blocks? process_slices(
+                                @mutable handle,
+                                shared,
+                                read_slice,
+                                format_slice,
+                                delim,
+                                @delimiter_vec,
+                                false,
+                                @mutable dummy_scratch,
+                                @empty_plan,
+                                @mutable dummy_candidates[..],
+                                @mutable writer,
+                                out_slice,
+                                @mutable state,
+                                first,
+                                drain,
+                                initial_line
+                            );
                         },
-                        |pages|::ZeroedAllocation::<u8>::Ready { storage as out_page } -> {
-                            match |pages|::allocate_bytes(format_alloc_cap) {
-                                |pages|::ZeroedAllocation::<u8>::Failed -> {
-                                    |pages|::release_plain::<u8>(move out_page);
-                                    |pages|::release_plain::<u8>(move read_page);
+                        false -> {
+                            match |pages|::allocate_zeroed::<|rtypes|::RegexScratch>(1u64) {
+                                |pages|::ZeroedAllocation::<|rtypes|::RegexScratch>::Failed -> {
                                     shared.had_error.store(1u64, Publish);
                                 },
-                                |pages|::ZeroedAllocation::<u8>::Ready { storage as format_page } -> {
-                                    mutable read_buf: |pages|::PageBuffer<u8> = move read_page;
-                                    mutable out_buf: |pages|::PageBuffer<u8> = move out_page;
-                                    mutable format_buf: |pages|::PageBuffer<u8> = move format_page;
-                                    let read_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable read_buf);
-                                    let out_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable out_buf);
-                                    let format_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable format_buf);
-                                    mutable writer: |output|::OutputWriter = |output|::new_writer(
-                                        out_slice.length,
-                                        shared.use_color,
-                                        shared.show_filename,
-                                        shared.show_line_number,
-                                        shared.config.null_delimited
-                                    );
-                                    let path_len: u64 = |pftypes|::min_u64(shared.path_len, 4096u64);
-                                    mutable handle: |fast_io|::FastFileHandle = match worker_id == 0u64 {
-                                        true -> probe_handle,
-                                        false -> blocks? |fast_io|::PlatformFastIo::fast_open_file_read(@shared.path_bytes[0u64..path_len])
-                                    };
-                                    match handle.valid {
-                                        false -> {
-                                            shared.had_error.store(1u64, Publish);
-                                        },
+                                |pages|::ZeroedAllocation::<|rtypes|::RegexScratch>::Ready { storage as scratch_page } -> {
+                                    mutable scratch_buf: |pages|::PageBuffer<|rtypes|::RegexScratch> = move scratch_page;
+                                    let scratch_slice: @mutable [|rtypes|::RegexScratch] = |pages|::as_mut_slice::<|rtypes|::RegexScratch>(@mutable scratch_buf);
+                                    match scratch_slice.length > 0u64 {
                                         true -> {
-                                            // The first worker ready to read starts the ordered prefix,
-                                            // even while the launcher is still starting other threads.
-                                            let first: u64 = match {
-                                                drain -> shared.next_flush.load(Receive),
-                                                _ -> shared.next_slice.fetch_add(1u64, NoOrdering)
+                                            let dfa_ok: bool8 = |regex|::prepare_dfa(@shared.program, @mutable scratch_slice[0u64]);
+                                            let need_span_worker: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
+                                                || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                                            let so_filter: |rtypes|::ShiftOrFilter = match dfa_ok {
+                                                true -> |regex|::shift_or_filter(@scratch_slice[0u64]),
+                                                false ->
+                                                    |rtypes|::ShiftOrFilter {
+                                                        active: false,
+                                                        min_match_len: 0u64,
+                                                        has_motif: false,
+                                                        run_a: 0u64,
+                                                        min_count: 0u64,
+                                                        a_bits0: 0u64,
+                                                        a_bits1: 0u64,
+                                                        b_bits0: 0u64,
+                                                        b_bits1: 0u64
+                                                    }
                                             };
-                                            let initial_line: u64 = match drain {
-                                                true -> shared.next_line.load(Receive),
-                                                false -> 1u64
+                                            let motif_plan: |motif|::MotifFilterPlan = match dfa_ok && so_filter.has_motif && shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT
+                                                    && !need_span_worker && !shared.config.invert_match && !shared.config.null_delimited {
+                                                true ->
+                                                    |literal|::prepare_motif_filter_plan(
+                                                        so_filter.run_a,
+                                                        so_filter.min_count,
+                                                        so_filter.min_match_len,
+                                                        so_filter.a_bits0,
+                                                        so_filter.a_bits1,
+                                                        so_filter.b_bits0,
+                                                        so_filter.b_bits1
+                                                    ),
+                                                false -> |literal|::empty_motif_filter_plan()
                                             };
-                                            match first < shared.slice_count {
-                                                false -> {},
-                                                true -> {
-                                                    let delim: u8 = |pftypes|::delimiter_byte(shared.config.null_delimited);
-                                                    let delimiter_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(delim);
-                                                    let skip_scratch: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL || shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE;
-                                                    match skip_scratch {
-                                                        true -> {
-                                                            mutable dummy_scratch: |rtypes|::RegexScratch;
-                                                            let empty_plan: |motif|::MotifFilterPlan = |literal|::empty_motif_filter_plan();
-                                                            mutable dummy_candidates: [|motif|::CandidateSpan; 1];
-                                                            blocks? process_slices(
-                                                                @mutable handle,
-                                                                shared,
-                                                                read_slice,
-                                                                format_slice,
-                                                                delim,
-                                                                @delimiter_vec,
-                                                                false,
-                                                                @mutable dummy_scratch,
-                                                                @empty_plan,
-                                                                @mutable dummy_candidates[..],
-                                                                @mutable writer,
-                                                                out_slice,
-                                                                @mutable state,
-                                                                first,
-                                                                drain,
-                                                                initial_line
-                                                            );
-                                                        },
-                                                        false -> {
-                                                            match |pages|::allocate_zeroed::<|rtypes|::RegexScratch>(1u64) {
-                                                                |pages|::ZeroedAllocation::<|rtypes|::RegexScratch>::Failed -> {
-                                                                    shared.had_error.store(1u64, Publish);
-                                                                },
-                                                                |pages|::ZeroedAllocation::<|rtypes|::RegexScratch>::Ready { storage as scratch_page } -> {
-                                                                    mutable scratch_buf: |pages|::PageBuffer<|rtypes|::RegexScratch> = move scratch_page;
-                                                                    let scratch_slice: @mutable [|rtypes|::RegexScratch] = |pages|::as_mut_slice::<|rtypes|::RegexScratch>(@mutable scratch_buf);
-                                                                    match scratch_slice.length > 0u64 {
-                                                                        true -> {
-                                                                            let dfa_ok: bool8 = |regex|::prepare_dfa(
-                                                                                @shared.program,
-                                                                                @mutable scratch_slice[0u64]
-                                                                            );
-                                                                            let need_span_worker: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
-                                                                                || (shared.config.output_mode in |types|::OutputMode::CountMatches);
-                                                                            let so_filter: |rtypes|::ShiftOrFilter = match dfa_ok {
-                                                                                true -> |regex|::shift_or_filter(@scratch_slice[0u64]),
-                                                                                false ->
-                                                                                    |rtypes|::ShiftOrFilter {
-                                                                                        active: false,
-                                                                                        min_match_len: 0u64,
-                                                                                        has_motif: false,
-                                                                                        run_a: 0u64,
-                                                                                        min_count: 0u64,
-                                                                                        a_bits0: 0u64,
-                                                                                        a_bits1: 0u64,
-                                                                                        b_bits0: 0u64,
-                                                                                        b_bits1: 0u64
-                                                                                    }
-                                                                            };
-                                                                            let motif_plan: |motif|::MotifFilterPlan = match dfa_ok && so_filter.has_motif
-                                                                                    && shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT
-                                                                                    && !need_span_worker && !shared.config.invert_match && !shared.config.null_delimited {
-                                                                                true ->
-                                                                                    |literal|::prepare_motif_filter_plan(
-                                                                                        so_filter.run_a,
-                                                                                        so_filter.min_count,
-                                                                                        so_filter.min_match_len,
-                                                                                        so_filter.a_bits0,
-                                                                                        so_filter.a_bits1,
-                                                                                        so_filter.b_bits0,
-                                                                                        so_filter.b_bits1
-                                                                                    ),
-                                                                                false -> |literal|::empty_motif_filter_plan()
-                                                                            };
-                                                                            mutable motif_candidates: [|motif|::CandidateSpan; 128];
-                                                                            blocks? process_slices(
-                                                                                @mutable handle,
-                                                                                shared,
-                                                                                read_slice,
-                                                                                format_slice,
-                                                                                delim,
-                                                                                @delimiter_vec,
-                                                                                dfa_ok,
-                                                                                @mutable scratch_slice[0u64],
-                                                                                @motif_plan,
-                                                                                @mutable motif_candidates[..],
-                                                                                @mutable writer,
-                                                                                out_slice,
-                                                                                @mutable state,
-                                                                                first,
-                                                                                drain,
-                                                                                initial_line
-                                                                            );
-                                                                        },
-                                                                        false -> {}
-                                                                    };
-                                                                    |pages|::release_plain::<|rtypes|::RegexScratch>(move scratch_buf);
-                                                                }
-                                                            }
-                                                        }
-                                                    };
-                                                }
-                                            };
-                                            match worker_id != 0u64 {
-                                                true -> {
-                                                    blocks? |fast_io|::PlatformFastIo::fast_close_file(handle);
-                                                },
-                                                false -> {}
-                                            };
-                                        }
-                                    };
-                                    match !shared.use_output_buffer {
-                                        true -> {
-                                            shared.worker_lines_matched[worker_id].store(state.lines_matched, Publish);
-                                            shared.worker_matches_found[worker_id].store(state.matches_found, Publish);
+                                            mutable motif_candidates: [|motif|::CandidateSpan; 128];
+                                            blocks? process_slices(
+                                                @mutable handle,
+                                                shared,
+                                                read_slice,
+                                                format_slice,
+                                                delim,
+                                                @delimiter_vec,
+                                                dfa_ok,
+                                                @mutable scratch_slice[0u64],
+                                                @motif_plan,
+                                                @mutable motif_candidates[..],
+                                                @mutable writer,
+                                                out_slice,
+                                                @mutable state,
+                                                first,
+                                                drain,
+                                                initial_line
+                                            );
                                         },
                                         false -> {}
                                     };
-                                    match state.matched_any {
-                                        true -> {
-                                            shared.had_match.store(1u64, Publish);
-                                        },
-                                        false -> {}
-                                    };
-                                    |pages|::release_plain::<u8>(move format_buf);
-                                    |pages|::release_plain::<u8>(move out_buf);
-                                    |pages|::release_plain::<u8>(move read_buf);
+                                    |pages|::release_plain::<|rtypes|::RegexScratch>(move scratch_buf);
                                 }
-                            };
+                            }
                         }
                     };
                 }
             };
+            match worker_id != 0u64 {
+                true -> {
+                    blocks? |fast_io|::PlatformFastIo::fast_close_file(handle);
+                },
+                false -> {}
+            };
         }
+    };
+    match !shared.use_output_buffer {
+        true -> {
+            shared.worker_lines_matched[worker_id].store(state.lines_matched, Publish);
+            shared.worker_matches_found[worker_id].store(state.matches_found, Publish);
+        },
+        false -> {}
+    };
+    match state.matched_any {
+        true -> {
+            shared.had_match.store(1u64, Publish);
+        },
+        false -> {}
     };
 
     // A deferred slice never signals completion. After joining, the
@@ -629,8 +590,16 @@ machine run_chunk_worker(
             _ -> {
                 // After the first partial request both the file position and
                 // destination of each ordinary read are page aligned.
-                let misalignment: u64 = (state.chunk_start +% carry) & (|pftypes|::CHUNK_READ_CAP - 1u64);
-                let space: u64 = |pftypes|::min_u64(read_buf.length - read_start, |pftypes|::CHUNK_READ_CAP - misalignment);
+                // When carrying a very long partial record (>= 256 KiB), widen
+                // the read window to 1 MiB to cut pread syscalls on minified files.
+                let read_window: u64 = match carry >= |pftypes|::CHUNK_READ_CAP {
+                    true -> 0x0010_0000u64,
+                    false -> {
+                        let misalignment: u64 = (state.chunk_start +% carry) & (|pftypes|::CHUNK_READ_CAP - 1u64);
+                        |pftypes|::CHUNK_READ_CAP - misalignment
+                    }
+                };
+                let space: u64 = |pftypes|::min_u64(read_buf.length - read_start, read_window);
                 let want: u64 = |pftypes|::min_u64(remaining, space);
                 let read_end: u64 = read_start + want;
                 match read_start <= read_end && read_end <= read_buf.length {
@@ -762,15 +731,23 @@ machine run_chunk_worker(
         terminates by remaining
         reaches none
     {
-        match remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length {
-            false -> {},
-            true -> {
+        let can_vec32: bool8 = destination_offset <= source_offset && remaining >= 32u64 && buffer.length >= 32u64 && source_offset <= buffer.length - 32u64
+            && destination_offset <= buffer.length - 32u64;
+        let can_byte: bool8 = !can_vec32 && remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length;
+        match {
+            can_vec32 -> {
+                let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(buffer, source_offset);
+                |u8x32|::store_slice(buffer, destination_offset, @chunk);
+            },
+            can_byte -> {
                 buffer[destination_offset] = buffer[source_offset];
-            }
+            },
+            _ -> {}
         };
-        transition remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length {
-            true -> shift_left(buffer, source_offset + 1u64, destination_offset + 1u64, remaining - 1u64),
-            false -> {}
+        transition {
+            can_vec32 -> shift_left(buffer, source_offset + 32u64, destination_offset + 32u64, remaining - 32u64),
+            can_byte -> shift_left(buffer, source_offset + 1u64, destination_offset + 1u64, remaining - 1u64),
+            _ -> {}
         }
     }
 
@@ -1041,6 +1018,42 @@ machine run_chunk_worker(
     }
 }
 
+machine run_chunk_worker(
+    shared: @|pftypes|::ChunkShared,
+    worker_id: u64,
+    probe_handle: |fast_io|::FastFileHandle,
+    drain: bool8
+)
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    match worker_id >= shared.worker_count || worker_id >= 64u64 {
+        true -> {},
+        false -> {
+            match |pages|::allocate_zeroed::<ChunkWorkerBuffers>(1u64) {
+                |pages|::ZeroedAllocation::<ChunkWorkerBuffers>::Failed -> {
+                    shared.had_error.store(1u64, Publish);
+                },
+                |pages|::ZeroedAllocation::<ChunkWorkerBuffers>::Ready { storage as combined_page } -> {
+                    mutable combined_buf: |pages|::PageBuffer<ChunkWorkerBuffers> = move combined_page;
+                    let combined_slice: @mutable [ChunkWorkerBuffers] = |pages|::as_mut_slice::<ChunkWorkerBuffers>(@mutable combined_buf);
+                    match combined_slice.length > 0u64 {
+                        false -> {
+                            shared.had_error.store(1u64, Publish);
+                        },
+                        true -> {
+                            blocks? run_chunk_worker_with_buffers(shared, worker_id, probe_handle, drain, @mutable combined_slice[0u64]);
+                        }
+                    };
+                    |pages|::release_plain::<ChunkWorkerBuffers>(move combined_buf);
+                }
+            };
+        }
+    };
+}
+
 public machine run_parallel_single_file(
     path: @[u8],
     file_handle: |fast_io|::FastFileHandle,
@@ -1105,10 +1118,16 @@ public machine run_parallel_single_file(
                                             |pftypes|::ChunkOutcome { handled: true, had_match: false, had_error: false }
                                         },
                                         _ -> {
-                                            let target: u64 = match file_size >= 0x0400_0000u64 && workers > 1u64 {
-                                                true -> |pftypes|::CHUNK_MAX_WORKERS,
-                                                false -> |pftypes|::min_u64(file_size / |pftypes|::CHUNK_SLICE_TARGET, |pftypes|::CHUNK_MAX_WORKERS)
+                                            let by_size: u64 = file_size / |pftypes|::CHUNK_SLICE_TARGET;
+                                            let by_workers: u64 = match file_size < 0x1000_0000u64 {
+                                                true -> workers *| 2u64,
+                                                false -> workers *| 4u64
                                             };
+                                            let target_raw: u64 = match by_size > by_workers {
+                                                true -> by_size,
+                                                false -> by_workers
+                                            };
+                                            let target: u64 = |pftypes|::min_u64(target_raw, |pftypes|::CHUNK_MAX_WORKERS);
                                             let slice_count: u64 = match target > workers {
                                                 true -> target,
                                                 false -> workers
@@ -1328,11 +1347,10 @@ public machine run_parallel_single_file(
                             },
                             false -> (file_size / slice_count) *| next_slice_idx
                         };
-                        let base_next: u64 = match raw_next > start {
-                            true -> raw_next,
-                            false -> start
-                        };
-                        blocks? snap_to_next_line(handle, probe_buf, base_next, file_size, delim)
+                        match raw_next <= start || start >= file_size {
+                            true -> start,
+                            false -> blocks? snap_to_next_line(handle, probe_buf, raw_next, file_size, delim)
+                        }
                     }
                 };
                 let end_offset: u64 = match next_start <= file_size && next_start >= start {

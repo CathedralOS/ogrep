@@ -3151,15 +3151,23 @@ public machine shift_left_bytes(
     terminates by remaining
     reaches none
 {
-    match remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length {
-        false -> {},
-        true -> {
+    let can_vec32: bool8 = destination_offset <= source_offset && remaining >= 32u64 && buffer.length >= 32u64 && source_offset <= buffer.length - 32u64
+        && destination_offset <= buffer.length - 32u64;
+    let can_byte: bool8 = !can_vec32 && remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length;
+    match {
+        can_vec32 -> {
+            let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(buffer, source_offset);
+            |u8x32|::store_slice(buffer, destination_offset, @chunk);
+        },
+        can_byte -> {
             buffer[destination_offset] = buffer[source_offset];
-        }
+        },
+        _ -> {}
     };
-    transition remaining > 0u64 && source_offset < buffer.length && destination_offset < buffer.length {
-        false -> {},
-        true -> shift_left_bytes(buffer, source_offset + 1u64, destination_offset + 1u64, remaining - 1u64)
+    transition {
+        can_vec32 -> shift_left_bytes(buffer, source_offset + 32u64, destination_offset + 32u64, remaining - 32u64),
+        can_byte -> shift_left_bytes(buffer, source_offset + 1u64, destination_offset + 1u64, remaining - 1u64),
+        _ -> {}
     }
 }
 

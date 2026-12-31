@@ -10,7 +10,8 @@ use {omega}/language/core/numeric/integer.omg;
 
 public const TEDDY_MAX_PATTERNS: u64 = 256u64;
 public const TEDDY_PATTERN_BYTES_CAP: u64 = 0x4000u64; // 16 KiB packed pattern storage.
-public const TEDDY_BUCKET_CAP: u64 = 32u64; // 8 buckets * 32 patterns = 256 max patterns.
+public const TEDDY_BUCKET_CAP: u64 = 32u64; // Slim mode: 8 buckets * 32 patterns = 256 max patterns.
+public const TEDDY_FAT_BUCKET_CAP: u64 = 16u64; // Fat mode: 16 buckets * 16 patterns = 256 max patterns.
 
 public data TeddyHit [copy] {
     found: bool8; // False iff no pattern matched at or after start_offset (other fields are 0).
@@ -26,6 +27,7 @@ public data TeddySearcher [copy] {
     line_anchored: bool8; // True when matches are restricted to offset == 0 or preceded by delimiter.
     delimiter: u8; // Record delimiter byte for line_anchored mode (typically '\n' or '\0').
     use_full_3stream: bool8; // True when fingerprint_len == 3 and (pattern_count > 8 || pair_score >= 900_000).
+    use_fat: bool8; // True when 16-bucket Fat Teddy is active (!line_anchored && pattern_count > 16 && fingerprint_len >= 2).
     pattern_count: u64; // Number of packed patterns (2..=256 when valid).
     min_len: u64; // Shortest pattern length (>= 1 when valid); caps the candidate scan limit.
     fingerprint_len: u64; // Active fingerprint streams: min(min_len, 3), so 1, 2, or 3.
@@ -33,14 +35,15 @@ public data TeddySearcher [copy] {
     gap1: u64; // Second rarest column offset (< min_len); distinct from gap0 when fingerprint_len >= 2.
     gap2: u64; // Third rarest column offset (< min_len); distinct from gap0/gap1 when fingerprint_len == 3.
 
-    // Packed pattern bytes and 8-bucket verification tables.
+    // Packed pattern bytes and bucket verification tables (8x32 in Slim mode, 16x16 in Fat mode).
     pattern_bytes: [u8; 16384]; // Contiguous packed pattern storage indexed by pattern_starts[i]..+pattern_lengths[i].
     pattern_starts: [u64; 256]; // Start offset of pattern i inside pattern_bytes.
     pattern_lengths: [u64; 256]; // Non-zero byte length of pattern i.
-    bucket_counts: [u64; 8]; // Number of patterns assigned to bucket b (0..=32).
-    bucket_patterns: [u8; 256]; // Flat 8x32 table: bucket b owns slots [b*32 .. b*32 + bucket_counts[b]) in ascending pattern_index order.
+    bucket_counts: [u64; 16]; // Number of patterns assigned to bucket b (0..=32 in Slim 0..7; 0..=16 in Fat 0..15).
+    bucket_patterns: [u8; 256]; // Flat 8x32 (Slim) or 16x16 (Fat) table in ascending pattern_index order.
 
-    // 32-byte nibble lookup tables for columns gap0, gap1, gap2 (16-byte table duplicated in low/high halves).
+    // 32-byte nibble lookup tables for columns gap0, gap1, gap2.
+    // Slim mode duplicates buckets 0..7 in both 16-byte halves; Fat mode puts buckets 0..7 in low half and 8..15 in high half.
     lo_mask: [|simd|::Lanes<u8, 32>; 3];
     hi_mask: [|simd|::Lanes<u8, 32>; 3];
     nibble_mask: |simd|::Lanes<u8, 32>;
@@ -368,41 +371,57 @@ machine copy_pattern_bytes(
 machine add_byte_to_nibble_masks(
     searcher: @mutable TeddySearcher,
     fingerprint_position: u64,
-    bucket_bit: u8,
-    byte_value: u8
+    bucket_index: u64,
+    byte_value: u8,
+    use_fat: bool8
 )
-    requires fingerprint_position < 3u64
+    requires fingerprint_position < 3u64 && bucket_index < 16u64
     reaches none
 {
     let low_nibble: u64 = (byte_value & 15u8) as u64;
     let high_nibble: u64 = (byte_value >> 4u8) as u64;
-    searcher.lo_mask[fingerprint_position].values[low_nibble] = searcher.lo_mask[fingerprint_position].values[low_nibble] | bucket_bit;
-    searcher.lo_mask[fingerprint_position].values[low_nibble + 16u64] = searcher.lo_mask[fingerprint_position].values[low_nibble + 16u64] | bucket_bit;
-    searcher.hi_mask[fingerprint_position].values[high_nibble] = searcher.hi_mask[fingerprint_position].values[high_nibble] | bucket_bit;
-    searcher.hi_mask[fingerprint_position].values[high_nibble + 16u64] = searcher.hi_mask[fingerprint_position].values[high_nibble + 16u64] | bucket_bit;
+    match use_fat {
+        false -> {
+            let bucket_bit: u8 = 1u8 << ((bucket_index & 7u64) as u8);
+            searcher.lo_mask[fingerprint_position].values[low_nibble] = searcher.lo_mask[fingerprint_position].values[low_nibble] | bucket_bit;
+            searcher.lo_mask[fingerprint_position].values[low_nibble + 16u64] = searcher.lo_mask[fingerprint_position].values[low_nibble + 16u64] | bucket_bit;
+            searcher.hi_mask[fingerprint_position].values[high_nibble] = searcher.hi_mask[fingerprint_position].values[high_nibble] | bucket_bit;
+            searcher.hi_mask[fingerprint_position].values[high_nibble + 16u64] = searcher.hi_mask[fingerprint_position].values[high_nibble + 16u64] | bucket_bit;
+        },
+        true -> {
+            let bucket_bit: u8 = 1u8 << ((bucket_index & 7u64) as u8);
+            let lane_offset: u64 = match bucket_index >= 8u64 {
+                true -> 16u64,
+                false -> 0u64
+            };
+            searcher.lo_mask[fingerprint_position].values[low_nibble + lane_offset] = searcher.lo_mask[fingerprint_position].values[low_nibble + lane_offset] | bucket_bit;
+            searcher.hi_mask[fingerprint_position].values[high_nibble + lane_offset] = searcher.hi_mask[fingerprint_position].values[high_nibble + lane_offset] | bucket_bit;
+        }
+    };
 }
 
 machine add_folded_byte_to_nibble_masks(
     searcher: @mutable TeddySearcher,
     fingerprint_position: u64,
-    bucket_bit: u8,
+    bucket_index: u64,
     byte_value: u8,
-    case_insensitive: bool8
+    case_insensitive: bool8,
+    use_fat: bool8
 )
-    requires fingerprint_position < 3u64
+    requires fingerprint_position < 3u64 && bucket_index < 16u64
     reaches none
 {
     let lowered: u8 = |literal|::ascii_to_lower(byte_value);
     let add_both_cases: bool8 = case_insensitive && lowered >= 97u8 && lowered <= 122u8;
     match add_both_cases {
         true -> {
-            add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_bit, lowered);
+            add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_index, lowered, use_fat);
         },
         false -> {}
     };
     transition add_both_cases {
-        true -> add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_bit, lowered ^ 32u8),
-        false -> add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_bit, byte_value)
+        true -> add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_index, lowered ^ 32u8, use_fat),
+        false -> add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_index, byte_value, use_fat)
     }
 }
 
@@ -439,17 +458,7 @@ machine pack_patterns(
                     copy_pattern_bytes(pattern_bytes, source_start, @mutable searcher.pattern_bytes, write_offset, pattern_length, 0u64);
                     searcher.pattern_starts[pattern_index] = write_offset;
                     searcher.pattern_lengths[pattern_index] = pattern_length;
-
-                    let bucket_index: u64 = pattern_index & 7u64;
-                    let slot_index: u64 = searcher.bucket_counts[bucket_index];
-                    match slot_index < TEDDY_BUCKET_CAP {
-                        true -> {
-                            searcher.bucket_patterns[bucket_index * TEDDY_BUCKET_CAP + slot_index] = pattern_index as u8;
-                            searcher.bucket_counts[bucket_index] = slot_index + 1u64;
-                            true
-                        },
-                        false -> false
-                    }
+                    true
                 }
             }
         }
@@ -470,11 +479,58 @@ machine pack_patterns(
     }
 }
 
+machine populate_buckets(
+    searcher: @mutable TeddySearcher,
+    count: u64,
+    pattern_index: u64,
+    use_fat: bool8
+)
+    requires count <= TEDDY_MAX_PATTERNS
+    requires pattern_index <= count
+    reaches none
+    terminates by count - pattern_index
+{
+    match pattern_index < count {
+        true -> {
+            match use_fat {
+                true -> {
+                    let bucket_index: u64 = pattern_index & 15u64;
+                    let slot_index: u64 = searcher.bucket_counts[bucket_index];
+                    match slot_index < TEDDY_FAT_BUCKET_CAP {
+                        true -> {
+                            searcher.bucket_patterns[bucket_index * TEDDY_FAT_BUCKET_CAP + slot_index] = pattern_index as u8;
+                            searcher.bucket_counts[bucket_index] = slot_index + 1u64;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    let bucket_index: u64 = pattern_index & 7u64;
+                    let slot_index: u64 = searcher.bucket_counts[bucket_index];
+                    match slot_index < TEDDY_BUCKET_CAP {
+                        true -> {
+                            searcher.bucket_patterns[bucket_index * TEDDY_BUCKET_CAP + slot_index] = pattern_index as u8;
+                            searcher.bucket_counts[bucket_index] = slot_index + 1u64;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    transition pattern_index < count {
+        true -> populate_buckets(searcher, count, pattern_index + 1u64, use_fat),
+        false -> {}
+    }
+}
+
 machine populate_nibble_masks(
     searcher: @mutable TeddySearcher,
     count: u64,
     pattern_index: u64,
-    case_insensitive: bool8
+    case_insensitive: bool8,
+    use_fat: bool8
 )
     requires count <= TEDDY_MAX_PATTERNS
     requires pattern_index <= count
@@ -483,8 +539,10 @@ machine populate_nibble_masks(
 {
     let step_valid: bool8 = match pattern_index < count {
         true -> {
-            let bucket_index: u64 = pattern_index & 7u64;
-            let bucket_bit: u8 = 1u8 << (bucket_index as u8);
+            let bucket_index: u64 = match use_fat {
+                true -> pattern_index & 15u64,
+                false -> pattern_index & 7u64
+            };
             let pattern_start: u64 = searcher.pattern_starts[pattern_index];
             let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
             let gap_first: u64 = searcher.gap0;
@@ -495,18 +553,18 @@ machine populate_nibble_masks(
                     && gap_first < pattern_length {
                 true -> {
                     let byte_first: u8 = searcher.pattern_bytes[pattern_start + gap_first];
-                    add_folded_byte_to_nibble_masks(searcher, 0u64, bucket_bit, byte_first, case_insensitive);
+                    add_folded_byte_to_nibble_masks(searcher, 0u64, bucket_index, byte_first, case_insensitive, use_fat);
                     match fingerprint_length >= 2u64 && gap_second < pattern_length {
                         true -> {
                             let byte_second: u8 = searcher.pattern_bytes[pattern_start + gap_second];
-                            add_folded_byte_to_nibble_masks(searcher, 1u64, bucket_bit, byte_second, case_insensitive);
+                            add_folded_byte_to_nibble_masks(searcher, 1u64, bucket_index, byte_second, case_insensitive, use_fat);
                         },
                         false -> {}
                     };
                     match fingerprint_length >= 3u64 && gap_third < pattern_length {
                         true -> {
                             let byte_third: u8 = searcher.pattern_bytes[pattern_start + gap_third];
-                            add_folded_byte_to_nibble_masks(searcher, 2u64, bucket_bit, byte_third, case_insensitive);
+                            add_folded_byte_to_nibble_masks(searcher, 2u64, bucket_index, byte_third, case_insensitive, use_fat);
                         },
                         false -> {}
                     };
@@ -518,7 +576,7 @@ machine populate_nibble_masks(
         false -> false
     };
     transition pattern_index < count && step_valid {
-        true -> populate_nibble_masks(searcher, count, pattern_index + 1u64, case_insensitive),
+        true -> populate_nibble_masks(searcher, count, pattern_index + 1u64, case_insensitive, use_fat),
         false -> {}
     }
 }
@@ -602,7 +660,10 @@ public machine prepare_teddy_anchored(
                             searcher.use_full_3stream = false;
                         }
                     };
-                    populate_nibble_masks(@mutable searcher, count, 0u64, case_insensitive);
+                    let use_fat: bool8 = !line_anchored && count > 16u64 && searcher.fingerprint_len >= 2u64;
+                    searcher.use_fat = use_fat;
+                    populate_buckets(@mutable searcher, count, 0u64, use_fat);
+                    populate_nibble_masks(@mutable searcher, count, 0u64, case_insensitive, use_fat);
                     searcher.nibble_mask = |u8x32|::splat(15u8);
                     searcher.zero_vec = |u8x32|::splat(0u8);
                     searcher.delim_vec = |u8x32|::splat(delimiter);
@@ -754,6 +815,115 @@ public machine verify_buckets(
     }
 }
 
+public machine candidate_buckets_fat_at(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    offset: u64
+) -> u32
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires offset < haystack.length && searcher.min_len <= haystack.length - offset
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    reaches none
+{
+    let byte_first: u8 = haystack[offset + searcher.gap0];
+    let lo_nib0: u64 = (byte_first & 0x0Fu8) as u64;
+    let hi_nib0: u64 = (byte_first >> 4u8) as u64;
+    let low_mask0: u8 = searcher.lo_mask[0u64].values[lo_nib0] & searcher.hi_mask[0u64].values[hi_nib0];
+    let high_mask0: u8 = searcher.lo_mask[0u64].values[16u64 + lo_nib0] & searcher.hi_mask[0u64].values[16u64 + hi_nib0];
+    let mask_first: u32 = (low_mask0 as u32) | ((high_mask0 as u32) << 8u32);
+    let bucket_mask: u32 = match mask_first == 0u32 || searcher.fingerprint_len == 1u64 {
+        true -> mask_first,
+        false -> {
+            let byte_second: u8 = haystack[offset + searcher.gap1];
+            let lo_nib1: u64 = (byte_second & 0x0Fu8) as u64;
+            let hi_nib1: u64 = (byte_second >> 4u8) as u64;
+            let low_mask1: u8 = searcher.lo_mask[1u64].values[lo_nib1] & searcher.hi_mask[1u64].values[hi_nib1];
+            let high_mask1: u8 = searcher.lo_mask[1u64].values[16u64 + lo_nib1] & searcher.hi_mask[1u64].values[16u64 + hi_nib1];
+            let mask_second: u32 = mask_first & ((low_mask1 as u32) | ((high_mask1 as u32) << 8u32));
+            match mask_second == 0u32 || searcher.fingerprint_len == 2u64 {
+                true -> mask_second,
+                false -> {
+                    let byte_third: u8 = haystack[offset + searcher.gap2];
+                    let lo_nib2: u64 = (byte_third & 0x0Fu8) as u64;
+                    let hi_nib2: u64 = (byte_third >> 4u8) as u64;
+                    let low_mask2: u8 = searcher.lo_mask[2u64].values[lo_nib2] & searcher.hi_mask[2u64].values[hi_nib2];
+                    let high_mask2: u8 = searcher.lo_mask[2u64].values[16u64 + lo_nib2] & searcher.hi_mask[2u64].values[16u64 + hi_nib2];
+                    mask_second & ((low_mask2 as u32) | ((high_mask2 as u32) << 8u32))
+                }
+            }
+        }
+    };
+    bucket_mask
+}
+
+public machine verify_bucket_slots_fat(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    offset: u64,
+    bucket_index: u64,
+    slot_count: u64,
+    slot_index: u64,
+    best_pattern_index: u64
+) -> u64
+    requires bucket_index < 16u64 && slot_count <= TEDDY_FAT_BUCKET_CAP && slot_index <= slot_count
+    reaches none
+    terminates by slot_count - slot_index
+{
+    let pattern_index: u64 = match slot_index < slot_count {
+        true -> searcher.bucket_patterns[bucket_index * TEDDY_FAT_BUCKET_CAP + slot_index] as u64,
+        false -> best_pattern_index
+    };
+    let matched: bool8 = match slot_index < slot_count && pattern_index < best_pattern_index {
+        true -> pattern_matches_at(haystack, searcher, offset, pattern_index),
+        false -> false
+    };
+    transition {
+        slot_index == slot_count -> best_pattern_index,
+        pattern_index >= best_pattern_index -> best_pattern_index,
+        matched -> pattern_index,
+        _ -> verify_bucket_slots_fat(haystack, searcher, offset, bucket_index, slot_count, slot_index + 1u64, best_pattern_index)
+    }
+}
+
+public machine verify_buckets_fat(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    offset: u64,
+    remaining_buckets: u32,
+    best_pattern_index: u64
+) -> u64
+    reaches none
+    terminates by remaining_buckets
+{
+    let bucket_index: u64 = match remaining_buckets != 0u32 {
+        true -> |integer|::trailing_zeros_u32(remaining_buckets) as u64,
+        false -> 16u64
+    };
+    let next_buckets: u32 = match remaining_buckets != 0u32 {
+        true -> remaining_buckets & (remaining_buckets - 1u32),
+        false -> 0u32
+    };
+    // Patterns in Fat bucket B satisfy pattern_index >= B, so once
+    // bucket_index >= best_pattern_index no later bucket can improve it.
+    let updated_best: u64 = match remaining_buckets != 0u32 && bucket_index < 16u64 && bucket_index < best_pattern_index {
+        true -> {
+            let raw_count: u64 = searcher.bucket_counts[bucket_index];
+            let slot_count: u64 = match raw_count <= TEDDY_FAT_BUCKET_CAP {
+                true -> raw_count,
+                false -> TEDDY_FAT_BUCKET_CAP
+            };
+            verify_bucket_slots_fat(haystack, searcher, offset, bucket_index, slot_count, 0u64, best_pattern_index)
+        },
+        false -> best_pattern_index
+    };
+    transition {
+        remaining_buckets == 0u32 -> best_pattern_index,
+        bucket_index >= 16u64 || bucket_index >= best_pattern_index -> best_pattern_index,
+        next_buckets < remaining_buckets -> verify_buckets_fat(haystack, searcher, offset, next_buckets, updated_best),
+        _ -> updated_best
+    }
+}
+
 public machine verify_at_offset(
     haystack: @[u8],
     searcher: @TeddySearcher,
@@ -765,39 +935,59 @@ public machine verify_at_offset(
     reaches none
 {
     let anchor_ok: bool8 = !searcher.line_anchored || offset == 0u64 || haystack[offset - 1u64] == searcher.delimiter;
-    let bucket_mask: u8 = match anchor_ok {
-        true -> candidate_buckets_at(haystack, searcher, offset),
-        false -> 0u8
-    };
     let hit_result: TeddyHit = match {
-        bucket_mask == 0u8 -> teddy_miss(),
-        searcher.pattern_count <= 8u64 && (bucket_mask & (bucket_mask - 1u8)) == 0u8 -> {
-            let single_pattern: u64 = |integer|::trailing_zeros_u32(bucket_mask as u32) as u64;
-            match single_pattern < searcher.pattern_count && single_pattern < TEDDY_MAX_PATTERNS && pattern_matches_at(
-                    haystack,
-                    searcher,
-                    offset,
-                    single_pattern
-                ) {
-                true -> TeddyHit {
-                        found: true,
-                        offset: offset,
-                        pattern_index: single_pattern,
-                        match_len: searcher.pattern_lengths[single_pattern]
-                    },
-                false -> teddy_miss()
+        !anchor_ok -> teddy_miss(),
+        searcher.use_fat -> {
+            let fat_mask: u32 = candidate_buckets_fat_at(haystack, searcher, offset);
+            match fat_mask == 0u32 {
+                true -> teddy_miss(),
+                false -> {
+                    let best_pattern_index: u64 = verify_buckets_fat(haystack, searcher, offset, fat_mask, TEDDY_MAX_PATTERNS);
+                    match best_pattern_index < searcher.pattern_count && best_pattern_index < TEDDY_MAX_PATTERNS {
+                        true -> TeddyHit {
+                                found: true,
+                                offset: offset,
+                                pattern_index: best_pattern_index,
+                                match_len: searcher.pattern_lengths[best_pattern_index]
+                            },
+                        false -> teddy_miss()
+                    }
+                }
             }
         },
         _ -> {
-            let best_pattern_index: u64 = verify_buckets(haystack, searcher, offset, bucket_mask as u32, TEDDY_MAX_PATTERNS);
-            match best_pattern_index < searcher.pattern_count && best_pattern_index < TEDDY_MAX_PATTERNS {
-                true -> TeddyHit {
-                        found: true,
-                        offset: offset,
-                        pattern_index: best_pattern_index,
-                        match_len: searcher.pattern_lengths[best_pattern_index]
-                    },
-                false -> teddy_miss()
+            let bucket_mask: u8 = candidate_buckets_at(haystack, searcher, offset);
+            match {
+                bucket_mask == 0u8 -> teddy_miss(),
+                searcher.pattern_count <= 8u64 && (bucket_mask & (bucket_mask - 1u8)) == 0u8 -> {
+                    let single_pattern: u64 = |integer|::trailing_zeros_u32(bucket_mask as u32) as u64;
+                    match single_pattern < searcher.pattern_count && single_pattern < TEDDY_MAX_PATTERNS && pattern_matches_at(
+                            haystack,
+                            searcher,
+                            offset,
+                            single_pattern
+                        ) {
+                        true -> TeddyHit {
+                                found: true,
+                                offset: offset,
+                                pattern_index: single_pattern,
+                                match_len: searcher.pattern_lengths[single_pattern]
+                            },
+                        false -> teddy_miss()
+                    }
+                },
+                _ -> {
+                    let best_pattern_index: u64 = verify_buckets(haystack, searcher, offset, bucket_mask as u32, TEDDY_MAX_PATTERNS);
+                    match best_pattern_index < searcher.pattern_count && best_pattern_index < TEDDY_MAX_PATTERNS {
+                        true -> TeddyHit {
+                                found: true,
+                                offset: offset,
+                                pattern_index: best_pattern_index,
+                                match_len: searcher.pattern_lengths[best_pattern_index]
+                            },
+                        false -> teddy_miss()
+                    }
+                }
             }
         }
     };
