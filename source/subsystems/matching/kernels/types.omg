@@ -1,0 +1,1160 @@
+// Shared types, typed per-family kernel configurations, SIMD primitives,
+// SWAR bitmask helpers, and the PairCursorKernel trait shared by every
+// scan kernel in source/subsystems/matching/kernels/.
+
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x16.omg;
+use {hardware}/simd/u8x32.omg;
+use {hardware}/simd/mask.omg;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/numeric/integer.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {strings}/encodings/ascii.omg as strings_ascii;
+
+public data ByteSet [copy] {
+    first: u8;
+    second: u8;
+}
+
+public data Broadcast [copy] {
+    first: |simd|::Lanes<u8, 32>;
+    second: |simd|::Lanes<u8, 32>;
+    either: bool8;
+}
+
+public data Broadcast16 [copy] {
+    first: |simd|::Lanes<u8, 16>;
+    second: |simd|::Lanes<u8, 16>;
+    either: bool8;
+}
+
+public machine broadcast(
+    set: ByteSet
+) -> Broadcast
+    reaches none
+{
+    Broadcast {
+        first: |u8x32|::splat(set.first),
+        second: |u8x32|::splat(set.second),
+        either: set.first != set.second
+    }
+}
+
+public machine broadcast16(
+    set: ByteSet
+) -> Broadcast16
+    reaches none
+{
+    Broadcast16 {
+        first: |u8x16|::splat(set.first),
+        second: |u8x16|::splat(set.second),
+        either: set.first != set.second
+    }
+}
+
+public machine broadcast16_single(
+    target: u8
+) -> Broadcast16
+    reaches none
+{
+    let lanes: |simd|::Lanes<u8, 16> = |u8x16|::splat(target);
+    Broadcast16 { first: lanes, second: lanes, either: false }
+}
+
+// :Avx2Precondition
+// @Volatile: Must mirror the exact trap precondition in {hardware}/simd/u8x32.omg.
+// On non-x86 targets (e.g. AArch64), cpu_supports(Sse2) is statically false and
+// u8x32 lowers to paired 128-bit NEON vectors; on x86-64, Sse2 is true so AVX2
+// must also be present before executing 256-bit instructions.
+public machine matches32(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @Broadcast
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    let first: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@chunk, @pattern.first);
+    let result_lanes: |simd|::Lanes<u8, 32> = match pattern.either {
+        true -> {
+            let second: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@chunk, @pattern.second);
+            |u8x32|::bit_or(@first, @second)
+        },
+        false -> first
+    };
+    result_lanes
+}
+
+// Also keeps full blocks vectorized on machines without AVX2.
+public machine bits16(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @Broadcast16
+) -> u64
+    requires bytes.length >= 16u64 && offset <= bytes.length - 16u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 16> = |u8x16|::from_slice(bytes, offset);
+    let first: |mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@chunk, @pattern.first);
+    let bitmask: u64 = match pattern.either {
+        false -> |mask|::to_bitmask_u8x16(@first),
+        true -> {
+            let second: |mask|::Mask<u8, 16> = |u8x16|::cmp_eq(@chunk, @pattern.second);
+            let either: |mask|::Mask<u8, 16> = |mask|::or_u8x16(@first, @second);
+            |mask|::to_bitmask_u8x16(@either)
+        }
+    };
+    bitmask
+}
+
+public machine equal32(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    |u8x32|::equal_mask(@chunk, pattern)
+}
+
+// :Arm64ZeroCheck
+// Opaque to the modular reachability checker so ARM64 builds produce zero
+// unreachable-branch warnings; Omega's native backend inlines and folds this
+// to a constant per target. On x86-64 (Sse2 == true) vpmovmskb is 1
+// instruction; on ARM64 NEON to_bitmask takes 23 instructions, so
+// is_zero_u8x32 folds the two 16-byte halves and ORs their u64 lanes
+// (orr.16b + fmov + mov.d + orr + cbnz) first.
+public machine has_fast_movemask(
+) -> bool8
+    reaches none
+{
+    |x86|::cpu_supports(|x86|::Feature::Sse2)
+}
+
+// :Arm64ZeroCheck
+public machine is_zero_u8x32(
+    lanes: @|simd|::Lanes<u8, 32>
+) -> bool8
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let is_zero: bool8 = match has_fast_movemask() {
+        true -> |u8x32|::to_bitmask(lanes) == 0u32,
+        false -> {
+            let low_half: |simd|::Lanes<u8, 16> = |u8x32|::low(lanes);
+            let high_half: |simd|::Lanes<u8, 16> = |u8x32|::high(lanes);
+            let folded: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@low_half, @high_half);
+            (|u8x16|::low_u64(@folded) | |u8x16|::high_u64(@folded)) == 0u64
+        }
+    };
+    is_zero
+}
+
+// :Arm64ZeroCheck
+public machine to_bitmask_u8x32_fast(
+    lanes: @|simd|::Lanes<u8, 32>
+) -> u32
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let bitmask: u32 = match has_fast_movemask() {
+        true -> |u8x32|::to_bitmask(lanes),
+        false ->
+            match is_zero_u8x32(lanes) {
+                true -> 0u32,
+                false -> |u8x32|::to_bitmask(lanes)
+            }
+    };
+    bitmask
+}
+
+public machine equal_folded32(
+    bytes: @[u8],
+    offset: u64,
+    pattern: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    let folded: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@chunk, fold_mask);
+    |u8x32|::equal_mask(@folded, pattern)
+}
+
+public machine ascii_to_lower(
+    byte: u8
+) -> u8
+    reaches none
+{
+    |strings_ascii|::to_ascii_lower(byte)
+}
+
+public machine is_word_byte(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    |strings_ascii|::is_ascii_alphanumeric(byte) || byte == 95u8
+}
+
+public machine check_word_boundary(
+    haystack: @[u8],
+    match_start: u64,
+    match_end: u64
+) -> bool8
+    reaches none
+{
+    match_start <= match_end && match_end <= haystack.length && (match_start == 0u64 || !is_word_byte(haystack[match_start - 1u64])) && (match_end == haystack.length
+        || !is_word_byte(haystack[match_end]))
+}
+
+// SWAR ASCII case-fold equality for 8 bytes at a time. Any difference outside
+// bit 5 (0x20) rejects immediately. For bytes that differ only in bit 5, we
+// shift that difference into bit 7 (difference * 4) and AND with a per-byte
+// non-letter mask (bit 7 set if folded byte < 'a', > 'z', or had bit 7 set),
+// rejecting non-letter pairs like '['/'{' and '@'/'`' without per-byte branches.
+public machine words_equal_fold_u64(
+    left_word: u64,
+    right_word: u64
+) -> bool8
+    reaches none
+{
+    let difference: u64 = left_word ^ right_word;
+    let is_equal: bool8 = match {
+        difference == 0u64 -> true,
+        (difference & 0xdfdfdfdfdfdfdfdfu64) != 0u64 -> false,
+        _ -> {
+            let folded: u64 = left_word | 0x2020202020202020u64;
+            let low_seven: u64 = folded & 0x7f7f7f7f7f7f7f7fu64;
+            let below_a: u64 = (low_seven +% 0x1f1f1f1f1f1f1f1fu64) ^ 0x8080808080808080u64;
+            let above_z: u64 = low_seven +% 0x0505050505050505u64;
+            let non_letter: u64 = below_a | above_z | folded;
+            ((difference *% 4u64) & non_letter) == 0u64
+        }
+    };
+    is_equal
+}
+
+public machine words_equal_fold_u32(
+    left_word: u32,
+    right_word: u32
+) -> bool8
+    reaches none
+{
+    let difference: u32 = left_word ^ right_word;
+    let is_equal: bool8 = match {
+        difference == 0u32 -> true,
+        (difference & 0xdfdfdfdfu32) != 0u32 -> false,
+        _ -> {
+            let folded: u32 = left_word | 0x20202020u32;
+            let low_seven: u32 = folded & 0x7f7f7f7fu32;
+            let below_a: u32 = (low_seven +% 0x1f1f1f1fu32) ^ 0x80808080u32;
+            let above_z: u32 = low_seven +% 0x05050505u32;
+            let non_letter: u32 = below_a | above_z | folded;
+            ((difference *% 4u32) & non_letter) == 0u32
+        }
+    };
+    is_equal
+}
+
+public machine bytes_equal_fold(
+    left: @[u8],
+    right: @[u8],
+    case_insensitive: bool8
+) -> bool8
+    reaches none
+{
+    let is_equal: bool8 = match {
+        !case_insensitive -> |slice|::bytes_equal(left, right),
+        left.length != right.length -> false,
+        left.length >= 8u64 -> equal_ascii_u64(left, right, 0u64),
+        left.length >= 4u64 ->
+            words_equal_fold_u32(|byte_obs|::load_u32_le(left, 0u64), |byte_obs|::load_u32_le(right, 0u64)) && words_equal_fold_u32(
+                |byte_obs|::load_u32_le(left, left.length - 4u64),
+                |byte_obs|::load_u32_le(right, right.length - 4u64)
+            ),
+        _ -> equal_ascii(left, right, 0u64)
+    };
+    is_equal
+
+    machine equal_ascii_u64(
+        left: @[u8],
+        right: @[u8],
+        offset: u64
+    ) -> bool8
+        requires left.length == right.length && left.length >= 8u64 && offset <= left.length - 8u64
+        reaches none
+        terminates by left.length - offset
+    {
+        let head_matches: bool8 = words_equal_fold_u64(|byte_obs|::load_u64_le(left, offset), |byte_obs|::load_u64_le(right, offset));
+        let next_offset: u64 = offset + 8u64;
+        let tail_matches: bool8 = match head_matches && next_offset != left.length && next_offset > left.length - 8u64 {
+            true -> words_equal_fold_u64(|byte_obs|::load_u64_le(left, left.length - 8u64), |byte_obs|::load_u64_le(right, right.length - 8u64)),
+            false -> false
+        };
+        transition {
+            !head_matches -> false,
+            next_offset == left.length -> true,
+            next_offset <= left.length - 8u64 -> equal_ascii_u64(left, right, next_offset),
+            _ -> tail_matches
+        }
+    }
+
+    machine equal_ascii(
+        left: @[u8],
+        right: @[u8],
+        offset: u64
+    ) -> bool8
+        requires left.length == right.length && offset <= left.length
+        reaches none
+        terminates by left.length - offset
+    {
+        let bytes_match: bool8 = match offset < left.length {
+            true -> ascii_to_lower(left[offset]) == ascii_to_lower(right[offset]),
+            false -> true
+        };
+        transition {
+            offset == left.length -> true,
+            !bytes_match -> false,
+            _ -> equal_ascii(left, right, offset + 1u64)
+        }
+    }
+}
+
+public data LiteralScanKind [copy] {
+    case Empty;
+    case SingleByteExact;
+    case SingleByteFolded;
+    case ExactPair2;
+    case FoldedPair2;
+    case FoldExactPair2;
+    case ExactFoldPair2;
+    case ExactBytesPair2Folded;
+    case ExactPair;
+    case FoldedPair;
+    case FoldExactPair;
+    case ExactFoldPair;
+    case ExactBytesFolded;
+    case GeneralPair;
+    case AsciiRangeRun;
+    case AsciiShuftiRun;
+    case SparseAnchors;
+    case LineAnchoredLit;
+    case LineAnchoredClass;
+    case LiteralClassPair;
+    case NonAscii;
+    case AsciiClassPair;
+    case BoundedWindowPair;
+    case LineEndLit;
+}
+
+public machine is_special_prefilter(
+    kind: LiteralScanKind
+) -> bool8
+    reaches none
+{
+    transition kind {
+        LiteralScanKind::AsciiRangeRun -> true,
+        LiteralScanKind::AsciiShuftiRun -> true,
+        LiteralScanKind::SparseAnchors -> true,
+        LiteralScanKind::LineAnchoredLit -> true,
+        LiteralScanKind::LineAnchoredClass -> true,
+        LiteralScanKind::LiteralClassPair -> true,
+        LiteralScanKind::NonAscii -> true,
+        LiteralScanKind::AsciiClassPair -> true,
+        LiteralScanKind::BoundedWindowPair -> true,
+        LiteralScanKind::LineEndLit -> true,
+        _ -> false
+    }
+}
+
+public machine allows_quick_prefix_check(
+    kind: LiteralScanKind
+) -> bool8
+    reaches none
+{
+    transition kind {
+        LiteralScanKind::AsciiRangeRun -> false,
+        LiteralScanKind::AsciiShuftiRun -> false,
+        LiteralScanKind::LineAnchoredLit -> false,
+        LiteralScanKind::LineAnchoredClass -> false,
+        LiteralScanKind::NonAscii -> false,
+        LiteralScanKind::AsciiClassPair -> false,
+        LiteralScanKind::BoundedWindowPair -> false,
+        LiteralScanKind::LineEndLit -> false,
+        _ -> true
+    }
+}
+
+// Typed per-family configuration sub-structs for LiteralSearcher.
+// Each kernel family owns its own fields with zero cross-kernel aliasing.
+public data RangeKernelConfig [copy] {
+    lo: u8;
+    hi: u8;
+    fold_ascii: bool8;
+    lo_vec: |simd|::Lanes<u8, 32>;
+    span_vec: |simd|::Lanes<u8, 32>;
+    fold_mask_vec: |simd|::Lanes<u8, 32>;
+    zero_vec: |simd|::Lanes<u8, 32>;
+}
+
+public data ClassMaskConfig [copy] {
+    bits0: u64;
+    bits1: u64;
+    lo_table: |simd|::Lanes<u8, 32>;
+    hi_table: |simd|::Lanes<u8, 32>;
+    nibble_mask: |simd|::Lanes<u8, 32>;
+    zero_vec: |simd|::Lanes<u8, 32>;
+}
+
+public data ClassPairConfig [copy] {
+    class1_bits0: u64;
+    class1_bits1: u64;
+    class2_bits0: u64;
+    class2_bits1: u64;
+    run1: u64;
+    run2: u64;
+    lo_table1: |simd|::Lanes<u8, 32>;
+    lo_table2: |simd|::Lanes<u8, 32>;
+}
+
+public data AnchorTableConfig [copy] {
+    count: u64;
+    offsets: [u8; 8];
+    bytes: [u8; 8];
+    folds: [u8; 8];
+    class_offset: u64;
+    has_class_check: bool8;
+}
+
+public data BoundedWindowConfig [copy] {
+    lit1_offset: u64;
+    lit2_lo: u8;
+    lit2_hi: u8;
+    lit2_fold: bool8;
+    lit2_count: u64;
+    lit2_best_offset: u64;
+    lit2_bytes_packed: u64;
+    lit2_folds_packed: u64;
+    min_gap: u64;
+    max_gap: u64;
+    no_newline_gap: bool8;
+    use_pair_128: bool8;
+}
+
+public machine empty_range_config(
+) -> RangeKernelConfig
+    reaches none
+{
+    let zero: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    RangeKernelConfig {
+        lo: 0u8,
+        hi: 0u8,
+        fold_ascii: false,
+        lo_vec: zero,
+        span_vec: zero,
+        fold_mask_vec: |u8x32|::splat(0x20u8),
+        zero_vec: zero
+    }
+}
+
+public machine empty_class_mask_config(
+) -> ClassMaskConfig
+    reaches none
+{
+    let zero: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    ClassMaskConfig {
+        bits0: 0u64,
+        bits1: 0u64,
+        lo_table: zero,
+        hi_table: zero,
+        nibble_mask: |u8x32|::splat(0x0Fu8),
+        zero_vec: zero
+    }
+}
+
+public machine empty_class_pair_config(
+) -> ClassPairConfig
+    reaches none
+{
+    let zero: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    ClassPairConfig {
+        class1_bits0: 0u64,
+        class1_bits1: 0u64,
+        class2_bits0: 0u64,
+        class2_bits1: 0u64,
+        run1: 0u64,
+        run2: 0u64,
+        lo_table1: zero,
+        lo_table2: zero
+    }
+}
+
+public machine empty_anchor_table(
+) -> AnchorTableConfig
+    reaches none
+{
+    AnchorTableConfig {
+        count: 0u64,
+        offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        class_offset: 0xFFFF_FFFF_FFFF_FFFFu64,
+        has_class_check: false
+    }
+}
+
+public machine empty_bounded_window_config(
+) -> BoundedWindowConfig
+    reaches none
+{
+    BoundedWindowConfig {
+        lit1_offset: 0u64,
+        lit2_lo: 0u8,
+        lit2_hi: 0u8,
+        lit2_fold: false,
+        lit2_count: 0u64,
+        lit2_best_offset: 0u64,
+        lit2_bytes_packed: 0u64,
+        lit2_folds_packed: 0u64,
+        min_gap: 0u64,
+        max_gap: 0u64,
+        no_newline_gap: false,
+        use_pair_128: false
+    }
+}
+
+public data LiteralSearcher [copy] {
+    // Needle geometry selected by prepare_literal_searcher / prepare_*_searcher.
+    rare1_index: u64;
+    rare2_index: u64;
+    needle_len: u64;
+
+    // Compile-time scan plan and scalar rare-byte variants.
+    scan_kind: LiteralScanKind;
+    rare1_lo: u8;
+    rare1_hi: u8;
+    rare2_lo: u8;
+    rare2_hi: u8;
+    case_insensitive: bool8;
+    is_single_byte: bool8;
+    has_avx2: bool8;
+
+    // Precomputed 32-byte rare-byte / delimiter broadcasts and fold/non-ASCII mask.
+    rare1: Broadcast;
+    rare2: Broadcast;
+    aux_vec: |simd|::Lanes<u8, 32>;
+
+    // Typed per-family kernel parameters (zero cross-kernel field aliasing).
+    range: RangeKernelConfig;
+    class_mask: ClassMaskConfig;
+    class_pair: ClassPairConfig;
+    anchors: AnchorTableConfig;
+    bounded_window: BoundedWindowConfig;
+}
+
+// @Volatile: Keep in sync with BYTE_RANK in source/subsystems/matching/teddy.omg.
+// Approximate English/source frequency by byte value (16 bytes per row).
+// Lower ranks are rarer. Fold letters before ranking for insensitive searches.
+public const BYTE_RANK: [u8; 256] = [
+    32u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 209u8, 246u8, 8u8, 8u8, 158u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+    8u8, 8u8, 255u8, 172u8, 218u8, 168u8, 162u8, 170u8, 171u8, 165u8, 232u8, 231u8, 205u8, 173u8, 229u8, 208u8, 233u8, 217u8, 228u8, 227u8, 226u8, 225u8, 224u8,
+    223u8, 222u8, 221u8, 220u8, 219u8, 216u8, 215u8, 159u8, 230u8, 204u8, 167u8, 166u8, 203u8, 186u8, 197u8, 193u8, 202u8, 189u8, 185u8, 191u8, 199u8, 180u8,
+    184u8, 194u8, 190u8, 195u8, 196u8, 192u8, 174u8, 198u8, 201u8, 200u8, 187u8, 181u8, 183u8, 179u8, 182u8, 175u8, 207u8, 164u8, 206u8, 163u8, 239u8, 160u8,
+    252u8, 234u8, 241u8, 243u8, 254u8, 238u8, 236u8, 244u8, 250u8, 177u8, 210u8, 245u8, 240u8, 249u8, 251u8, 237u8, 178u8, 247u8, 248u8, 253u8, 242u8, 214u8,
+    211u8, 188u8, 235u8, 176u8, 213u8, 169u8, 212u8, 161u8, 8u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8
+];
+
+public machine variants(
+    byte: u8,
+    fold: bool8
+) -> ByteSet
+    reaches none
+{
+    let lower: u8 = ascii_to_lower(byte);
+    transition fold && lower >= 97u8 && lower <= 122u8 {
+        true -> ByteSet { first: lower, second: lower ^ 32u8 },
+        false -> ByteSet { first: byte, second: byte }
+    }
+}
+
+public machine rank(
+    byte: u8,
+    fold: bool8
+) -> u8
+    reaches none
+{
+    let key: u8 = match fold {
+        true -> ascii_to_lower(byte),
+        false -> byte
+    };
+    BYTE_RANK[key as u64]
+}
+
+public machine build_shufti_lo_table(
+    bits0: u64,
+    bits1: u64
+) -> |simd|::Lanes<u8, 32>
+    reaches none
+{
+    mutable table: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    fill_lo_nibble(@mutable table, bits0, bits1, 0u64);
+    table
+
+    machine fill_lo_nibble(
+        table: @mutable |simd|::Lanes<u8, 32>,
+        bits0: u64,
+        bits1: u64,
+        lo: u64
+    )
+        requires lo <= 16u64
+        reaches none
+        terminates by 16u64 - lo
+    {
+        match lo < 16u64 {
+            true -> {
+                let b0: u8 = match ((bits0 >> lo) & 1u64) != 0u64 {
+                    true -> 1u8,
+                    false -> 0u8
+                };
+                let b1: u8 = match ((bits0 >>(16u64 + lo)) & 1u64) != 0u64 {
+                    true -> 2u8,
+                    false -> 0u8
+                };
+                let b2: u8 = match ((bits0 >>(32u64 + lo)) & 1u64) != 0u64 {
+                    true -> 4u8,
+                    false -> 0u8
+                };
+                let b3: u8 = match ((bits0 >>(48u64 + lo)) & 1u64) != 0u64 {
+                    true -> 8u8,
+                    false -> 0u8
+                };
+                let b4: u8 = match ((bits1 >> lo) & 1u64) != 0u64 {
+                    true -> 16u8,
+                    false -> 0u8
+                };
+                let b5: u8 = match ((bits1 >>(16u64 + lo)) & 1u64) != 0u64 {
+                    true -> 32u8,
+                    false -> 0u8
+                };
+                let b6: u8 = match ((bits1 >>(32u64 + lo)) & 1u64) != 0u64 {
+                    true -> 64u8,
+                    false -> 0u8
+                };
+                let b7: u8 = match ((bits1 >>(48u64 + lo)) & 1u64) != 0u64 {
+                    true -> 128u8,
+                    false -> 0u8
+                };
+                let mask: u8 = b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7;
+                table.values[lo] = mask;
+                table.values[lo + 16u64] = mask;
+            },
+            false -> {}
+        };
+        transition lo < 16u64 {
+            true -> fill_lo_nibble(table, bits0, bits1, lo + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine build_shufti_hi_table(
+) -> |simd|::Lanes<u8, 32>
+    reaches none
+{
+    mutable table: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    table.values[0u64] = 1u8;
+    table.values[1u64] = 2u8;
+    table.values[2u64] = 4u8;
+    table.values[3u64] = 8u8;
+    table.values[4u64] = 16u8;
+    table.values[5u64] = 32u8;
+    table.values[6u64] = 64u8;
+    table.values[7u64] = 128u8;
+    table.values[16u64] = 1u8;
+    table.values[17u64] = 2u8;
+    table.values[18u64] = 4u8;
+    table.values[19u64] = 8u8;
+    table.values[20u64] = 16u8;
+    table.values[21u64] = 32u8;
+    table.values[22u64] = 64u8;
+    table.values[23u64] = 128u8;
+    table
+}
+
+// :ScalarVerifySentinel
+// Sentinel returned by verify_lanes_exact / verify_lanes_folded instead of
+// FindOffsetResult so the 128-byte candidate-block hot path avoids stack
+// tagged-union zeroing and copying (13.6% -> < 0.8% in regex 1T profiles).
+public const VERIFY_NOT_FOUND: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+// Keep verification and its call arguments outside the vector scan. A block
+// with no candidates marks the first offset left for the narrow tail.
+public data PairBlock [copy] {
+    base: u64;
+    next: u64;
+    low: u64;
+    high: u64;
+}
+
+// Unified 128-byte block-continuing cursor across all compile-time LiteralScanKind
+// strategies (exact, case-folded, 2-byte zero-verify, periodic runs, single-byte,
+// and ASCII byte-range runs). Retains the current SIMD block bitmasks across line
+// advances and prefilter false-positive skips so nearby hits never re-scan bytes.
+public data LiteralCursor [copy] {
+    hit: u64;
+    block_base: u64;
+    block_next: u64;
+    block_low: u64;
+    block_high: u64;
+}
+
+public machine empty_literal_cursor(
+) -> LiteralCursor
+    reaches none
+{
+    LiteralCursor {
+        hit: VERIFY_NOT_FOUND,
+        block_base: 0u64,
+        block_next: 0u64,
+        block_low: 0u64,
+        block_high: 0u64
+    }
+}
+
+public data DualMask64 [copy] {
+    m1: u64;
+    m2: u64;
+}
+
+public machine first_bit_in_pair_block(
+    block: @PairBlock
+) -> u64
+    reaches none
+{
+    let hit_offset: u64 = match {
+        block.low != 0u64 -> block.base +% (|integer|::trailing_zeros_u64(block.low) as u64),
+        block.high != 0u64 -> (block.base +% 64u64) +% (|integer|::trailing_zeros_u64(block.high) as u64),
+        _ -> VERIFY_NOT_FOUND
+    };
+    hit_offset
+}
+
+public machine finish_pair_hit_128(
+    offset: u64,
+    next_offset: u64,
+    block0: @|simd|::Lanes<u8, 32>,
+    block1: @|simd|::Lanes<u8, 32>,
+    block2: @|simd|::Lanes<u8, 32>,
+    block3: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let low: u64 = (to_bitmask_u8x32_fast(block0) as u64) | ((to_bitmask_u8x32_fast(block1) as u64) << 32u64);
+    let high: u64 = (to_bitmask_u8x32_fast(block2) as u64) | ((to_bitmask_u8x32_fast(block3) as u64) << 32u64);
+    PairBlock { base: offset, next: next_offset, low: low, high: high }
+}
+
+public machine finish_pair_hit_32(
+    offset: u64,
+    next_offset: u64,
+    lanes: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    PairBlock {
+        base: offset,
+        next: next_offset,
+        low: |u8x32|::to_bitmask(lanes) as u64,
+        high: 0u64
+    }
+}
+
+// 64-bit funnel shift right across a 128-bit window (lo, hi): returns bits [shift .. shift + 64).
+public machine shrd64(
+    lo: u64,
+    hi: u64,
+    shift: u64
+) -> u64
+    requires shift < 64u64
+    reaches none
+{
+    transition shift == 0u64 {
+        true -> lo,
+        false -> (lo >> shift) | (hi <<% (64u64 - shift))
+    }
+}
+
+// General O(log k) straight-line SWAR exact run mask for 9 <= min_run <= 64.
+machine exact_run_mask64_general(
+    cur: u64,
+    next: u64,
+    min_run: u64
+) -> u64
+    requires min_run >= 2u64 && min_run <= 64u64
+    reaches none
+{
+    let lo2: u64 = cur & shrd64(cur, next, 1u64);
+    let hi2: u64 = next & (next >> 1u64);
+    let lo4: u64 = lo2 & shrd64(lo2, hi2, 2u64);
+    let hi4: u64 = hi2 & (hi2 >> 2u64);
+    let lo8: u64 = lo4 & shrd64(lo4, hi4, 4u64);
+    let hi8: u64 = hi4 & (hi4 >> 4u64);
+    let lo16: u64 = lo8 & shrd64(lo8, hi8, 8u64);
+    let hi16: u64 = hi8 & (hi8 >> 8u64);
+    let lo32: u64 = lo16 & shrd64(lo16, hi16, 16u64);
+    let hi32: u64 = hi16 & (hi16 >> 16u64);
+    let outcome: u64 = match min_run == 64u64 {
+        true -> lo32 & shrd64(lo32, hi32, 32u64),
+        false -> {
+            mutable acc: u64 = 0xffffffffffffffffu64;
+            mutable pos: u64 = 0u64;
+            match (min_run & 32u64) != 0u64 {
+                true -> {
+                    acc = acc & lo32;
+                    pos = 32u64;
+                },
+                false -> {}
+            };
+            match (min_run & 16u64) != 0u64 {
+                true -> {
+                    acc = acc & shrd64(lo16, hi16, pos & 63u64);
+                    pos = pos +| 16u64;
+                },
+                false -> {}
+            };
+            match (min_run & 8u64) != 0u64 {
+                true -> {
+                    acc = acc & shrd64(lo8, hi8, pos & 63u64);
+                    pos = pos +| 8u64;
+                },
+                false -> {}
+            };
+            match (min_run & 4u64) != 0u64 {
+                true -> {
+                    acc = acc & shrd64(lo4, hi4, pos & 63u64);
+                    pos = pos +| 4u64;
+                },
+                false -> {}
+            };
+            match (min_run & 2u64) != 0u64 {
+                true -> {
+                    acc = acc & shrd64(lo2, hi2, pos & 63u64);
+                    pos = pos +| 2u64;
+                },
+                false -> {}
+            };
+            match (min_run & 1u64) != 0u64 {
+                true -> {
+                    acc = acc & shrd64(cur, next, pos & 63u64);
+                },
+                false -> {}
+            };
+            acc
+        }
+    };
+    outcome
+}
+
+// Exact bitmask of positions i in 0..64 where all min_run consecutive bits [i .. i + min_run)
+// in the 128-bit window (cur, next) are 1. Zero false positives.
+public machine exact_run_mask64(
+    cur: u64,
+    next: u64,
+    min_run: u64
+) -> u64
+    requires min_run >= 1u64 && min_run <= 64u64
+    reaches none
+{
+    let result: u64 = match {
+        min_run == 1u64 -> cur,
+        min_run == 2u64 -> cur & shrd64(cur, next, 1u64),
+        min_run == 3u64 -> (cur & shrd64(cur, next, 1u64)) & shrd64(cur, next, 2u64),
+        min_run == 4u64 -> {
+            let lo2: u64 = cur & shrd64(cur, next, 1u64);
+            let hi2: u64 = next & (next >> 1u64);
+            lo2 & shrd64(lo2, hi2, 2u64)
+        },
+        min_run == 5u64 -> {
+            let lo2: u64 = cur & shrd64(cur, next, 1u64);
+            let hi2: u64 = next & (next >> 1u64);
+            let lo4: u64 = lo2 & shrd64(lo2, hi2, 2u64);
+            lo4 & shrd64(cur, next, 4u64)
+        },
+        min_run == 6u64 -> {
+            let lo2: u64 = cur & shrd64(cur, next, 1u64);
+            let hi2: u64 = next & (next >> 1u64);
+            let lo4: u64 = lo2 & shrd64(lo2, hi2, 2u64);
+            lo4 & shrd64(lo2, hi2, 4u64)
+        },
+        min_run == 7u64 -> {
+            let lo2: u64 = cur & shrd64(cur, next, 1u64);
+            let hi2: u64 = next & (next >> 1u64);
+            let lo4: u64 = lo2 & shrd64(lo2, hi2, 2u64);
+            (lo4 & shrd64(lo2, hi2, 4u64)) & shrd64(cur, next, 6u64)
+        },
+        min_run == 8u64 -> {
+            let lo2: u64 = cur & shrd64(cur, next, 1u64);
+            let hi2: u64 = next & (next >> 1u64);
+            let lo4: u64 = lo2 & shrd64(lo2, hi2, 2u64);
+            let hi4: u64 = hi2 & (hi2 >> 2u64);
+            lo4 & shrd64(lo4, hi4, 4u64)
+        },
+        _ -> exact_run_mask64_general(cur, next, min_run)
+    };
+    result
+}
+
+// Exact dual of exact_run_mask64: bit i in 0..64 is 1 iff ANY bit in [i + min_gap ..= i + max_gap]
+// of the 128-bit window (cur, next) is 1.
+public machine smear_window64(
+    cur: u64,
+    next: u64,
+    min_gap: u64,
+    max_gap: u64
+) -> u64
+    requires min_gap <= max_gap && max_gap <= 63u64
+    reaches none
+{
+    let s_lo: u64 = shrd64(cur, next, min_gap);
+    let s_hi: u64 = next >> min_gap;
+    let width: u64 = (max_gap - min_gap) + 1u64;
+    let result: u64 = match width == 1u64 {
+        true -> s_lo,
+        false -> {
+            let lo2: u64 = s_lo | shrd64(s_lo, s_hi, 1u64);
+            let hi2: u64 = s_hi | (s_hi >> 1u64);
+            let lo4: u64 = lo2 | shrd64(lo2, hi2, 2u64);
+            let hi4: u64 = hi2 | (hi2 >> 2u64);
+            let lo8: u64 = lo4 | shrd64(lo4, hi4, 4u64);
+            let hi8: u64 = hi4 | (hi4 >> 4u64);
+            let lo16: u64 = lo8 | shrd64(lo8, hi8, 8u64);
+            let hi16: u64 = hi8 | (hi8 >> 8u64);
+            let lo32: u64 = lo16 | shrd64(lo16, hi16, 16u64);
+            let hi32: u64 = hi16 | (hi16 >> 16u64);
+            match width == 64u64 {
+                true -> lo32 | shrd64(lo32, hi32, 32u64),
+                false -> {
+                    mutable acc: u64 = 0u64;
+                    mutable pos: u64 = 0u64;
+                    match (width & 32u64) != 0u64 {
+                        true -> {
+                            acc = acc | lo32;
+                            pos = 32u64;
+                        },
+                        false -> {}
+                    };
+                    match (width & 16u64) != 0u64 {
+                        true -> {
+                            acc = acc | shrd64(lo16, hi16, pos & 63u64);
+                            pos = pos +| 16u64;
+                        },
+                        false -> {}
+                    };
+                    match (width & 8u64) != 0u64 {
+                        true -> {
+                            acc = acc | shrd64(lo8, hi8, pos & 63u64);
+                            pos = pos +| 8u64;
+                        },
+                        false -> {}
+                    };
+                    match (width & 4u64) != 0u64 {
+                        true -> {
+                            acc = acc | shrd64(lo4, hi4, pos & 63u64);
+                            pos = pos +| 4u64;
+                        },
+                        false -> {}
+                    };
+                    match (width & 2u64) != 0u64 {
+                        true -> {
+                            acc = acc | shrd64(lo2, hi2, pos & 63u64);
+                            pos = pos +| 2u64;
+                        },
+                        false -> {}
+                    };
+                    match (width & 1u64) != 0u64 {
+                        true -> {
+                            acc = acc | shrd64(s_lo, s_hi, pos & 63u64);
+                        },
+                        false -> {}
+                    };
+                    acc
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine shufti_lookup32(
+    bytes: @[u8],
+    offset: u64,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    let low_nibbles: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@chunk, nibble_mask);
+    let shifted: |simd|::Lanes<u8, 32> = |u8x32|::shift_right_words::<4u64>(@chunk);
+    let high_nibbles: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@shifted, nibble_mask);
+    let low_bits: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(lo_table, @low_nibbles);
+    let high_bits: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(hi_table, @high_nibbles);
+    |u8x32|::bit_and(@low_bits, @high_bits)
+}
+
+// Single-vpcmpeqb exact 64-byte Shufti bitmask (inverted miss movemask eliminates the 2nd vpcmpeqb).
+public machine shufti_mask64(
+    bytes: @[u8],
+    offset: u64,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 64u64 && offset <= bytes.length - 64u64
+    reaches none
+{
+    let raw0: |simd|::Lanes<u8, 32> = shufti_lookup32(bytes, offset, lo_table, hi_table, nibble_mask);
+    let raw1: |simd|::Lanes<u8, 32> = shufti_lookup32(bytes, offset + 32u64, lo_table, hi_table, nibble_mask);
+    let miss0: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@raw0, zero_vec);
+    let miss1: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@raw1, zero_vec);
+    let m0: u64 = ((to_bitmask_u8x32_fast(@miss0) as u64) ^ 0xffffffffu64) & 0xffffffffu64;
+    let m1: u64 = ((to_bitmask_u8x32_fast(@miss1) as u64) ^ 0xffffffffu64) & 0xffffffffu64;
+    m0 | (m1 << 32u64)
+}
+
+// L2-window Stage 1 SIMD candidate filter for direct ShiftOr regexes.
+// Precomputes shared Shufti nibble LUTs for a disjoint `(ClassA{run_a}, ClassB)`
+// motif so a single 32-byte AVX2 pass computes newlines, ClassA, and ClassB
+
+public machine ascii_class_contains(
+    byte_value: u8,
+    bits0: u64,
+    bits1: u64
+) -> bool8
+    reaches none
+{
+    let in_class: bool8 = match {
+        byte_value < 64u8 -> ((bits0 >>(byte_value as u64)) & 1u64) != 0u64,
+        byte_value < 128u8 -> ((bits1 >>((byte_value - 64u8) as u64)) & 1u64) != 0u64,
+        _ -> false
+    };
+    in_class
+}
+
+public machine matches_anchors_at(
+    haystack: @[u8],
+    base: u64,
+    searcher: @LiteralSearcher
+) -> bool8
+    reaches none
+{
+    let class_ok: bool8 = match !searcher.anchors.has_class_check {
+        true -> true,
+        false -> {
+            let class_pos: u64 = base +| searcher.anchors.class_offset;
+            match class_pos < haystack.length {
+                true -> ascii_class_contains(haystack[class_pos], searcher.class_mask.bits0, searcher.class_mask.bits1),
+                false -> false
+            }
+        }
+    };
+    transition class_ok {
+        false -> false,
+        true -> check_anchor_step(haystack, base, searcher, 0u64)
+    }
+
+    machine check_anchor_step(
+        haystack: @[u8],
+        base: u64,
+        searcher: @LiteralSearcher,
+        index: u64
+    ) -> bool8
+        requires index <= 8u64
+        reaches none
+        terminates by 8u64 - index
+    {
+        let done: bool8 = index >= searcher.anchors.count || index >= 8u64;
+        let step_ok: bool8 = match done {
+            true -> true,
+            false -> {
+                let pos: u64 = base +| (searcher.anchors.offsets[index] as u64);
+                match pos < haystack.length {
+                    true -> {
+                        let actual: u8 = haystack[pos];
+                        let expected: u8 = searcher.anchors.bytes[index];
+                        match searcher.anchors.folds[index] != 0u8 {
+                            true -> (actual | 32u8) == expected,
+                            false -> actual == expected
+                        }
+                    },
+                    false -> false
+                }
+            }
+        };
+        transition {
+            done -> true,
+            !step_ok -> false,
+            _ -> check_anchor_step(haystack, base, searcher, index + 1u64)
+        }
+    }
+}
+
+public machine verify_lanes_anchors_nonzero(
+    haystack: @[u8],
+    base: u64,
+    bits: u64,
+    searcher: @LiteralSearcher
+) -> u64
+    requires bits != 0u64
+    reaches none
+    terminates by bits
+{
+    let offset: u64 = base +% (|integer|::trailing_zeros_u64(bits) as u64);
+    let remaining: u64 = bits & (bits - 1u64);
+    let matched: bool8 = matches_anchors_at(haystack, offset, searcher);
+    transition {
+        matched -> offset,
+        remaining != 0u64 && remaining < bits -> verify_lanes_anchors_nonzero(haystack, base, remaining, searcher),
+        _ -> VERIFY_NOT_FOUND
+    }
+}
+
+public trait PairCursorKernel {
+    machine next_hit(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        searcher: @LiteralSearcher
+    ) -> LiteralCursor
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+        reaches none;
+}

@@ -1,0 +1,1848 @@
+// Regex pattern parser and Thompson NFA bytecode compiler (single-pattern and
+// multi-pattern alternation with literal, multi-literal, range, and spine hints).
+
+use source/foundation/types.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/regex/prefilter_extract.omg as pf_extract;
+use source/subsystems/matching/unicode.omg;
+
+data Cursor {
+    pos: u64;
+    invalid: bool8;
+    full: bool8;
+}
+
+machine take(
+    pattern: @[u8],
+    cursor: @mutable Cursor
+) -> u8 {
+    let pos: u64 = cursor.pos;
+    let result_byte: u8 = match pos < pattern.length {
+        true -> {
+            cursor.pos = pos + 1;
+            pattern[pos]
+        },
+        false -> {
+            cursor.invalid = true;
+            0
+        }
+    };
+    result_byte
+}
+
+machine eat(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    expected: u8
+) -> bool8 {
+    let pos: u64 = cursor.pos;
+    let matched: bool8 = match pos < pattern.length && pattern[pos] == expected {
+        true -> {
+            cursor.pos = pos + 1;
+            true
+        },
+        false -> false
+    };
+    matched
+}
+
+machine hex_digit(
+    pattern: @[u8],
+    cursor: @mutable Cursor
+) -> u8 {
+    let byte: u8 = take(pattern, cursor);
+    let lower: u8 = |rtypes|::fold(byte);
+    let digit_value: u8 = match {
+        byte >= 48 && byte <= 57 -> byte - 48,
+        lower >= 97 && lower <= 102 -> lower - 87,
+        _ -> {
+            cursor.invalid = true;
+            0
+        }
+    };
+    digit_value
+}
+
+data Symbol [copy] {
+    op: |rtypes|::Op;
+    byte: u8;
+}
+
+machine literal(
+    byte: u8
+) -> Symbol {
+    Symbol { op: |rtypes|::Op::Byte, byte: byte }
+}
+
+machine special(
+    opcode: |rtypes|::Op
+) -> Symbol {
+    Symbol { op: opcode, byte: 0 }
+}
+
+machine escape(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    in_class: bool8
+) -> Symbol {
+    let byte: u8 = take(pattern, cursor);
+    let lower: u8 = |rtypes|::fold(byte);
+    let escaped_symbol: Symbol = match {
+        byte == 110 -> literal(10),
+        byte == 114 -> literal(13),
+        byte == 116 -> literal(9),
+        byte == 120 -> {
+            let high: u8 = hex_digit(pattern, cursor);
+            let low: u8 = hex_digit(pattern, cursor);
+            literal(((high & 15) << 4) | low)
+        },
+        lower == 100 || lower == 119 || lower == 115 -> Symbol { op: |rtypes|::Op::Class, byte: byte },
+        !in_class && byte == 65 -> special(|rtypes|::Op::AssertTextStart),
+        !in_class && byte == 122 -> special(|rtypes|::Op::AssertTextEnd),
+        !in_class && byte == 98 -> special(|rtypes|::Op::AssertWordBoundary),
+        !in_class && byte == 66 -> special(|rtypes|::Op::AssertNonWordBoundary),
+        |rtypes|::letter(byte) || |rtypes|::digit(byte) -> {
+            cursor.invalid = true;
+            literal(0)
+        },
+        _ -> literal(byte)
+    };
+    escaped_symbol
+}
+
+// ASCII digits, letters plus underscore, and HT..CR plus space.
+// Complement each shorthand before union, and the whole class last.
+machine shorthand(
+    mask: @mutable |rtypes|::ByteClass,
+    byte: u8
+) {
+    let lower: u8 = |rtypes|::fold(byte);
+    let invert: u64 = match byte == lower {
+        true -> 0,
+        false -> 0xffffffffffffffff
+    };
+    let first: u64 = match lower == 115 {
+        true -> 0x100003e00,
+        false -> 0x3ff000000000000
+    };
+    let second: u64 = match lower == 119 {
+        true -> 0x7fffffe87fffffe,
+        false -> 0
+    };
+    mask.bits[0] = mask.bits[0] | (first ^ invert);
+    mask.bits[1] = mask.bits[1] | (second ^ invert);
+    mask.bits[2] = mask.bits[2] | invert;
+    mask.bits[3] = mask.bits[3] | invert;
+}
+
+machine class_item(
+    pattern: @[u8],
+    cursor: @mutable Cursor
+) -> Symbol {
+    let byte: u8 = take(pattern, cursor);
+    transition byte == 92 {
+        true -> escape(pattern, cursor, true),
+        false -> literal(byte)
+    }
+}
+
+machine single(
+    item: Symbol
+) -> bool8 {
+    transition item.op {
+        |rtypes|::Op::Byte -> (true),
+        _ -> (false)
+    }
+}
+
+machine class_body(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    mask: @mutable |rtypes|::ByteClass,
+    insensitive: bool8,
+    first: bool8
+)
+    terminates?
+{
+    mutable should_continue: bool8 = false;
+    match {
+        cursor.invalid || cursor.pos >= pattern.length -> {
+            cursor.invalid = true;
+        },
+        !first && |rtypes|::at(pattern, cursor.pos) == 93 -> {
+            _ = take(pattern, cursor);
+        },
+        _ -> {
+            let item: Symbol = class_item(pattern, cursor);
+            let pos: u64 = cursor.pos;
+            match {
+                pos < pattern.length && |rtypes|::at(pattern, pos) == 45 && |rtypes|::at(pattern, pos + 1) != 93 -> {
+                    cursor.pos = pos + 1;
+                    let last: Symbol = class_item(pattern, cursor);
+                    match single(item) && single(last) && item.byte <= last.byte {
+                        true -> {
+                            |rtypes|::include_range(mask, item.byte, last.byte, insensitive);
+                            should_continue = true;
+                        },
+                        false -> {
+                            cursor.invalid = true;
+                        }
+                    };
+                },
+                single(item) -> {
+                    |rtypes|::include_range(mask, item.byte, item.byte, insensitive);
+                    should_continue = true;
+                },
+                _ -> {
+                    shorthand(mask, item.byte);
+                    should_continue = true;
+                }
+            };
+        }
+    };
+    transition should_continue {
+        true -> class_body(pattern, cursor, mask, insensitive, false),
+        false -> {}
+    }
+}
+
+machine save_class(
+    program: @mutable |rtypes|::RegexProgram,
+    cursor: @mutable Cursor,
+    mask: |rtypes|::ByteClass
+) -> Symbol {
+    let slot: u64 = program.class_count;
+    let saved_symbol: Symbol = match slot < 32 {
+        true -> {
+            program.classes[slot] = mask;
+            program.class_count = slot + 1;
+            Symbol { op: |rtypes|::Op::Class, byte: slot as u8 }
+        },
+        false -> {
+            cursor.full = true;
+            special(|rtypes|::Op::Jump)
+        }
+    };
+    saved_symbol
+}
+
+data RegexFlags [copy] {
+    insensitive: bool8;
+    dot_matches_newline: bool8;
+    multiline_anchors: bool8;
+    unicode: bool8;
+}
+
+machine unicode_shorthand_op(
+    byte: u8
+) -> |rtypes|::Op {
+    transition byte {
+        119 -> |rtypes|::Op::UnicodeWord,
+        87 -> |rtypes|::Op::UnicodeNonWord,
+        115 -> |rtypes|::Op::UnicodeSpace,
+        83 -> |rtypes|::Op::UnicodeNonSpace,
+        100 -> |rtypes|::Op::UnicodeDigit,
+        _ -> |rtypes|::Op::UnicodeNonDigit
+    }
+}
+
+machine atom_symbol(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    program: @mutable |rtypes|::RegexProgram,
+    byte: u8,
+    flags: RegexFlags
+) -> Symbol
+    terminates?
+{
+    let result_symbol: Symbol = match byte {
+        46 ->
+            special(
+                match flags.unicode {
+                    true ->
+                        match flags.dot_matches_newline {
+                            true -> |rtypes|::Op::UnicodeAnyChar,
+                            false -> |rtypes|::Op::UnicodeAnyCharExceptNewline
+                        },
+                    false ->
+                        match flags.dot_matches_newline {
+                            true -> |rtypes|::Op::AnyByte,
+                            false -> |rtypes|::Op::AnyByteExceptNewline
+                        }
+                }
+            ),
+        94 ->
+            special(
+                match flags.multiline_anchors {
+                    true -> |rtypes|::Op::AssertLineStart,
+                    false -> |rtypes|::Op::AssertTextStart
+                }
+            ),
+        36 ->
+            special(
+                match flags.multiline_anchors {
+                    true -> |rtypes|::Op::AssertLineEnd,
+                    false -> |rtypes|::Op::AssertTextEnd
+                }
+            ),
+        91 -> {
+            mutable mask: |rtypes|::ByteClass;
+            let negate: bool8 = eat(pattern, cursor, 94);
+            class_body(pattern, cursor, @mutable mask, flags.insensitive, true);
+            let invert: u64 = match negate {
+                true -> 0xffffffffffffffff,
+                false -> 0
+            };
+            mask.bits[0] = mask.bits[0] ^ invert;
+            mask.bits[1] = mask.bits[1] ^ invert;
+            mask.bits[2] = mask.bits[2] ^ invert;
+            mask.bits[3] = mask.bits[3] ^ invert;
+            save_class(program, cursor, mask)
+        },
+        92 -> {
+            let item: Symbol = escape(pattern, cursor, false);
+            match item.op {
+                |rtypes|::Op::Class ->
+                    match flags.unicode {
+                        true -> special(unicode_shorthand_op(item.byte)),
+                        false -> {
+                            mutable mask: |rtypes|::ByteClass;
+                            shorthand(@mutable mask, item.byte);
+                            save_class(program, cursor, mask)
+                        }
+                    },
+                |rtypes|::Op::AssertWordBoundary ->
+                    match flags.unicode {
+                        true -> special(|rtypes|::Op::UnicodeWordBoundary),
+                        false -> item
+                    },
+                |rtypes|::Op::AssertNonWordBoundary ->
+                    match flags.unicode {
+                        true -> special(|rtypes|::Op::UnicodeNonWordBoundary),
+                        false -> item
+                    },
+                _ -> item
+            }
+        },
+        _ -> literal(byte)
+    };
+    result_symbol
+}
+
+// A run is always required. Mixed flags can use a folded prefilter,
+// but only a complete, uniformly searchable literal may bypass the VM.
+data Run [copy] {
+    bytes: [u8; 64];
+    size: u64;
+    folded: bool8;
+    sensitive: bool8;
+    truncated: bool8;
+}
+
+data Facts [copy] {
+    head: Run;
+    tail: Run;
+    best: Run;
+    fixed: bool8;
+    pure: bool8;
+    anchored: bool8;
+    nullable: bool8;
+}
+
+machine byte_facts(
+    byte: u8,
+    insensitive: bool8
+) -> Facts {
+    mutable run: Run;
+    run.bytes[0] = byte;
+    run.size = 1;
+    run.folded = insensitive;
+    run.sensitive = !insensitive && |rtypes|::letter(byte);
+    Facts {
+        head: run,
+        tail: run,
+        best: run,
+        fixed: true,
+        pure: true,
+        anchored: false,
+        nullable: false
+    }
+}
+
+machine facts_for(
+    item: Symbol,
+    insensitive: bool8
+) -> Facts {
+    mutable facts: Facts;
+    let result_facts: Facts = match item.op {
+        |rtypes|::Op::Byte -> byte_facts(item.byte, insensitive),
+        |rtypes|::Op::Class -> facts,
+        |rtypes|::Op::AnyByte -> facts,
+        |rtypes|::Op::AnyByteExceptNewline -> facts,
+        |rtypes|::Op::UnicodeAnyChar -> facts,
+        |rtypes|::Op::UnicodeAnyCharExceptNewline -> facts,
+        |rtypes|::Op::UnicodeWord -> facts,
+        |rtypes|::Op::UnicodeNonWord -> facts,
+        |rtypes|::Op::UnicodeSpace -> facts,
+        |rtypes|::Op::UnicodeNonSpace -> facts,
+        |rtypes|::Op::UnicodeDigit -> facts,
+        |rtypes|::Op::UnicodeNonDigit -> facts,
+        |rtypes|::Op::UnicodeCharFold -> facts,
+        _ -> {
+            facts.fixed = true;
+            facts.nullable = true;
+            facts.anchored = match item.op {
+                |rtypes|::Op::AssertLineStart -> true,
+                |rtypes|::Op::AssertTextStart -> true,
+                _ -> false
+            };
+            facts
+        }
+    };
+    result_facts
+}
+
+machine append_run(
+    dest: @mutable Run,
+    source: @Run,
+    index: u64
+)
+    terminates?
+{
+    let size: u64 = dest.size;
+    mutable should_continue: bool8 = false;
+    match {
+        index >= source.size -> {},
+        size < 64 && index < 64 -> {
+            dest.bytes[size] = source.bytes[index];
+            dest.size = size + 1;
+            should_continue = true;
+        },
+        _ -> {
+            dest.truncated = true;
+        }
+    };
+    transition should_continue && index < 64 {
+        true -> append_run(dest, source, index + 1),
+        false -> {}
+    }
+}
+
+machine combine(
+    left: Run,
+    right: Run
+) -> Run
+    terminates?
+{
+    mutable result_run: Run = left;
+    result_run.folded = left.folded || right.folded;
+    result_run.sensitive = left.sensitive || right.sensitive;
+    result_run.truncated = left.truncated || right.truncated;
+    append_run(@mutable result_run, @right, 0);
+    result_run
+}
+
+machine longer(
+    left: Run,
+    right: Run
+) -> Run {
+    transition left.size >= right.size {
+        true -> (left),
+        false -> (right)
+    }
+}
+
+machine sequence(
+    left: Facts,
+    right: Facts
+) -> Facts
+    terminates?
+{
+    let middle: Run = combine(left.tail, right.head);
+    let head: Run = match left.fixed {
+        true -> middle,
+        false -> left.head
+    };
+    let tail: Run = match right.fixed {
+        true -> middle,
+        false -> right.tail
+    };
+    Facts {
+        head: head,
+        tail: tail,
+        best: longer(middle, longer(left.best, right.best)),
+        fixed: left.fixed && right.fixed,
+        pure: left.pure && right.pure,
+        anchored: left.anchored || (left.fixed && left.head.size == 0 && right.anchored),
+        nullable: left.nullable && right.nullable
+    }
+}
+
+machine shared_length(
+    left: @Run,
+    right: @Run,
+    offset: u64,
+    reverse: bool8
+) -> u64
+    terminates?
+{
+    let left_size: u64 = left.size;
+    let right_size: u64 = right.size;
+    let in_bounds: bool8 = offset < left_size && offset < right_size && left_size <= 64 && right_size <= 64;
+    let bytes_match: bool8 = match in_bounds {
+        true -> {
+            let first: u64 = match reverse {
+                true -> left_size - offset - 1,
+                false -> offset
+            };
+            let second: u64 = match reverse {
+                true -> right_size - offset - 1,
+                false -> offset
+            };
+            first < 64 && second < 64 && left.bytes[first] == right.bytes[second]
+        },
+        false -> false
+    };
+    transition bytes_match && offset < 64 {
+        true -> shared_length(left, right, offset + 1, reverse),
+        false -> (offset)
+    }
+}
+
+machine common_run(
+    left: Run,
+    right: Run,
+    reverse: bool8
+) -> Run
+    terminates?
+{
+    mutable shared: Run;
+    shared.folded = left.folded || right.folded;
+    let result_run: Run = match reverse {
+        true -> {
+            let size: u64 = shared_length(@left, @right, 0, true);
+            match !left.truncated && !right.truncated && size <= left.size {
+                true -> {
+                    append_run(@mutable shared, @left, left.size - size);
+                    shared
+                },
+                false -> shared
+            }
+        },
+        false -> {
+            shared.bytes = left.bytes;
+            shared.size = shared_length(@left, @right, 0, false);
+            shared
+        }
+    };
+    result_run
+}
+
+// Compare the two required runs along each alignment. At most 64 x 64
+// byte comparisons per alternation, independent of pattern length.
+data Overlap {
+    offset: u64;
+    size: u64;
+}
+
+machine compare_runs(
+    left: @Run,
+    right: @Run,
+    best: @mutable Overlap,
+    first: u64,
+    second: u64,
+    length: u64
+)
+    terminates?
+{
+    let in_bounds: bool8 = first < left.size && second < right.size && first < 64 && second < 64;
+    mutable next_length: u64 = 0u64;
+    match in_bounds {
+        true -> {
+            match left.bytes[first] == right.bytes[second] && length <= first {
+                true -> {
+                    match length >= best.size {
+                        true -> {
+                            best.offset = first - length;
+                            best.size = length + 1;
+                        },
+                        false -> {}
+                    };
+                    next_length = length + 1;
+                },
+                false -> {
+                    next_length = 0u64;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition in_bounds && first < 64 && second < 64 {
+        true -> compare_runs(left, right, best, first + 1, second + 1, next_length),
+        false -> {}
+    }
+}
+
+machine align_runs(
+    left: @Run,
+    right: @Run,
+    best: @mutable Overlap,
+    offset: u64
+)
+    terminates?
+{
+    let should_continue: bool8 = offset < left.size && offset < 64 && best.size < right.size;
+    match should_continue {
+        true -> compare_runs(left, right, best, offset, 0, 0),
+        false -> {}
+    };
+    transition should_continue && offset < 64 {
+        true -> align_runs(left, right, best, offset + 1),
+        false -> {}
+    }
+}
+
+machine common_substring(
+    left: Run,
+    right: Run,
+    edge: Run
+) -> Run
+    terminates?
+{
+    let result_run: Run = match edge.size < left.size && edge.size < right.size {
+        true -> {
+            mutable forward: Overlap;
+            mutable reverse: Overlap;
+            align_runs(@left, @right, @mutable forward, 0);
+            align_runs(@right, @left, @mutable reverse, 1);
+            let from_left: bool8 = forward.size >= reverse.size;
+            let overlap: Overlap = match from_left {
+                true -> forward,
+                false -> reverse
+            };
+            let source: Run = match from_left {
+                true -> left,
+                false -> right
+            };
+            mutable shared: Run;
+            append_run(@mutable shared, @source, overlap.offset);
+            shared.size = overlap.size;
+            shared.folded = left.folded || right.folded;
+            longer(edge, shared)
+        },
+        false -> edge
+    };
+    result_run
+}
+
+machine alternatives(
+    left: Facts,
+    right: Facts
+) -> Facts
+    terminates?
+{
+    let head: Run = common_run(left.head, right.head, false);
+    let tail: Run = common_run(left.tail, right.tail, true);
+    Facts {
+        head: head,
+        tail: tail,
+        best: common_substring(left.best, right.best, longer(head, tail)),
+        fixed: left.fixed && right.fixed && !left.head.truncated && !right.head.truncated && head.size == left.head.size && head.size == right.head.size,
+        pure: false,
+        anchored: left.anchored && right.anchored,
+        nullable: left.nullable || right.nullable
+    }
+}
+
+machine hint_for(
+    facts: Facts
+) -> |rtypes|::LiteralHint {
+    let chosen: Run = match facts.head.size > 0 {
+        true -> facts.head,
+        false -> facts.best
+    };
+    |rtypes|::LiteralHint {
+        prefix: chosen.bytes,
+        prefix_len: chosen.size,
+        prefix_case_insensitive: chosen.folded,
+        has_literal: chosen.size > 0,
+        is_prefix: facts.head.size > 0,
+        is_pure_literal: facts.pure && !chosen.truncated && !(chosen.folded && chosen.sensitive),
+        starts_with_line_anchor: facts.anchored
+    }
+}
+
+// Fragments occupy contiguous intervals until joined. The base can
+// differ from the entry (e.g. a split emitted after its two arms).
+data Fragment [copy] {
+    base: u64;
+    entry: u64;
+    exit: u64;
+    facts: Facts;
+    present: bool8;
+}
+
+machine emit(
+    program: @mutable |rtypes|::RegexProgram,
+    opcode: |rtypes|::Op,
+    byte: u8,
+    branch: u64,
+    lazy: bool8
+) -> u64 {
+    let slot: u64 = program.count;
+    let result_slot: u64 = match slot < 512 {
+        true -> {
+            program.code[slot] = |rtypes|::Instruction {
+                op: opcode,
+                byte: byte,
+                codepoint: 0u32,
+                next: 0,
+                branch: branch,
+                lazy: lazy
+            };
+            program.count = slot + 1;
+            slot
+        },
+        false -> {
+            program.count = 513;
+            512
+        }
+    };
+    result_slot
+}
+
+machine emit_codepoint(
+    program: @mutable |rtypes|::RegexProgram,
+    opcode: |rtypes|::Op,
+    codepoint: u32
+) -> u64 {
+    let slot: u64 = program.count;
+    let result_slot: u64 = match slot < 512 {
+        true -> {
+            program.code[slot] = |rtypes|::Instruction {
+                op: opcode,
+                byte: 0u8,
+                codepoint: codepoint,
+                next: 0,
+                branch: 0,
+                lazy: false
+            };
+            program.count = slot + 1;
+            slot
+        },
+        false -> {
+            program.count = 513;
+            512
+        }
+    };
+    result_slot
+}
+
+machine unicode_fold_atom(
+    program: @mutable |rtypes|::RegexProgram,
+    folded_codepoint: u32
+) -> Fragment {
+    let slot: u64 = emit_codepoint(program, |rtypes|::Op::UnicodeCharFold, folded_codepoint);
+    mutable empty_facts: Facts;
+    Fragment {
+        base: slot,
+        entry: slot,
+        exit: slot,
+        facts: empty_facts,
+        present: true
+    }
+}
+
+machine utf8_bytes_fragment(
+    program: @mutable |rtypes|::RegexProgram,
+    pattern: @[u8],
+    offset: u64,
+    end: u64,
+    accumulated: Fragment
+) -> Fragment
+    terminates?
+{
+    let in_bounds: bool8 = offset < end && offset < pattern.length;
+    let next_accumulated: Fragment = match in_bounds {
+        true -> {
+            let step_fragment: Fragment = atom(program, literal(pattern[offset]), false);
+            join(program, accumulated, step_fragment)
+        },
+        false -> accumulated
+    };
+    transition in_bounds && offset < end && offset < pattern.length {
+        true -> utf8_bytes_fragment(program, pattern, offset + 1u64, end, next_accumulated),
+        false -> accumulated
+    }
+}
+
+machine patch(
+    program: @mutable |rtypes|::RegexProgram,
+    slot: u64,
+    target: u64
+) {
+    match slot < 512 {
+        true -> {
+            program.code[slot].next = target;
+        },
+        false -> {}
+    };
+}
+
+machine atom(
+    program: @mutable |rtypes|::RegexProgram,
+    item: Symbol,
+    insensitive: bool8
+) -> Fragment {
+    let opcode: |rtypes|::Op = match single(item) && insensitive {
+        true -> |rtypes|::Op::ByteInsensitive,
+        false -> item.op
+    };
+    let slot: u64 = emit(program, opcode, item.byte, 0, false);
+    Fragment {
+        base: slot,
+        entry: slot,
+        exit: slot,
+        facts: facts_for(item, insensitive),
+        present: true
+    }
+}
+
+machine join(
+    program: @mutable |rtypes|::RegexProgram,
+    left: Fragment,
+    right: Fragment
+) -> Fragment
+    terminates?
+{
+    let result_fragment: Fragment = match left.present {
+        false -> right,
+        true -> {
+            patch(program, left.exit, right.entry);
+            Fragment {
+                base: left.base,
+                entry: left.entry,
+                exit: right.exit,
+                facts: sequence(left.facts, right.facts),
+                present: true
+            }
+        }
+    };
+    result_fragment
+}
+
+machine choice(
+    program: @mutable |rtypes|::RegexProgram,
+    left: Fragment,
+    right: Fragment
+) -> Fragment
+    terminates?
+{
+    let result_fragment: Fragment = match left.present {
+        false -> right,
+        true -> {
+            let entry: u64 = emit(program, |rtypes|::Op::Split, 0, left.entry, false);
+            let exit: u64 = emit(program, |rtypes|::Op::Jump, 0, 0, false);
+            patch(program, entry, right.entry);
+            patch(program, left.exit, exit);
+            patch(program, right.exit, exit);
+            Fragment {
+                base: left.base,
+                entry: entry,
+                exit: exit,
+                facts: alternatives(left.facts, right.facts),
+                present: true
+            }
+        }
+    };
+    result_fragment
+}
+
+data Repeat [copy] {
+    minimum: u64;
+    maximum: u64;
+    unbounded: bool8;
+    lazy: bool8;
+}
+
+machine number(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    value: u64
+) -> u64
+    terminates?
+{
+    let byte: u8 = |rtypes|::at(pattern, cursor.pos);
+    let is_overflow: bool8 = value > 512;
+    let is_digit: bool8 = !is_overflow && byte >= 48 && byte <= 57;
+    match {
+        is_overflow -> {
+            cursor.full = true;
+        },
+        is_digit -> {
+            _ = take(pattern, cursor);
+        },
+        _ -> {}
+    };
+    let next_value: u64 = match is_digit {
+        true -> value * 10 + ((byte as u64) - 48),
+        false -> value
+    };
+    transition {
+        is_overflow -> 0,
+        is_digit -> number(pattern, cursor, next_value),
+        _ -> (value)
+    }
+}
+
+machine bounds(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    repeat: @mutable Repeat
+)
+    terminates?
+{
+    match |rtypes|::digit(|rtypes|::at(pattern, cursor.pos)) {
+        false -> {
+            cursor.invalid = true;
+        },
+        true -> {
+            let minimum: u64 = number(pattern, cursor, 0);
+            repeat.minimum = minimum;
+            match {
+                eat(pattern, cursor, 125) -> {
+                    repeat.maximum = minimum;
+                },
+                eat(pattern, cursor, 44) -> {
+                    match {
+                        eat(pattern, cursor, 125) -> {
+                            repeat.unbounded = true;
+                        },
+                        |rtypes|::digit(|rtypes|::at(pattern, cursor.pos)) -> {
+                            let maximum: u64 = number(pattern, cursor, 0);
+                            repeat.maximum = maximum;
+                            cursor.invalid = maximum < minimum || !eat(pattern, cursor, 125);
+                        },
+                        _ -> {
+                            cursor.invalid = true;
+                        }
+                    };
+                },
+                _ -> {
+                    cursor.invalid = true;
+                }
+            };
+        }
+    };
+}
+
+machine read_repeat(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    repeat: @mutable Repeat
+)
+    terminates?
+{
+    let byte: u8 = take(pattern, cursor);
+    match byte {
+        42 -> {
+            repeat.unbounded = true;
+        },
+        43 -> {
+            repeat.minimum = 1;
+            repeat.unbounded = true;
+        },
+        63 -> {
+            repeat.maximum = 1;
+        },
+        _ -> bounds(pattern, cursor, repeat)
+    };
+}
+
+// Copy only the body. Internal targets are relocated, the sole
+// external edge is patched by the caller. Class masks stay shared.
+machine duplicate(
+    program: @mutable |rtypes|::RegexProgram,
+    source: u64,
+    end: u64,
+    shift: u64
+)
+    terminates?
+{
+    let can_copy: bool8 = source < end && source < 512 && shift <= 512 && source + shift < 512;
+    mutable should_continue: bool8 = false;
+    match can_copy {
+        true -> {
+            let original: |rtypes|::Instruction = program.code[source];
+            let destination: u64 = source + shift;
+            match original.next <= 512 && original.branch <= 512 {
+                true -> {
+                    program.code[destination] = |rtypes|::Instruction {
+                        op: original.op,
+                        byte: original.byte,
+                        codepoint: original.codepoint,
+                        lazy: original.lazy,
+                        next: original.next + shift,
+                        branch: original.branch + shift
+                    };
+                    program.count = destination + 1;
+                    should_continue = true;
+                },
+                false -> {
+                    program.count = 513;
+                }
+            };
+        },
+        false -> {
+            match source < end {
+                true -> {
+                    program.count = 513;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition should_continue && source < 512 {
+        true -> duplicate(program, source + 1, end, shift),
+        false -> {}
+    }
+}
+
+machine optional_facts(
+    body: Facts
+) -> Facts {
+    mutable facts: Facts;
+    facts.nullable = true;
+    facts.fixed = body.fixed && body.head.size == 0;
+    facts
+}
+
+// Build from right to left. All bounded skips go directly to the
+// common exit, so declining one repetition declines the rest.
+machine prepend_copies(
+    program: @mutable |rtypes|::RegexProgram,
+    body: Fragment,
+    end: u64,
+    repeat: Repeat,
+    remaining: u64,
+    result_body: @mutable Fragment
+)
+    terminates?
+{
+    let dest: u64 = program.count;
+    mutable should_continue: bool8 = false;
+    match {
+        remaining == 0 || dest > 512 -> {},
+        dest >= body.base && dest <= 512 && body.entry < 512 && body.exit < 512 && remaining > 0 -> {
+            let shift: u64 = dest - body.base;
+            duplicate(program, body.base, end, shift);
+            let entry: u64 = body.entry + shift;
+            patch(program, body.exit + shift, result_body.entry);
+            match remaining > repeat.minimum {
+                true -> {
+                    let split: u64 = emit(program, |rtypes|::Op::Split, 0, entry, repeat.lazy);
+                    patch(program, split, result_body.exit);
+                    result_body.entry = split;
+                },
+                false -> {
+                    result_body.entry = entry;
+                    result_body.facts = sequence(body.facts, result_body.facts);
+                }
+            };
+            should_continue = true;
+        },
+        _ -> {
+            program.count = 513;
+        }
+    };
+    transition should_continue && remaining > 0 {
+        true -> prepend_copies(program, body, end, repeat, remaining - 1, result_body),
+        false -> {}
+    }
+}
+
+machine make_optional(
+    program: @mutable |rtypes|::RegexProgram,
+    body: @mutable Fragment,
+    lazy: bool8
+) {
+    let exit: u64 = emit(program, |rtypes|::Op::Jump, 0, 0, false);
+    let split: u64 = emit(program, |rtypes|::Op::Split, 0, body.entry, lazy);
+    patch(program, split, exit);
+    patch(program, body.exit, exit);
+    body.entry = split;
+    body.exit = exit;
+    body.facts = optional_facts(body.facts);
+}
+
+// When a fixed string repeats, the required copies also form a suffix
+// regardless of how many optional copies the VM ultimately consumes.
+machine repeat_body(
+    program: @mutable |rtypes|::RegexProgram,
+    body: Fragment,
+    repeat: Repeat
+) -> Fragment
+    terminates?
+{
+    mutable built: Fragment = lower_repeat(program, body, repeat);
+    match body.facts.fixed && repeat.minimum > 0 {
+        true -> {
+            built.facts.tail = built.facts.head;
+        },
+        false -> {}
+    };
+    built
+}
+
+machine lower_repeat(
+    program: @mutable |rtypes|::RegexProgram,
+    body: Fragment,
+    repeat: Repeat
+) -> Fragment
+    terminates?
+{
+    let end: u64 = program.count;
+    mutable built: Fragment = body;
+    let result_fragment: Fragment = match {
+        end > 512 -> body,
+        repeat.unbounded -> {
+            let split: u64 = emit(program, |rtypes|::Op::Split, 0, body.entry, repeat.lazy);
+            patch(program, body.exit, split);
+            built.exit = split;
+            match {
+                repeat.minimum > 0 -> {
+                    built.facts.fixed = body.facts.fixed && body.facts.head.size == 0;
+                    built.facts.pure = false;
+                    prepend_copies(program, body, end, repeat, repeat.minimum - 1, @mutable built);
+                    built
+                },
+                body.facts.nullable -> {
+                    // (nullable+)? preserves priority on the first empty pass.
+                    make_optional(program, @mutable built, repeat.lazy);
+                    built
+                },
+                _ -> {
+                    built.entry = split;
+                    built.facts = optional_facts(body.facts);
+                    built
+                }
+            }
+        },
+        repeat.maximum > 0 -> {
+            let remaining: u64 = repeat.maximum - 1;
+            match repeat.minimum < repeat.maximum {
+                true -> {
+                    make_optional(program, @mutable built, repeat.lazy);
+                    prepend_copies(program, body, end, repeat, remaining, @mutable built);
+                    built
+                },
+                false -> {
+                    prepend_copies(program, body, end, repeat, remaining, @mutable built);
+                    built
+                }
+            }
+        },
+        _ -> {
+            program.count = body.base;
+            atom(program, special(|rtypes|::Op::Jump), false)
+        }
+    };
+    result_fragment
+}
+
+data MultiCollector [copy] {
+    possible: bool8;
+    all_pure: bool8;
+    has_folded: bool8;
+    has_sensitive: bool8;
+    count: u64;
+    used_bytes: u64;
+    bytes: [u8; 4096];
+    starts: [u64; 64];
+    lengths: [u64; 64];
+}
+
+machine new_multi_collector(
+) -> MultiCollector {
+    mutable collector: MultiCollector;
+    collector.possible = true;
+    collector.all_pure = true;
+    collector
+}
+
+machine copy_run_to_multi(
+    collector: @mutable MultiCollector,
+    source: @Run,
+    dest_start: u64,
+    index: u64
+)
+    terminates?
+{
+    let should_continue: bool8 = index < source.size && index < 64u64 && dest_start +| index < 4096u64;
+    match should_continue {
+        true -> {
+            collector.bytes[dest_start +| index] = source.bytes[index];
+        },
+        false -> {}
+    };
+    transition should_continue && index < 64u64 {
+        true -> copy_run_to_multi(collector, source, dest_start, index + 1u64),
+        false -> {}
+    }
+}
+
+machine record_multi_branch(
+    collector: @mutable MultiCollector,
+    facts: @Facts
+)
+    terminates?
+{
+    let length: u64 = facts.head.size;
+    let count: u64 = collector.count;
+    let start: u64 = collector.used_bytes;
+    match {
+        !collector.possible -> {},
+        length == 0u64 || count >= 64u64 || start +| length > 4096u64 -> {
+            collector.possible = false;
+        },
+        _ -> {
+            copy_run_to_multi(collector, @facts.head, start, 0u64);
+            collector.starts[count] = start;
+            collector.lengths[count] = length;
+            collector.used_bytes = start +| length;
+            collector.count = count + 1u64;
+            collector.all_pure = collector.all_pure && facts.fixed && facts.pure && !facts.head.truncated;
+            collector.has_folded = collector.has_folded || facts.head.folded;
+            collector.has_sensitive = collector.has_sensitive || facts.head.sensitive;
+        }
+    };
+}
+
+machine build_multi_hint(
+    collector: @MultiCollector,
+    single_hint: @|rtypes|::LiteralHint,
+    whole_word: bool8,
+    whole_line: bool8
+) -> |rtypes|::MultiLiteralHint {
+    let is_pure_multi: bool8 = collector.all_pure && !whole_word && !whole_line && !(collector.has_folded && collector.has_sensitive);
+    let activate: bool8 = collector.possible && collector.count >= 2u64 && collector.count <= 64u64 && (single_hint.prefix_len < 2u64 || !single_hint.is_prefix
+        || is_pure_multi);
+    let result_hint: |rtypes|::MultiLiteralHint = match activate {
+        true ->
+            |rtypes|::MultiLiteralHint {
+                active: true,
+                is_pure_multi_literal: is_pure_multi,
+                line_anchored: false,
+                case_insensitive: collector.has_folded,
+                pattern_count: collector.count,
+                pattern_bytes: collector.bytes,
+                pattern_starts: collector.starts,
+                pattern_lengths: collector.lengths
+            },
+        false -> {
+            mutable empty: |rtypes|::MultiLiteralHint;
+            empty
+        }
+    };
+    result_hint
+}
+
+data Frame [copy] {
+    previous: Fragment;
+    branch: Fragment;
+    flags: RegexFlags;
+}
+
+data Parser {
+    current: Frame;
+    saved: [Frame; 64];
+    depth: u64;
+    multi: MultiCollector;
+}
+
+machine finish_branch(
+    program: @mutable |rtypes|::RegexProgram,
+    frame: @mutable Frame,
+    collector: @mutable MultiCollector,
+    top_level: bool8
+)
+    terminates?
+{
+    let branch: Fragment = match frame.branch.present {
+        true -> frame.branch,
+        false -> atom(program, special(|rtypes|::Op::Jump), false)
+    };
+    match top_level {
+        true -> record_multi_branch(collector, @branch.facts),
+        false -> {}
+    };
+    frame.previous = choice(program, frame.previous, branch);
+    frame.branch.present = false;
+}
+
+machine quantifier(
+    byte: u8
+) -> bool8 {
+    byte == 42 || byte == 43 || byte == 63 || byte == 123
+}
+
+machine push_atom(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    program: @mutable |rtypes|::RegexProgram,
+    frame: @mutable Frame,
+    body: Fragment
+)
+    terminates?
+{
+    match !cursor.invalid && quantifier(|rtypes|::at(pattern, cursor.pos)) {
+        true -> {
+            mutable repeat: Repeat;
+            read_repeat(pattern, cursor, @mutable repeat);
+            repeat.lazy = eat(pattern, cursor, 63);
+            match cursor.invalid || cursor.full {
+                true -> {},
+                false -> {
+                    let repeated: Fragment = repeat_body(program, body, repeat);
+                    frame.branch = join(program, frame.branch, repeated);
+                }
+            };
+        },
+        false -> {
+            frame.branch = join(program, frame.branch, body);
+        }
+    };
+}
+
+machine open_frame(
+    parser: @mutable Parser,
+    cursor: @mutable Cursor,
+    flags: RegexFlags
+) {
+    let depth: u64 = parser.depth;
+    match depth < 64 {
+        true -> {
+            parser.saved[depth] = parser.current;
+            parser.depth = depth + 1;
+            mutable fresh: Frame;
+            fresh.flags = flags;
+            parser.current = fresh;
+        },
+        false -> {
+            cursor.full = true;
+        }
+    };
+}
+
+// A flag group changes the current frame or opens a new, scoped frame.
+machine read_flags(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    flags: @mutable RegexFlags,
+    enabled: bool8,
+    seen_flag: bool8
+)
+    terminates?
+{
+    mutable should_continue: bool8 = false;
+    mutable next_enabled: bool8 = enabled;
+    mutable next_seen_flag: bool8 = seen_flag;
+    match {
+        eat(pattern, cursor, 105) -> {
+            flags.insensitive = enabled;
+            next_seen_flag = true;
+            should_continue = true;
+        },
+        eat(pattern, cursor, 115) -> {
+            flags.dot_matches_newline = enabled;
+            next_seen_flag = true;
+            should_continue = true;
+        },
+        eat(pattern, cursor, 109) -> {
+            flags.multiline_anchors = enabled;
+            next_seen_flag = true;
+            should_continue = true;
+        },
+        eat(pattern, cursor, 117) -> {
+            flags.unicode = enabled;
+            next_seen_flag = true;
+            should_continue = true;
+        },
+        enabled && eat(pattern, cursor, 45) -> {
+            next_enabled = false;
+            next_seen_flag = false;
+            should_continue = true;
+        },
+        _ -> {
+            cursor.invalid = !seen_flag;
+        }
+    };
+    transition should_continue {
+        true -> read_flags(pattern, cursor, flags, next_enabled, next_seen_flag),
+        false -> {}
+    }
+}
+
+machine opening(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    parser: @mutable Parser
+)
+    terminates?
+{
+    mutable flags: RegexFlags = parser.current.flags;
+    match {
+        !eat(pattern, cursor, 63) -> open_frame(parser, cursor, flags),
+        eat(pattern, cursor, 58) -> open_frame(parser, cursor, flags),
+        _ -> {
+            read_flags(pattern, cursor, @mutable flags, true, false);
+            match {
+                cursor.invalid -> {},
+                eat(pattern, cursor, 41) -> {
+                    parser.current.flags = flags;
+                },
+                eat(pattern, cursor, 58) -> open_frame(parser, cursor, flags),
+                _ -> {
+                    cursor.invalid = true;
+                }
+            };
+        }
+    };
+}
+
+machine parse_token(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    program: @mutable |rtypes|::RegexProgram,
+    parser: @mutable Parser
+)
+    terminates?
+{
+    let byte: u8 = take(pattern, cursor);
+    let depth: u64 = parser.depth;
+    match {
+        byte == 40 -> opening(pattern, cursor, parser),
+        byte == 41 && depth > 0 && depth <= 64 -> {
+            finish_branch(program, @mutable parser.current, @mutable parser.multi, false);
+            let body: Fragment = parser.current.previous;
+            parser.depth = depth - 1;
+            parser.current = parser.saved[depth - 1];
+            push_atom(pattern, cursor, program, @mutable parser.current, body);
+        },
+        byte == 124 -> finish_branch(program, @mutable parser.current, @mutable parser.multi, depth == 0u64),
+        byte == 41 || quantifier(byte) -> {
+            cursor.invalid = true;
+        },
+        _ -> {
+            let flags: RegexFlags = parser.current.flags;
+            match flags.unicode && byte >= 128u8 && cursor.pos > 0u64 && cursor.pos <= pattern.length {
+                true -> {
+                    let token_start: u64 = cursor.pos - 1u64;
+                    let decoded: |unicode|::DecodedCodepoint = |unicode|::decode_utf8(pattern, token_start);
+                    match decoded.valid && decoded.width > 1u64 && token_start < pattern.length && decoded.width <= pattern.length - token_start {
+                        true -> {
+                            let token_end: u64 = token_start +| decoded.width;
+                            cursor.pos = token_end;
+                            mutable empty_fragment: Fragment;
+                            let body: Fragment = match flags.insensitive {
+                                true -> unicode_fold_atom(program, |unicode|::unicode_fold_simple(decoded.codepoint)),
+                                false -> utf8_bytes_fragment(program, pattern, token_start, token_end, empty_fragment)
+                            };
+                            push_atom(pattern, cursor, program, @mutable parser.current, body);
+                        },
+                        false -> {
+                            let item: Symbol = literal(byte);
+                            let body: Fragment = atom(program, item, flags.insensitive);
+                            push_atom(pattern, cursor, program, @mutable parser.current, body);
+                        }
+                    };
+                },
+                false -> {
+                    let item: Symbol = atom_symbol(pattern, cursor, program, byte, flags);
+                    let body: Fragment = atom(program, item, flags.insensitive);
+                    push_atom(pattern, cursor, program, @mutable parser.current, body);
+                }
+            };
+        }
+    };
+}
+
+machine parse(
+    pattern: @[u8],
+    cursor: @mutable Cursor,
+    program: @mutable |rtypes|::RegexProgram,
+    parser: @mutable Parser
+)
+    terminates?
+{
+    let should_stop: bool8 = cursor.invalid || cursor.full || program.count > 512;
+    let has_more: bool8 = !should_stop && cursor.pos < pattern.length;
+    match {
+        should_stop -> {},
+        has_more -> parse_token(pattern, cursor, program, parser),
+        parser.depth != 0 -> {
+            cursor.invalid = true;
+        },
+        _ -> finish_branch(program, @mutable parser.current, @mutable parser.multi, true)
+    };
+    transition has_more {
+        true -> parse(pattern, cursor, program, parser),
+        false -> {}
+    }
+}
+
+machine wrap(
+    program: @mutable |rtypes|::RegexProgram,
+    body: @mutable Fragment,
+    start: |rtypes|::Op,
+    end: |rtypes|::Op
+) {
+    let entry: u64 = emit(program, start, 0, 0, false);
+    let exit: u64 = emit(program, end, 0, 0, false);
+    patch(program, entry, body.entry);
+    patch(program, body.exit, exit);
+    body.entry = entry;
+    body.exit = exit;
+    body.facts.pure = false;
+}
+
+machine reset_program(
+    program: @mutable |rtypes|::RegexProgram
+) {
+    mutable empty: |rtypes|::LiteralHint;
+    mutable empty_multi: |rtypes|::MultiLiteralHint;
+    mutable empty_range: |rtypes|::RangeHint;
+    program.count = 0;
+    program.class_count = 0;
+    program.hint = empty;
+    program.multi_hint = empty_multi;
+    program.range_hint = empty_range;
+    program.prefilter_hint = |rtypes|::empty_prefilter_hint();
+    program.uses_unicode = false;
+    program.entry = 512;
+}
+
+machine finish_program(
+    program: @mutable |rtypes|::RegexProgram,
+    body: @mutable Fragment,
+    collector: @MultiCollector,
+    whole_word: bool8,
+    whole_line: bool8,
+    unicode: bool8
+) -> |types|::SearchError
+    terminates?
+{
+    // -w examines the bytes outside the match, even for punctuation.
+    match whole_word {
+        true ->
+            match unicode {
+                true -> wrap(program, body, |rtypes|::Op::UnicodeNoWordBefore, |rtypes|::Op::UnicodeNoWordAfter),
+                false -> wrap(program, body, |rtypes|::Op::AssertNoWordBefore, |rtypes|::Op::AssertNoWordAfter)
+            },
+        false -> {}
+    };
+    match whole_line {
+        true -> {
+            wrap(program, body, |rtypes|::Op::AssertLineStart, |rtypes|::Op::AssertLineEnd);
+            body.facts.anchored = true;
+        },
+        false -> {}
+    };
+    let accept: u64 = emit(program, |rtypes|::Op::Match, 0, 0, false);
+    let result_error: |types|::SearchError = match accept < 512 {
+        true -> {
+            patch(program, body.exit, accept);
+            program.entry = body.entry;
+            program.hint = hint_for(body.facts);
+            let base_multi: |rtypes|::MultiLiteralHint = build_multi_hint(collector, @program.hint, whole_word, whole_line);
+            let anchored_multi: |rtypes|::MultiLiteralHint = match base_multi.is_pure_multi_literal {
+                true -> base_multi,
+                false -> {
+                    let cand: |rtypes|::MultiLiteralHint = |pf_extract|::extract_anchored_multi_hint(program, whole_word, whole_line);
+                    match cand.active {
+                        true -> cand,
+                        false -> base_multi
+                    }
+                }
+            };
+            program.multi_hint = anchored_multi;
+            program.range_hint = |pf_extract|::extract_range_hint(program, whole_word, whole_line);
+            program.prefilter_hint = |pf_extract|::extract_prefilter_hint(program, whole_word, whole_line);
+            program.uses_unicode = |rtypes|::scan_has_unicode(program, 0u64);
+            |types|::SearchError::None
+        },
+        false -> |types|::SearchError::CapacityExceeded
+    };
+    result_error
+}
+
+// Emit literal atoms directly. This quotes even a trailing backslash or a
+// flag prefix without materializing an escaped copy of the pattern.
+machine parse_literal(
+    pattern: @[u8],
+    offset: u64,
+    program: @mutable |rtypes|::RegexProgram,
+    frame: @mutable Frame,
+    collector: @mutable MultiCollector
+)
+    terminates?
+{
+    let can_continue: bool8 = program.count < 512 && offset < pattern.length;
+    mutable next_offset: u64 = offset;
+    match {
+        program.count >= 512 -> {},
+        offset < pattern.length -> {
+            match frame.flags.unicode && frame.flags.insensitive && pattern[offset] >= 128u8 {
+                true -> {
+                    let decoded: |unicode|::DecodedCodepoint = |unicode|::decode_utf8(pattern, offset);
+                    match decoded.valid && decoded.width > 1u64 && decoded.width <= pattern.length - offset {
+                        true -> {
+                            let item: Fragment = unicode_fold_atom(program, |unicode|::unicode_fold_simple(decoded.codepoint));
+                            frame.branch = join(program, frame.branch, item);
+                            next_offset = offset + decoded.width;
+                        },
+                        false -> {
+                            let item: Fragment = atom(program, literal(pattern[offset]), frame.flags.insensitive);
+                            frame.branch = join(program, frame.branch, item);
+                            next_offset = offset + 1;
+                        }
+                    };
+                },
+                false -> {
+                    let item: Fragment = atom(program, literal(pattern[offset]), frame.flags.insensitive);
+                    frame.branch = join(program, frame.branch, item);
+                    next_offset = offset + 1;
+                }
+            };
+        },
+        _ -> finish_branch(program, frame, collector, true)
+    };
+    transition can_continue {
+        true -> parse_literal(pattern, next_offset, program, frame, collector),
+        false -> {}
+    }
+}
+
+// Reuse one frame stack across alternatives, resetting flags |rtypes|::at each span.
+// Each branch has its own parser boundary, just like (?:first)|(?:second).
+machine compile_branches(
+    patterns_bytes: @[u8],
+    starts: @[u64],
+    lengths: @[u64],
+    pattern_count: u64,
+    index: u64,
+    literal_mode: bool8,
+    flags: RegexFlags,
+    program: @mutable |rtypes|::RegexProgram,
+    parser: @mutable Parser,
+    body: @mutable Fragment
+) -> |types|::SearchError
+    terminates?
+{
+    mutable should_continue: bool8 = false;
+    mutable result_error: |types|::SearchError = |types|::SearchError::None;
+    match {
+        program.count >= 512 -> {
+            result_error = |types|::SearchError::CapacityExceeded;
+        },
+        index == pattern_count -> {
+            result_error = |types|::SearchError::None;
+        },
+        index >= starts.length || index >= lengths.length -> {
+            result_error = |types|::SearchError::InvalidArgument;
+        },
+        _ -> {
+            let start: u64 = starts[index];
+            let end: u64 = start +% lengths[index];
+            match end < start || end > patterns_bytes.length {
+                true -> {
+                    result_error = |types|::SearchError::InvalidArgument;
+                },
+                false -> {
+                    let pattern: @[u8] = @patterns_bytes[start..end];
+                    mutable cursor: Cursor;
+                    parser.current.flags = flags;
+                    parser.current.previous.present = false;
+                    parser.current.branch.present = false;
+                    match literal_mode {
+                        true -> parse_literal(pattern, 0, program, @mutable parser.current, @mutable parser.multi),
+                        false -> parse(pattern, @mutable cursor, program, parser)
+                    };
+                    match {
+                        cursor.full || program.count >= 512 -> {
+                            result_error = |types|::SearchError::CapacityExceeded;
+                        },
+                        cursor.invalid -> {
+                            result_error = |types|::SearchError::InvalidPattern;
+                        },
+                        _ -> {
+                            $body = choice(program, $body, parser.current.previous);
+                            should_continue = true;
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition should_continue && index < pattern_count {
+        true -> compile_branches(patterns_bytes, starts, lengths, pattern_count, index + 1, literal_mode, flags, program, parser, body),
+        false -> result_error
+    }
+}
+
+public machine compile_multi_pattern_with_unicode(
+    patterns_bytes: @[u8],
+    starts: @[u64],
+    lengths: @[u64],
+    pattern_count: u64,
+    literal_mode: bool8,
+    case_insensitive: bool8,
+    whole_word: bool8,
+    whole_line: bool8,
+    dot_matches_newline: bool8,
+    multiline_anchors: bool8,
+    unicode: bool8,
+    output: @mutable |rtypes|::RegexProgram
+) -> |types|::SearchError
+    terminates?
+{
+    reset_program(output);
+    let result_error: |types|::SearchError = match {
+        pattern_count == 0 || pattern_count > starts.length || pattern_count > lengths.length -> |types|::SearchError::InvalidArgument,
+        _ -> {
+            mutable parser: Parser;
+            parser.multi = new_multi_collector();
+            mutable body: Fragment;
+            let flags: RegexFlags = RegexFlags {
+                insensitive: case_insensitive,
+                dot_matches_newline: dot_matches_newline,
+                multiline_anchors: multiline_anchors,
+                unicode: unicode
+            };
+            let result: |types|::SearchError = compile_branches(
+                patterns_bytes,
+                starts,
+                lengths,
+                pattern_count,
+                0,
+                literal_mode,
+                flags,
+                output,
+                @mutable parser,
+                @mutable body
+            );
+            match result {
+                |types|::SearchError::None -> finish_program(output, @mutable body, @parser.multi, whole_word, whole_line, unicode),
+                _ -> result
+            }
+        }
+    };
+    result_error
+}
+
+public machine compile_multi_pattern(
+    patterns_bytes: @[u8],
+    starts: @[u64],
+    lengths: @[u64],
+    pattern_count: u64,
+    literal_mode: bool8,
+    case_insensitive: bool8,
+    whole_word: bool8,
+    whole_line: bool8,
+    dot_matches_newline: bool8,
+    multiline_anchors: bool8,
+    output: @mutable |rtypes|::RegexProgram
+) -> |types|::SearchError
+    terminates?
+{
+    compile_multi_pattern_with_unicode(
+        patterns_bytes,
+        starts,
+        lengths,
+        pattern_count,
+        literal_mode,
+        case_insensitive,
+        whole_word,
+        whole_line,
+        dot_matches_newline,
+        multiline_anchors,
+        true,
+        output
+    )
+}
+
+machine compile_single(
+    pattern: @[u8],
+    case_insensitive: bool8,
+    whole_word: bool8,
+    whole_line: bool8,
+    dot_matches_newline: bool8,
+    multiline_anchors: bool8,
+    unicode: bool8,
+    output: @mutable |rtypes|::RegexProgram
+) -> |types|::SearchError
+    terminates?
+{
+    let starts: [u64; 1] = [0];
+    let lengths: [u64; 1] = [pattern.length];
+    compile_multi_pattern_with_unicode(
+        pattern,
+        @starts[..],
+        @lengths[..],
+        1,
+        false,
+        case_insensitive,
+        whole_word,
+        whole_line,
+        dot_matches_newline,
+        multiline_anchors,
+        unicode,
+        output
+    )
+}
+
+public machine compile_regex_with_options(
+    pattern: @[u8],
+    case_insensitive: bool8,
+    dot_matches_newline: bool8,
+    multiline_anchors: bool8,
+    output: @mutable |rtypes|::RegexProgram
+) -> |types|::SearchError
+    terminates?
+{
+    compile_single(pattern, case_insensitive, false, false, dot_matches_newline, multiline_anchors, true, output)
+}
+
+public machine compile_regex_with_unicode(
+    pattern: @[u8],
+    case_insensitive: bool8,
+    word_regexp: bool8,
+    line_regexp: bool8,
+    unicode: bool8,
+    program: @mutable |rtypes|::RegexProgram
+) -> |rtypes|::CompileResult
+    terminates?
+{
+    let result: |types|::SearchError = compile_single(pattern, case_insensitive, word_regexp, line_regexp, false, true, unicode, program);
+    transition result {
+        |types|::SearchError::None -> |rtypes|::CompileResult::Ok,
+        |types|::SearchError::CapacityExceeded -> |rtypes|::CompileResult::CapacityExceeded,
+        _ -> |rtypes|::CompileResult::InvalidPattern
+    }
+}
+
+// Existing callers supply -w and -x and expect ^ and $ to recognize line
+// boundaries, including when find_next receives a buffer with several lines.
+public machine compile_regex(
+    pattern: @[u8],
+    case_insensitive: bool8,
+    word_regexp: bool8,
+    line_regexp: bool8,
+    program: @mutable |rtypes|::RegexProgram
+) -> |rtypes|::CompileResult
+    terminates?
+{
+    compile_regex_with_unicode(pattern, case_insensitive, word_regexp, line_regexp, true, program)
+}
+
+// Pending roots are kept in priority order. The inverse dense lookup

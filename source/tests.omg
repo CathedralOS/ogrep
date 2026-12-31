@@ -4,8 +4,8 @@
 use source/application/cli.omg;
 use source/application/output.omg;
 use source/subsystems/matching/encoding.omg;
-use source/subsystems/matching/literal.omg;
-use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/kernels/tests.omg as kernel_tests;
+use source/subsystems/matching/regex/tests.omg as regex_tests;
 use source/subsystems/traversal/walker.omg;
 use source/subsystems/traversal/glob.omg;
 use source/subsystems/matching/teddy.omg;
@@ -37,7 +37,7 @@ public machine test_literal_suite()
     terminates?
     crashes? Trap
 {
-    |literal|::test_literal();
+    |kernel_tests|::test_literal();
 }
 
 public machine test_regex_suite()
@@ -45,7 +45,7 @@ public machine test_regex_suite()
     terminates?
     crashes? Trap
 {
-    |regex|::test_regex();
+    |regex_tests|::test_regex();
 }
 
 public machine test_walker_suite()

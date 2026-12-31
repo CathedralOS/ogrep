@@ -1,0 +1,1026 @@
+// Unit test suite for regex parser, prefilter extractors, Thompson VM, lazy DFA,
+// Shift-Or, and anchored-suffix fast-reject verifiers.
+// Invoked from source/tests.omg::test_regex_suite().
+
+use source/foundation/types.omg;
+use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/unicode.omg;
+use {omega}/language/core/collections/slice.omg;
+
+data Fixture {
+    program: |rtypes|::RegexProgram;
+    scratch: |rtypes|::RegexScratch;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine prepare(
+    fixture: @mutable Fixture,
+    pattern: @[u8],
+    insensitive: bool8,
+    words: bool8,
+    lines: bool8
+)
+    terminates?
+    crashes? Trap
+{
+    let compile_status: |rtypes|::CompileResult = |regex|::compile_regex(pattern, insensitive, words, lines, @mutable fixture.program);
+    transition compile_status {
+        |rtypes|::CompileResult::Ok -> {},
+        _ -> {
+            crash Trap;
+        }
+    }
+}
+
+machine expect_span(
+    result_span: |types|::FindSpanResult,
+    expected_start: u64,
+    expected_end: u64
+)
+    crashes? Trap
+{
+    transition result_span {
+        |types|::FindSpanResult::Found { start, end } -> check(start == expected_start && end == expected_end),
+        _ -> {
+            crash Trap;
+        }
+    }
+}
+
+machine expect(
+    fixture: @mutable Fixture,
+    pattern: @[u8],
+    input: @[u8],
+    start: u64,
+    end: u64
+)
+    terminates?
+    crashes? Trap
+{
+    prepare(fixture, pattern, false, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, input, 0), start, end);
+}
+
+machine miss(
+    fixture: @mutable Fixture,
+    pattern: @[u8],
+    input: @[u8]
+)
+    terminates?
+    crashes? Trap
+{
+    prepare(fixture, pattern, false, false, false);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, input));
+}
+
+machine reject(
+    fixture: @mutable Fixture,
+    pattern: @[u8],
+    capacity: bool8
+)
+    terminates?
+    crashes? Trap
+{
+    let compile_status: |rtypes|::CompileResult = |regex|::compile_regex(pattern, false, false, false, @mutable fixture.program);
+    transition compile_status {
+        |rtypes|::CompileResult::Ok -> {
+            crash Trap;
+        },
+        |rtypes|::CompileResult::InvalidPattern -> check(!capacity),
+        |rtypes|::CompileResult::CapacityExceeded -> check(capacity)
+    }
+}
+
+machine test_priority(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    expect(fixture, "abc", "aabc", 1, 4);
+    expect(fixture, "a.c", "_abc", 1, 4);
+    miss(fixture, "a.c", "a\nc");
+    expect(fixture, "a*", "baaa", 0, 0);
+    expect(fixture, "a*", "aaa", 0, 3);
+    expect(fixture, "a+", "baaa", 1, 4);
+    expect(fixture, "a?", "aa", 0, 1);
+    expect(fixture, "a*?", "aaaa", 0, 0);
+    expect(fixture, "a+?", "aaaa", 0, 1);
+    expect(fixture, "a??", "aaaa", 0, 0);
+    expect(fixture, "a+?b", "aaab", 0, 4);
+    expect(fixture, "ab|abc", "xabc", 1, 3);
+    expect(fixture, "abc|ab", "xabc", 1, 4);
+    expect(fixture, "abcd|b", "abcx", 1, 2);
+    expect(fixture, "abcd|b", "abcd", 0, 4);
+    expect(fixture, "a|b|c", "zcb", 1, 2);
+    expect(fixture, "(ab|a)c", "xac", 1, 3);
+    expect(fixture, "a(?:bc|d)+", "xadbc!", 1, 5);
+    expect(fixture, "(|a)*", "aa", 0, 0);
+    expect(fixture, "(a?)*", "aa", 0, 2);
+    expect(fixture, "x|", "a", 0, 0);
+    expect(fixture, "", "", 0, 0);
+}
+
+machine test_repeats(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    expect(fixture, "a{2}", "baaa", 1, 3);
+    expect(fixture, "a{2,}", "baaaa", 1, 5);
+    expect(fixture, "a{2,4}", "baaaaa", 1, 5);
+    expect(fixture, "a{2,4}?", "baaaaa", 1, 3);
+    expect(fixture, "a{0,2}a", "aaa", 0, 3);
+    expect(fixture, "a{0}b", "ab", 1, 2);
+    expect(fixture, "(ab|cd){2,3}e", "xcdabcde", 1, 8);
+    expect(fixture, "(ab+){2,}", "ababbabbb", 0, 9);
+    miss(fixture, "(ab){2}", "aba");
+    expect(fixture, "(a?){25}a{25}", "aaaaaaaaaaaaaaaaaaaaaaaaa", 0, 25);
+    expect(fixture, "(a?){25}a{25}", "aaaaaaaaaaaaaaaaaaaaaaaaab", 0, 25);
+    miss(fixture, "(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+}
+
+machine test_classes(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    expect(fixture, "[abc]+", "xxcba", 2, 5);
+    expect(fixture, "[a-z]+", "9abc!", 1, 4);
+    expect(fixture, "[^0-9]+", "22ab1", 2, 4);
+    expect(fixture, "[]a]+", "aa]a", 0, 4);
+    expect(fixture, "[-a]+", "-a-", 0, 3);
+    expect(fixture, "[a-]+", "aa-", 0, 3);
+    expect(fixture, "[\\]\\-\\\\]+", "]-\\", 0, 3);
+    expect(fixture, "[\\d\\s\\w]+", "-9\t_z", 1, 5);
+    expect(fixture, "[\\D][\\W][\\S]", "3a_!x-?", 2, 5);
+    expect(fixture, "\\d+\\s\\w+", "x12\t_a", 1, 6);
+    expect(fixture, "\\D\\W\\S", "0a!9", 1, 4);
+    expect(fixture, "\\x41[\\x42-\\x44]", "xAC", 1, 3);
+    expect(fixture, "\\t\\r\\n", "\t\r\n", 0, 3);
+    expect(fixture, "\\.\\*\\+\\?\\|\\(\\)\\[\\]\\{\\}\\^\\$\\\\", ".*+?|()[]{}^$\\", 0, 14);
+}
+
+machine test_dfa(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    // The second "machine" starts while the first one's name still
+    // consumes bytes. A warm hit must not enter the VM, even |rtypes|::at EOF.
+    prepare(fixture, "\\bmachine\\s+[a-z_]+\\(", false, false, false);
+    expect_span(|regex|::find_in_line(@fixture.program, @mutable fixture.scratch, "machine machine foo(", 0), 8, 20);
+    let generation: u64 = fixture.scratch.closure.generation;
+    expect_span(|regex|::find_in_line(@fixture.program, @mutable fixture.scratch, "machine machine foo(", 0), 8, 20);
+    check(fixture.scratch.closure.generation == generation);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "amachine foo("));
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "amachine foo( machine x(", 1), 14, 24);
+
+    // A greedy match with a live continuation suffices for existence.
+    prepare(fixture, "a+", false, false, false);
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "aa"));
+    let warm: u64 = fixture.scratch.closure.generation;
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "aaaa"));
+    check(fixture.scratch.closure.generation == warm);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "aaaa", 0), 0, 4);
+
+    // Same shape and endpoints, different middle byte or class mask.
+    expect(fixture, "abc", "abc", 0, 3);
+    miss(fixture, "axc", "abc");
+    expect(fixture, "a[b]c", "abc", 0, 3);
+    miss(fixture, "a[x]c", "abc");
+    expect(fixture, "a\\Bb\\b", " ab!", 1, 3);
+    miss(fixture, "a\\bb\\b", " ab!");
+
+    // Three overlapping origins, then two earlier starts fail.
+    expect(fixture, "aaab", "aaaaab", 2, 6);
+    // Exhaust the rows in a single search, then reuse the same scratch.
+    expect(fixture, "a{63}", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, 63);
+    check(fixture.scratch.dfa.used == 63);
+    expect(fixture, "a{65}", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, 65);
+    expect(fixture, "a", "ba", 1, 2);
+}
+
+machine test_prepared(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    prepare(fixture, "^ab+[0-9]", false, false, false);
+    check(|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "ab1", true));
+    check(!|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "xabb1", true));
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "x\nabb1", true));
+    prepare(fixture, "\\Aab+", false, false, false);
+    check(|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "ab", true));
+    check(!|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "x\nab", true));
+    prepare(fixture, "^a?b", false, false, false);
+    check(!|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "b", false));
+
+    prepare(fixture, "\\bmachine\\s+[a-z_]+\\(", false, false, false);
+    check(|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(fixture.scratch.dfa.bits.accept != 0);
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "machine machine foo(", true));
+    check(!|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "amachine foo(", true));
+
+    prepare(fixture, "\\b!", false, false, false);
+    check(|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(!|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "! !!", true));
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "a!  ", true));
+
+    prepare(fixture, "\\ba+?ab", true, false, false);
+    check(|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "AAab", true));
+    check(!|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "ab xAab", true));
+
+    prepare(fixture, "a{63}", false, false, false);
+    check(|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(fixture.scratch.dfa.bits.accept != 0);
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true));
+    check(!|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true));
+
+    prepare(fixture, "(a+)+b", false, false, false);
+    check(|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(fixture.scratch.dfa.bits.accept == 0);
+    check(!|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "aaaaaaaaaaaaaaaaaaaaaaaaa", true));
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "aab", true));
+}
+
+machine test_anchored_suffix(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    let declaration: bool8 = plan_for(fixture, "\\bmachine\\s+[a-z_]+\\(", false, true);
+    check(fixture.scratch.anchored.prefix_len == 7);
+    check(fixture.scratch.anchored.prefix_step == 7);
+    check(fixture.scratch.anchored.all_required_match);
+    check_hit(fixture, declaration, "public machine read_byte(", 7, true);
+    check_hit(fixture, declaration, "machine x(", 0, true);
+    check_hit(fixture, declaration, "machine   scan_fold_exact_pair_blocks(", 0, true);
+    check_hit(fixture, declaration, "machines foo(", 0, false);
+    check_hit(fixture, declaration, "_machine foo(", 1, false);
+    check_hit(fixture, declaration, "machines machine foo(", 0, true);
+    check_hit(fixture, declaration, "machine machine foo(", 0, true);
+    check_hit(fixture, declaration, "machine! machine_ machine\tfoo(", 0, true);
+    check_hit(fixture, declaration, "machine ", 0, false);
+    check_hit(fixture, declaration, "machine_tail", 0, false);
+
+    let zebra: bool8 = plan_for(fixture, "ZEBRA_[A-Z_]+42", false, true);
+    check(fixture.scratch.anchored.prefix_len == 6);
+    check(fixture.scratch.anchored.prefix_step == 6);
+    check(!fixture.scratch.anchored.has_start_assert);
+    check(fixture.scratch.anchored.all_required_match);
+    check_hit(fixture, zebra, "ZEBRA_A42", 0, true);
+    check_hit(fixture, zebra, "xxZEBRA_LONG_IDENTIFIER_WITH_UNDERSCORES42yy", 2, true);
+    check_hit(fixture, zebra, "ZEBRA_42", 0, false);
+    check_hit(fixture, zebra, "ZEBRA_ABC41 ZEBRA_DEFG42", 0, true);
+    check_hit(fixture, zebra, "ZEBRA_ABC4", 0, false);
+
+    let tail_repeat: bool8 = plan_for(fixture, "foo[0-9]+", false, true);
+    check_hit(fixture, tail_repeat, "foo9", 0, true);
+    check_hit(fixture, tail_repeat, "foo0123456789", 0, true);
+    check_hit(fixture, tail_repeat, "foo9x", 0, true);
+    check_hit(fixture, tail_repeat, "foox", 0, false);
+
+    let folded_overlap: bool8 = plan_for(fixture, "aA[0-9]", true, true);
+    check(fixture.scratch.anchored.prefix_step == 1);
+    check_hit(fixture, folded_overlap, "AAa9", 0, true);
+
+    let folded: bool8 = plan_for(fixture, "Foo[0-9]+x", true, true);
+    check_hit(fixture, folded, "FOO1Y-fOo23X", 0, true);
+    check_hit(fixture, folded, "FOO1Y", 0, false);
+    let optional: bool8 = plan_for(fixture, "^id[0-9]*[a-z]?!$", false, true);
+    check_hit(fixture, optional, "id!", 0, true);
+    check_hit(fixture, optional, "id23a!", 0, true);
+    check_hit(fixture, optional, "id23a!x", 0, false);
+    check_hit(fixture, optional, " id!", 1, false);
+    check_hit(fixture, optional, "id? id!", 0, false);
+    check_hit(fixture, optional, "id?\nid!\r\n", 0, true);
+    let text: bool8 = plan_for(fixture, "\\Aid.\\z", false, true);
+    check_hit(fixture, text, "id?", 0, true);
+    check_hit(fixture, text, "id\nid!", 0, false);
+    let punctuation: bool8 = plan_for(fixture, "\\b!x\\b", false, true);
+    check_hit(fixture, punctuation, "!x", 0, false);
+    check_hit(fixture, punctuation, "a!x_", 1, false);
+    check_hit(fixture, punctuation, "a!x ", 1, true);
+    let overlap_hit: bool8 = plan_for(fixture, "aba[0-9]", false, true);
+    check_hit(fixture, overlap_hit, "ababa1", 0, true);
+    let prefix_loop: bool8 = plan_for(fixture, "ab+[0-9]", false, true);
+    check_hit(fixture, prefix_loop, "ab1", 0, true);
+    check_hit(fixture, prefix_loop, "abbb1", 0, true);
+    check_hit(fixture, prefix_loop, "abb!", 0, false);
+    let full: bool8 = plan_for(fixture, "x.{16}$", false, true);
+    check_hit(fixture, full, "x0123456789abcdef", 0, true);
+    check_hit(fixture, full, "x0123456789abcde", 0, false);
+    let too_long: bool8 = plan_for(fixture, "x.{17}$", false, false);
+    check_hit(fixture, too_long, "x0123456789abcdefg", 0, true);
+
+    // Greedy verification alone would reject these valid matches.
+    let overlap: bool8 = plan_for(fixture, "pre[a-z]+a", false, false);
+    check_hit(fixture, overlap, "preba", 0, true);
+    check_hit(fixture, overlap, "preb", 0, false);
+    let fixed: bool8 = plan_for(fixture, "pre[ab][ab]", false, true);
+    check_hit(fixture, fixed, "preaa", 0, true);
+    let neighbors: bool8 = plan_for(fixture, "pre[ab][ab]+", false, false);
+    check_hit(fixture, neighbors, "preaa", 0, true);
+    let nullable: bool8 = plan_for(fixture, "pre[a]+[b]?[a]", false, false);
+    check_hit(fixture, nullable, "preaa", 0, true);
+    let boundary: bool8 = plan_for(fixture, "pre[ a]+\\b", false, false);
+    check_hit(fixture, boundary, "prea  ", 0, true);
+    let interior: bool8 = plan_for(fixture, "[a-z]+a", false, false);
+    check_hit(fixture, interior, "aa", 0, true);
+    let mixed: bool8 = plan_for(fixture, "A(?i)b", false, false);
+    check_hit(fixture, mixed, "ab", 0, false);
+    check_hit(fixture, mixed, "aB AB", 0, true);
+    let shared: bool8 = plan_for(fixture, "cat[0-9]|cat!", false, false);
+    check_hit(fixture, shared, "cat? cat!", 0, true);
+    check_hit(fixture, shared, "cat?", 0, false);
+
+    machine plan_for(
+        fixture: @mutable Fixture,
+        pattern: @[u8],
+        insensitive: bool8,
+        ready: bool8
+    ) -> bool8
+        terminates?
+        crashes? Trap
+    {
+        prepare(fixture, pattern, insensitive, false, false);
+        let dfa_ok: bool8 = |regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch);
+        check(fixture.scratch.anchored.ready == ready);
+        dfa_ok
+    }
+
+    machine check_hit(
+        fixture: @mutable Fixture,
+        dfa_ok: bool8,
+        line: @[u8],
+        hit: u64,
+        expected: bool8
+    )
+        terminates?
+        crashes? Trap
+    {
+        check(|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, line, hit, dfa_ok) == expected);
+        check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, line, dfa_ok) == expected);
+    }
+}
+
+public machine test_regex()
+    terminates?
+    crashes? Trap
+{
+    |unicode|::test_unicode();
+    mutable fixture: Fixture;
+    expect_span(|regex|::find_regex_stub("ab+c", "aabbbc", 0, false), 1, 6);
+    test_priority(@mutable fixture);
+    test_dfa(@mutable fixture);
+    test_prepared(@mutable fixture);
+    test_anchored_suffix(@mutable fixture);
+    test_repeats(@mutable fixture);
+    test_classes(@mutable fixture);
+    test_assertions(@mutable fixture);
+    test_hints(@mutable fixture);
+    test_limits(@mutable fixture);
+    test_invalid(@mutable fixture);
+    test_regex_options(@mutable fixture);
+    test_multi_pattern(@mutable fixture);
+    test_unicode_regex(@mutable fixture);
+    test_multi_literal_hint(@mutable fixture);
+    test_range_hint(@mutable fixture);
+    test_prefilter_hint(@mutable fixture);
+    test_replacement();
+}
+
+machine compile_pair(
+    fixture: @mutable Fixture,
+    patterns: @[u8],
+    split: u64,
+    literal_mode: bool8,
+    insensitive: bool8,
+    whole_word: bool8,
+    whole_line: bool8
+)
+    terminates?
+    crashes? Trap
+{
+    let starts: [u64; 2] = [0, split];
+    let lengths: [u64; 2] = [split, patterns.length -| split];
+    check(|regex|::compile_multi_pattern(
+        patterns,
+        @starts[..],
+        @lengths[..],
+        2,
+        literal_mode,
+        insensitive,
+        whole_word,
+        whole_line,
+        false,
+        false,
+        @mutable fixture.program
+    ) in |types|::SearchError::None);
+}
+
+machine test_multi_pattern(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    compile_pair(fixture, "a+bfile.txt", 3, true, true, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "AAB A+B", 0), 4, 7);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "FILExtxt file.TXT", 0), 9, 17);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "aab filextxt"));
+    compile_pair(fixture, ".*+?|()[]{}^$\\other", 14, true, false, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, ".*+?|()[]{}^$\\", 0), 0, 14);
+
+    // Each pattern is parsed independently and retains input order.
+    compile_pair(fixture, "ababc", 2, false, false, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "abc", 0), 0, 2);
+    compile_pair(fixture, "(?i)foobar", 7, false, false, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "BAR FOO", 0), 4, 7);
+    compile_pair(fixture, "a+bfile\\.txt", 3, false, true, true, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "xaaab FILE.TXT!", 0), 6, 14);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "aabx file.txt_"));
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "!AAAB."));
+    compile_pair(fixture, "+end!", 1, true, false, true, false);
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, " + "));
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "a+ end!x"));
+    compile_pair(fixture, "red|blueg.+n", 8, false, false, false, true);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "redder green!"));
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "x\ngreen\r\nblue", 0), 2, 7);
+    compile_pair(fixture, "abc", 3, true, false, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "x", 0), 0, 0);
+
+    let starts: [u64; 2] = [1, 5];
+    let lengths: [u64; 2] = [3, 3];
+    check(|regex|::compile_multi_pattern("_a.b_^x$", @starts[..], @lengths[..], 2, false, false, false, false, true, true, @mutable fixture.program) in |types|::SearchError::None);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "a\nb", 0), 0, 3);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "y\nx\n", 0), 2, 3);
+    check(|regex|::compile_multi_pattern("_abc_[xx", @starts[..], @lengths[..], 2, false, false, false, false, false, false, @mutable fixture.program) in |types|::SearchError::InvalidPattern);
+    check(|regex|::compile_multi_pattern("_abc", @starts[..], @lengths[..], 2, false, false, false, false, false, false, @mutable fixture.program) in |types|::SearchError::InvalidArgument);
+    check(|regex|::compile_multi_pattern("", @starts[..], @lengths[..], 0, true, false, false, false, false, false, @mutable fixture.program) in |types|::SearchError::InvalidArgument);
+    check(|regex|::compile_multi_pattern("_abc_def", @starts[..], @lengths[..], 3, true, false, false, false, false, false, @mutable fixture.program) in |types|::SearchError::InvalidArgument);
+    let overflow: [u64; 1] = [|rtypes|::ALL_ONES];
+    check(|regex|::compile_multi_pattern("_abc", @starts[..], @overflow[..], 1, true, false, false, false, false, false, @mutable fixture.program) in |types|::SearchError::InvalidArgument);
+    let large: [u64; 2] = [0, 6];
+    let sizes: [u64; 2] = [6, 1];
+    check(|regex|::compile_multi_pattern("a{509}b", @large[..], @sizes[..], 2, false, false, false, false, false, false, @mutable fixture.program) in |types|::SearchError::CapacityExceeded);
+}
+
+machine test_replacement()
+    terminates?
+    crashes? Trap
+{
+    mutable output: [u8; 32];
+    check(|regex|::expand_replacement("[$0] ${0} $& $$", "hit", @mutable output[..]) == 15);
+    check(|slice|::bytes_equal(@output[0..15], "[hit] hit hit $"));
+    check(|regex|::expand_replacement("plain text", "ignored", @mutable output[..]) == 10);
+    check(|slice|::bytes_equal(@output[0..10], "plain text"));
+    check(|regex|::expand_replacement("$$0 $1 $", "ignored", @mutable output[..]) == 7);
+    check(|slice|::bytes_equal(@output[0..7], "$0 $1 $"));
+    check(|regex|::expand_replacement("$&x$0", "$$", @mutable output[..]) == 5);
+    check(|slice|::bytes_equal(@output[0..5], "$$x$$"));
+    check(|regex|::expand_replacement("a$0b", "", @mutable output[..]) == 2);
+    check(|slice|::bytes_equal(@output[0..2], "ab"));
+    output[4] = 255;
+    check(|regex|::expand_replacement("x${0}!", "abcdef", @mutable output[0..4]) == 4);
+    check(|slice|::bytes_equal(@output[0..4], "xabc") && output[4] == 255);
+    check(|regex|::expand_replacement("$0", "abc", @mutable output[0..0]) == 0);
+}
+
+machine test_regex_options(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    // Reuse the same DFA for programs differing in only the dot opcode.
+    check(|regex|::compile_regex_with_options("a.b", false, false, false, @mutable fixture.program) in |types|::SearchError::None);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "a\nb"));
+    check(|regex|::compile_regex_with_options("a.b", false, true, false, @mutable fixture.program) in |types|::SearchError::None);
+    check(fixture.program.code[1].op in |rtypes|::Op::UnicodeAnyChar);
+    check(|regex|::compile_regex_with_options("(?-u)a.b", false, true, false, @mutable fixture.program) in |types|::SearchError::None);
+    check(fixture.program.code[1].op in |rtypes|::Op::AnyByte);
+    check(|regex|::compile_regex_with_options("a.b", false, true, false, @mutable fixture.program) in |types|::SearchError::None);
+    check(fixture.program.hint.prefix_len == 1 && !fixture.program.hint.is_pure_literal);
+    check(|regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch));
+    check(fixture.scratch.dfa.bits.accept != 0);
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "a\nb", true));
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "xxa\nby", 0), 2, 5);
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "a\nb"));
+    miss(fixture, "a.b", "a\nb");
+
+    check(|regex|::compile_regex_with_options("^foo$", false, false, false, @mutable fixture.program) in |types|::SearchError::None);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "bar\nfoo\n"));
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "foo"));
+    check(|regex|::compile_regex_with_options("^foo$", false, false, true, @mutable fixture.program) in |types|::SearchError::None);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "bar\nfoo\nfoo\r\n", 0), 4, 7);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "bar\nfoo\nfoo\r\n", 7), 8, 11);
+    check(|regex|::compile_regex_with_options("\\Afoo\\z", false, false, true, @mutable fixture.program) in |types|::SearchError::None);
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "foo"));
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "bar\nfoo"));
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "foo\n"));
+
+    expect(fixture, "(?i)(?:red|blue)", "BLUE", 0, 4);
+    expect(fixture, "(?s)a.+b", "a\n\nb", 0, 4);
+    expect(fixture, "(?is)a.b", "A\nB", 0, 3);
+    expect(fixture, "(?im)^foo$", "x\nFOO\n", 2, 5);
+    expect(fixture, "(?sm)^a.b$", "x\na\nb\n", 2, 5);
+    check(|regex|::compile_regex_with_options("(?m)^b$", false, false, false, @mutable fixture.program) in |types|::SearchError::None);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "a\nb\nc", 0), 2, 3);
+    check(|regex|::compile_regex_with_options("(?ism)^a.b$", false, false, false, @mutable fixture.program) in |types|::SearchError::None);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "x\nA\nB\r\ny", 0), 2, 5);
+    expect(fixture, "(?is:a.b).c", "A\nBxc", 0, 5);
+    miss(fixture, "(?is:a.b).c", "A\nB\nc");
+    miss(fixture, "(?-m)^b$", "a\nb\n");
+    reject(fixture, "(?s-)", false);
+    reject(fixture, "(?ix)abc", false);
+}
+
+machine test_assertions(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    expect(fixture, "^foo$", "abc\nfoo\r\nbar", 4, 7);
+    expect(fixture, "^foo$", "foo\n", 0, 3);
+    expect(fixture, "^foo$", "foo", 0, 3);
+    expect(fixture, "^$", "\r\n", 0, 0);
+    expect(fixture, "\\bfoo\\b", "xfoo foox foo!", 10, 13);
+    expect(fixture, "\\Bfoo\\B", "foo afoo_", 5, 8);
+    expect(fixture, "\\Afoo\\z", "foo", 0, 3);
+    miss(fixture, "\\Afoo", "abc\nfoo");
+    miss(fixture, "foo\\z", "foo\n");
+    prepare(fixture, "foo|bar", false, true, false);
+    expect_span(|regex|::find_in_line(@fixture.program, @mutable fixture.scratch, "xfoo barx bar", 0), 10, 13);
+    check(!fixture.program.hint.is_pure_literal);
+    prepare(fixture, "foo|bar", false, false, true);
+    check(fixture.program.hint.starts_with_line_anchor);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "foobar"));
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "bar\r\n"));
+    prepare(fixture, "ab[c-d][^x]", true, false, false);
+    expect_span(|regex|::find_in_line(@fixture.program, @mutable fixture.scratch, "ABDXabCy", 0), 4, 8);
+    expect(fixture, "(?i)ab(?-i)c", "ABCABc", 3, 6);
+    expect(fixture, "(?i:foo)bar", "FOOBARFOObar", 6, 12);
+    prepare(fixture, "^a|\\ba", false, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "aa a", 1), 3, 4);
+    prepare(fixture, "", false, false, false);
+    fixture.scratch.closure.generation = 0xffffffffffffffffu64;
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, "abc", 3), 3, 3);
+    let out_of_range_span: |types|::FindSpanResult = |regex|::find_next(@fixture.program, @mutable fixture.scratch, "abc", 4);
+    transition out_of_range_span {
+        |types|::FindSpanResult::NotFound -> {},
+        _ -> {
+            crash Trap;
+        }
+    }
+}
+
+machine test_hints(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    prepare(fixture, "a\\.b", true, false, false);
+    let plain: |rtypes|::LiteralHint = |rtypes|::literal_hint(@fixture.program);
+    check(plain.is_pure_literal && plain.has_literal && plain.is_prefix && plain.prefix_case_insensitive);
+    check(plain.prefix_len == 3 && plain.prefix[1] == 46);
+    prepare(fixture, "fn\\s+\\w+", false, false, false);
+    let function: |rtypes|::LiteralHint = |rtypes|::literal_hint(@fixture.program);
+    check(!function.is_pure_literal && function.is_prefix && function.prefix_len == 2 && function.prefix[0] == 102 && function.prefix[1] == 110);
+    prepare(fixture, "^foo", false, false, false);
+    check(fixture.program.hint.starts_with_line_anchor && !fixture.program.hint.is_pure_literal && fixture.program.hint.prefix_len == 3);
+    prepare(fixture, ".*ab.needle\\d", false, false, false);
+    let required: |rtypes|::LiteralHint = |rtypes|::literal_hint(@fixture.program);
+    check(required.has_literal && !required.is_prefix && required.prefix_len == 6 && required.prefix[0] == 110);
+    prepare(fixture, "foo|food", false, false, false);
+    check(fixture.program.hint.prefix_len == 3 && fixture.program.hint.is_prefix);
+    prepare(fixture, "^foo|bar", false, false, false);
+    check(!fixture.program.hint.has_literal && !fixture.program.hint.starts_with_line_anchor);
+    prepare(fixture, "xneedle1|yneedle2", false, false, false);
+    check(!fixture.program.hint.is_prefix && fixture.program.hint.prefix_len == 6);
+    prepare(fixture, ".a{2,3}b", false, false, false);
+    check(!fixture.program.hint.is_prefix && fixture.program.hint.prefix_len == 3);
+    prepare(fixture, "f?oo", false, false, false);
+    check(!fixture.program.hint.is_prefix && fixture.program.hint.prefix_len == 2);
+    prepare(fixture, "(?:ab){2,4}", false, false, false);
+    check(fixture.program.hint.prefix_len == 4 && !fixture.program.hint.is_pure_literal);
+    prepare(fixture, "a{65}", false, false, false);
+    check(!fixture.program.hint.is_pure_literal && fixture.program.hint.prefix_len == 64);
+    prepare(fixture, "A(?i)b", false, false, false);
+    check(!fixture.program.hint.is_pure_literal && fixture.program.hint.prefix_case_insensitive);
+}
+
+machine test_invalid(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    reject(fixture, "(ab", false);
+    reject(fixture, "ab)", false);
+    reject(fixture, "[", false);
+    reject(fixture, "[]", false);
+    reject(fixture, "[z-a]", false);
+    reject(fixture, "*abc", false);
+    reject(fixture, "+", false);
+    reject(fixture, "?", false);
+    reject(fixture, "a**", false);
+    reject(fixture, "\\", false);
+    reject(fixture, "\\x", false);
+    reject(fixture, "\\x0g", false);
+    reject(fixture, "{5,2}", false);
+    reject(fixture, "a{5,2}", false);
+    reject(fixture, "a{2", false);
+    reject(fixture, "a{,3}", false);
+    reject(fixture, "(?=foo)", false);
+    reject(fixture, "a{999999999999999999999999999999}", true);
+    reject(fixture, "(a{32}){16}", true);
+    reject(fixture, "(?-u)\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d\\d", true);
+    reject(fixture, "(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((", true);
+}
+
+machine test_limits(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    prepare(fixture, "a{511}", false, false, false);
+    check(fixture.program.count == 512);
+    reject(fixture, "a{512}", true);
+    let bytes: [u8; 4] = [0, 127, 128, 255];
+    prepare(fixture, "\\x00[\\x7f-\\xff]+", false, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, @bytes[..], 0), 0, 4);
+    prepare(fixture, "[^\\x00-\\x7f]+", false, false, false);
+    expect_span(|regex|::find_next(@fixture.program, @mutable fixture.scratch, @bytes[..], 0), 2, 4);
+}
+
+machine test_unicode_regex(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    // \w+ matches UTF-8 Latin, Cyrillic, and CJK words.
+    expect(fixture, "\\w+", "  caf\xC3\xA9!", 2, 7);
+    expect(fixture, "\\w+", "(\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82)!", 1, 13);
+    expect(fixture, "\\w+", " \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E.", 1, 10);
+
+    // \b respects UTF-8 |rtypes|::word characters.
+    expect(fixture, "\\bcaf\xC3\xA9\\b", "x caf\xC3\xA9!", 2, 7);
+    miss(fixture, "\\bcaf\xC3\xA9\\b", "caf\xC3\xA9x");
+    expect(fixture, "\\b\xCE\xB1\xCE\xB2\xCE\xB3\\b", "!\xCE\xB1\xCE\xB2\xCE\xB3 ", 1, 7);
+    miss(fixture, "\\bfoo\\b", "foo\xC3\xA9");
+
+    // Case-insensitive UTF-8 matching: (?i)café <-> CAFÉ, (?i)привет <-> ПРИВЕТ.
+    expect(fixture, "(?i)caf\xC3\xA9", "xx CAF\xC3\x89 yy", 3, 8);
+    expect(fixture, "(?i)\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82", "--\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2--", 2, 14);
+    expect(fixture, "(?i)\xCE\xA3", "\xCF\x82", 0, 2); // Σ matches final sigma ς
+
+    // Unicode whitespace: U+00A0 (NBSP) and U+3000 (ideographic space).
+    expect(fixture, "a\\sb", "a\xC2\xA0b", 0, 4);
+    expect(fixture, "a\\sb", "a\xE3\x80\x80b", 0, 5);
+
+    // Dot matches one full 3-byte UTF-8 codepoint under (?u), fails under (?-u).
+    expect(fixture, "^.$", "\xE4\xB8\xAD", 0, 3);
+    expect(fixture, "(?u)^.$", "\xE4\xB8\xAD", 0, 3);
+    miss(fixture, "(?-u)^.$", "\xE4\xB8\xAD");
+
+    // (?-u) disables Unicode in \w+ and via |regex|::compile_regex_with_unicode(..., false, ...).
+    expect(fixture, "(?-u)\\w+", "caf\xC3\xA9", 0, 3);
+    expect(fixture, "(?-u:\\w+)", "caf\xC3\xA9", 0, 3);
+    expect(fixture, "(?i-u)abc", "ABC", 0, 3);
+    check(|regex|::compile_regex_with_unicode("^.$", false, false, false, false, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    check(!|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "\xE4\xB8\xAD"));
+    check(|regex|::compile_regex_with_unicode("^.$", false, false, false, true, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    check(|regex|::is_match_line(@fixture.program, @mutable fixture.scratch, "\xE4\xB8\xAD"));
+
+    // Pure-ASCII fast path: |regex|::prepare_dfa + anchored.ready remain true with unicode == true!
+    check(|regex|::compile_regex_with_unicode("\\bmachine\\s+[a-z_]+\\(", false, false, false, true, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    check(fixture.program.uses_unicode);
+    let dfa_ok: bool8 = |regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch);
+    check(dfa_ok && fixture.scratch.anchored.ready && fixture.scratch.dfa.bits.accept != 0u64);
+    check(|regex|::is_match_line_prepared(@fixture.program, @mutable fixture.scratch, "public machine read_byte(", dfa_ok));
+    check(|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "public machine read_byte(", 7u64, dfa_ok));
+    check(!|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "machines read_byte(", 0u64, dfa_ok));
+    // And UTF-8 lines still fall back seamlessly to Unicode matching!
+    check(|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "machine\xC2\xA0foo(", 0u64, dfa_ok));
+    check(!|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "\xC3\xA9machine foo(", 2u64, dfa_ok));
+
+    // Sound local-ASCII edge cases for anchored suffix and pre-line-bounds quick check:
+    // 1. \bstatic\s+inline\s+[a-z_]+\( with NBSP, trailing UTF-8 on reject, trailing UTF-8 on accept, and LF boundary.
+    check(|regex|::compile_regex_with_unicode("\\bstatic\\s+inline\\s+[a-z_]+\\(", false, false, false, true, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let static_dfa: bool8 = |regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch);
+    check(static_dfa && fixture.scratch.anchored.ready && |regex|::can_quick_check_prefix_hit(@fixture.scratch, 10u8));
+    check(|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "static\xC2\xA0inline foo(", 0u64, static_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "static\xC2\xA0inline foo(\n", 0u64) == |rtypes|::PREFIX_HIT_FALLBACK);
+    check(!|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "static int foo(void) { /* caf\xC3\xA9 */ }", 0u64, static_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "static int foo(void) { /* caf\xC3\xA9 */ }\n", 0u64) == |rtypes|::PREFIX_HIT_NO);
+    check(|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "static inline foo( /* caf\xC3\xA9 */", 0u64, static_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "static inline foo( /* caf\xC3\xA9 */\n", 0u64) == |rtypes|::PREFIX_HIT_YES);
+    // Must never cross a newline even though \s matches '\n' in full-text mode.
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "static\ninline foo(\n", 0u64) == |rtypes|::PREFIX_HIT_NO);
+    // Preceding UTF-8 |rtypes|::word char before \b must fall back and reject.
+    check(!|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "caf\xC3\xA9static inline foo(", 5u64, static_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "caf\xC3\xA9static inline foo(\n", 5u64) == |rtypes|::PREFIX_HIT_FALLBACK);
+
+    // 2. \bfoo on caféfoo (UTF-8 |rtypes|::word char immediately before \b) and \bfoo\b on fooé / foo! café.
+    check(|regex|::compile_regex_with_unicode("\\bfoo\\b", false, false, false, true, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let foo_dfa: bool8 = |regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch);
+    check(foo_dfa && fixture.scratch.anchored.ready);
+    check(!|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "caf\xC3\xA9foo", 5u64, foo_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "caf\xC3\xA9foo\n", 5u64) == |rtypes|::PREFIX_HIT_FALLBACK);
+    check(!|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "foo\xC3\xA9", 0u64, foo_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "foo\xC3\xA9\n", 0u64) == |rtypes|::PREFIX_HIT_FALLBACK);
+    check(|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "foo! caf\xC3\xA9", 0u64, foo_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "foo! caf\xC3\xA9\n", 0u64) == |rtypes|::PREFIX_HIT_YES);
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "foo\n", 0u64) == |rtypes|::PREFIX_HIT_YES);
+
+    // 3. Negated Unicode classes (\W+) must never consume UTF-8 |rtypes|::word bytes in local-ASCII mode.
+    check(|regex|::compile_regex_with_unicode("foo\\W+bar", false, false, false, true, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let nonword_dfa: bool8 = |regex|::prepare_dfa(@fixture.program, @mutable fixture.scratch);
+    check(nonword_dfa && fixture.scratch.anchored.ready);
+    check(!|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "foo\xC3\xA9bar", 0u64, nonword_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "foo\xC3\xA9bar\n", 0u64) == |rtypes|::PREFIX_HIT_FALLBACK);
+    check(|regex|::is_match_line_from_hit(@fixture.program, @mutable fixture.scratch, "foo!bar caf\xC3\xA9", 0u64, nonword_dfa));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "foo!bar caf\xC3\xA9\n", 0u64) == |rtypes|::PREFIX_HIT_YES);
+}
+
+machine test_multi_literal_hint(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    // Disjoint pure alternation -> active && is_pure_multi_literal && pattern_count == 4.
+    prepare(fixture, "TransitionError|BoundarySettlement|VirtualMemoryHost|FilesystemContentRead", false, false, false);
+    let pure_multi: |rtypes|::MultiLiteralHint = |rtypes|::multi_literal_hint(@fixture.program);
+    check(pure_multi.active && pure_multi.is_pure_multi_literal && !pure_multi.case_insensitive);
+    check(pure_multi.pattern_count == 4u64);
+    check(pure_multi.pattern_lengths[0] == 15u64 && pure_multi.pattern_lengths[1] == 18u64);
+    check(pure_multi.pattern_lengths[2] == 17u64 && pure_multi.pattern_lengths[3] == 21u64);
+    let first_start: u64 = pure_multi.pattern_starts[0];
+    check(first_start == 0u64);
+    check(|slice|::bytes_equal(@pure_multi.pattern_bytes[0u64..15u64], "TransitionError"));
+
+    // Prefixed regex alternation -> active && !is_pure_multi_literal && pattern_count == 2.
+    prepare(fixture, "foo\\d+|bar\\w+", false, false, false);
+    let regex_multi: |rtypes|::MultiLiteralHint = |rtypes|::multi_literal_hint(@fixture.program);
+    check(regex_multi.active && !regex_multi.is_pure_multi_literal && regex_multi.pattern_count == 2u64);
+    check(regex_multi.pattern_lengths[0] == 3u64 && regex_multi.pattern_lengths[1] == 3u64);
+
+    // Single literal stays on single-literal path (multi_hint.active == false).
+    prepare(fixture, "TransitionError", false, false, false);
+    check(!fixture.program.multi_hint.active);
+
+    // |regex|::compile_multi_pattern populates multi_hint cleanly.
+    let starts: [u64; 3] = [0u64, 5u64, 9u64];
+    let lengths: [u64; 3] = [5u64, 4u64, 5u64];
+    check(|regex|::compile_multi_pattern("alphabetagamma", @starts[..], @lengths[..], 3u64, true, true, false, false, false, false, @mutable fixture.program) in |types|::SearchError::None);
+    let from_multi: |rtypes|::MultiLiteralHint = |rtypes|::multi_literal_hint(@fixture.program);
+    check(from_multi.active && from_multi.is_pure_multi_literal && from_multi.case_insensitive);
+    check(from_multi.pattern_count == 3u64 && from_multi.pattern_lengths[0] == 5u64 && from_multi.pattern_lengths[1] == 4u64 && from_multi.pattern_lengths[2] == 5u64);
+
+    // Whole-|rtypes|::word disables is_pure_multi_literal while keeping active == true for prefiltering.
+    check(|regex|::compile_multi_pattern("alphabetagamma", @starts[..], @lengths[..], 3u64, true, false, true, false, false, false, @mutable fixture.program) in |types|::SearchError::None);
+    check(fixture.program.multi_hint.active && !fixture.program.multi_hint.is_pure_multi_literal);
+
+    // Alternation with an unprefixed branch disables multi_hint.
+    prepare(fixture, "foo|\\d+", false, false, false);
+    check(!fixture.program.multi_hint.active);
+
+    // Line-anchored multi-literal: ^(ERROR|WARN|FATAL|CRITICAL) and ^foo|^bar.
+    prepare(fixture, "^(ERROR|WARN|FATAL|CRITICAL)", false, false, false);
+    let anc_group: |rtypes|::MultiLiteralHint = |rtypes|::multi_literal_hint(@fixture.program);
+    check(anc_group.active && anc_group.is_pure_multi_literal && anc_group.line_anchored && anc_group.pattern_count == 4u64);
+    check(anc_group.pattern_lengths[0] == 5u64 && anc_group.pattern_lengths[1] == 4u64 && anc_group.pattern_lengths[2] == 5u64 && anc_group.pattern_lengths[3] == 8u64);
+
+    prepare(fixture, "^foo|^bar", false, false, false);
+    let anc_top: |rtypes|::MultiLiteralHint = |rtypes|::multi_literal_hint(@fixture.program);
+    check(anc_top.active && anc_top.is_pure_multi_literal && anc_top.line_anchored && anc_top.pattern_count == 2u64);
+
+    // Partially anchored ^foo|bar stays unanchored (line_anchored == false).
+    prepare(fixture, "^foo|bar", false, false, false);
+    let partial_anc: |rtypes|::MultiLiteralHint = |rtypes|::multi_literal_hint(@fixture.program);
+    check(partial_anc.active && !partial_anc.line_anchored && !partial_anc.is_pure_multi_literal);
+
+    // Text-anchored \A(foo|bar) is active prefilter, NOT pure line-anchored.
+    prepare(fixture, "\\A(foo|bar)", false, false, false);
+    let text_anc: |rtypes|::MultiLiteralHint = |rtypes|::multi_literal_hint(@fixture.program);
+    check(text_anc.active && text_anc.line_anchored && !text_anc.is_pure_multi_literal);
+}
+
+machine test_range_hint(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    // Pure exact range runs: [0-9]{4} and [A-Z]{6,}.
+    prepare(fixture, "[0-9]{4}", false, false, false);
+    let digits4: |rtypes|::RangeHint = |rtypes|::range_hint(@fixture.program);
+    check(digits4.active && digits4.is_pure_range_run && !digits4.fold_ascii);
+    check(digits4.range_lo == 48u8 && digits4.range_hi == 57u8 && digits4.min_run == 4u64);
+
+    prepare(fixture, "[A-Z]{6,}", false, false, false);
+    let upper6: |rtypes|::RangeHint = |rtypes|::range_hint(@fixture.program);
+    check(upper6.active && upper6.is_pure_range_run && !upper6.fold_ascii);
+    check(upper6.range_lo == 65u8 && upper6.range_hi == 90u8 && upper6.min_run == 6u64);
+
+    // Date-like composite regex: mandatory [0-9]{4} run, not pure.
+    prepare(fixture, "[0-9]{4}-[0-9]{2}-[0-9]{2}", false, false, false);
+    let date_hint: |rtypes|::RangeHint = |rtypes|::range_hint(@fixture.program);
+    check(date_hint.active && !date_hint.is_pure_range_run && !date_hint.fold_ascii);
+    check(date_hint.range_lo == 48u8 && date_hint.range_hi == 57u8 && date_hint.min_run == 4u64);
+
+    // Word-bounded range run: active prefilter, not pure.
+    prepare(fixture, "\\b[A-Z]{6,}\\b", false, false, false);
+    let bounded_upper: |rtypes|::RangeHint = |rtypes|::range_hint(@fixture.program);
+    check(bounded_upper.active && !bounded_upper.is_pure_range_run && bounded_upper.min_run == 6u64);
+
+    // ASCII case-insensitive |rtypes|::letter range: [a-z]{5,} with -i (ASCII mode).
+    check(|regex|::compile_regex_with_unicode("[a-z]{5,}", true, false, false, false, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let folded_alpha: |rtypes|::RangeHint = |rtypes|::range_hint(@fixture.program);
+    check(folded_alpha.active && folded_alpha.is_pure_range_run && folded_alpha.fold_ascii);
+    check(folded_alpha.range_lo == 97u8 && folded_alpha.range_hi == 122u8 && folded_alpha.min_run == 5u64);
+
+    // Whole-|rtypes|::word disables is_pure_range_run while keeping active prefilter.
+    prepare(fixture, "[0-9]{4}", false, true, false);
+    let whole_word_digits: |rtypes|::RangeHint = |rtypes|::range_hint(@fixture.program);
+    check(whole_word_digits.active && !whole_word_digits.is_pure_range_run && whole_word_digits.min_run == 4u64);
+
+    // Negative cases: fail closed on Unicode \d{4}, alternation, optional, negated class.
+    check(|regex|::compile_regex_with_unicode("\\d{4}", false, false, false, true, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    check(!fixture.program.range_hint.active);
+
+    prepare(fixture, "[0-9]{4}|foo", false, false, false);
+    check(!fixture.program.range_hint.active);
+
+    prepare(fixture, "([0-9]{4})?", false, false, false);
+    check(!fixture.program.range_hint.active);
+
+    prepare(fixture, "[^a]{4}", false, false, false);
+    check(!fixture.program.range_hint.active);
+}
+
+machine test_prefilter_hint(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    // ShuftiRun: non-contiguous selective ASCII classes.
+    prepare(fixture, "[0-9a-f]{8,}", false, false, false);
+    let hex_hint: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((hex_hint.kind in |rtypes|::PrefilterKind::ShuftiRun) && hex_hint.is_exact_line && hex_hint.min_run == 8u64);
+
+    prepare(fixture, "[0-9a-fA-F]{8,}", false, false, false);
+    let hex_ci_hint: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((hex_ci_hint.kind in |rtypes|::PrefilterKind::ShuftiRun) && hex_ci_hint.is_exact_line && hex_ci_hint.min_run == 8u64);
+
+    prepare(fixture, "[A-Z0-9_]{6,}", false, false, false);
+    let macro_hint: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((macro_hint.kind in |rtypes|::PrefilterKind::ShuftiRun) && macro_hint.is_exact_line && macro_hint.min_run == 6u64);
+
+    // Non-selective class (\w / [a-z0-9_]) must fail closed on ShuftiRun.
+    check(|regex|::compile_regex_with_unicode("[a-z0-9_]{6,}", false, false, false, false, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let word_hint: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check(word_hint.kind in |rtypes|::PrefilterKind::None);
+
+    // SparseAnchors: UUID, ISO date, timestamp, fixed-gap literal.
+    prepare(fixture, "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", false, false, false);
+    let uuid_hint: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((uuid_hint.kind in |rtypes|::PrefilterKind::SparseAnchors) && !uuid_hint.is_exact_line && uuid_hint.anchors.count == 4u64);
+    check(uuid_hint.anchors.offsets[0u64] == 8u8 && uuid_hint.anchors.offsets[1u64] == 13u8 && uuid_hint.anchors.offsets[2u64] == 18u8 && uuid_hint.anchors.offsets[3u64] == 23u8);
+
+    prepare(fixture, "[0-9]{4}-[0-9]{2}-[0-9]{2}", false, false, false);
+    let date_sparse: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((date_sparse.kind in |rtypes|::PrefilterKind::SparseAnchors) && date_sparse.anchors.count == 2u64 && date_sparse.anchors.offsets[0u64] == 4u8
+        && date_sparse.anchors.offsets[1u64] == 7u8);
+
+    prepare(fixture, "[0-9]{2}:[0-9]{2}:[0-9]{2}", false, false, false);
+    let time_sparse: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((time_sparse.kind in |rtypes|::PrefilterKind::SparseAnchors) && time_sparse.anchors.count == 2u64 && time_sparse.anchors.offsets[0u64] == 2u8
+        && time_sparse.anchors.offsets[1u64] == 5u8);
+
+    check(|regex|::compile_regex_with_unicode("a..b", false, false, false, false, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let gap_sparse: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((gap_sparse.kind in |rtypes|::PrefilterKind::SparseAnchors) && gap_sparse.anchors.count == 2u64 && gap_sparse.anchors.offsets[0u64] == 0u8
+        && gap_sparse.anchors.offsets[1u64] == 3u8);
+    // In Unicode mode '.' can match multi-byte UTF-8, so fixed-gap anchors must fail closed.
+    prepare(fixture, "a..b", false, false, false);
+    check(|rtypes|::prefilter_hint(@fixture.program).kind in |rtypes|::PrefilterKind::None);
+
+    // LineAnchoredLit and LineAnchoredClass.
+    prepare(fixture, "^ERROR", false, false, false);
+    let anc_lit: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((anc_lit.kind in |rtypes|::PrefilterKind::LineAnchoredLit) && anc_lit.is_exact_line && anc_lit.anchors.count == 5u64);
+
+    prepare(fixture, "^[0-9]", false, false, false);
+    let anc_cls: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((anc_cls.kind in |rtypes|::PrefilterKind::LineAnchoredClass) && anc_cls.is_exact_line);
+
+    prepare(fixture, "^[A-Z_]+=", false, false, false);
+    let anc_cls_eq: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((anc_cls_eq.kind in |rtypes|::PrefilterKind::LineAnchoredClass) && !anc_cls_eq.is_exact_line);
+
+    // LiteralClassPair.
+    prepare(fixture, ":[0-9]{2,}", false, false, false);
+    let lit_cls: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((lit_cls.kind in |rtypes|::PrefilterKind::LiteralClassPair) && lit_cls.lit_class.lit_byte == 58u8 && lit_cls.lit_class.lit_offset == 0u64
+        && lit_cls.lit_class.class_offset == 1u64);
+
+    prepare(fixture, "_[A-Z]{2,}", false, false, false);
+    let under_cls: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((under_cls.kind in |rtypes|::PrefilterKind::LiteralClassPair) && under_cls.lit_class.lit_byte == 95u8 && under_cls.lit_class.lit_offset == 0u64
+        && under_cls.lit_class.class_offset == 1u64);
+
+    // ClassPair: two adjacent distinct ASCII classes.
+    prepare(fixture, "[A-Z][0-9]{2,}", false, false, false);
+    let cp_code: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((cp_code.kind in |rtypes|::PrefilterKind::ClassPair) && cp_code.is_exact_line && cp_code.class_pair.run1 == 1u64 && cp_code.class_pair.run2 == 2u64);
+
+    prepare(fixture, "[a-z][A-Z]", false, false, false);
+    let cp_camel: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((cp_camel.kind in |rtypes|::PrefilterKind::ClassPair) && cp_camel.is_exact_line && cp_camel.class_pair.run1 == 1u64 && cp_camel.class_pair.run2 == 1u64);
+
+    prepare(fixture, "[0-9][a-zA-Z]", false, false, false);
+    let cp_unit: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((cp_unit.kind in |rtypes|::PrefilterKind::ClassPair) && cp_unit.is_exact_line && cp_unit.class_pair.run1 == 1u64 && cp_unit.class_pair.run2 == 1u64);
+
+    prepare(fixture, "[A-Z][a-z]{5,}", false, false, false);
+    let cp_ident: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((cp_ident.kind in |rtypes|::PrefilterKind::ClassPair) && cp_ident.is_exact_line && cp_ident.class_pair.run1 == 1u64 && cp_ident.class_pair.run2 == 5u64);
+
+    // BoundedWindow: byte-mode .{m,n} (exact with full lit2) and pure-ASCII class [a-z ]{m,n} (non-exact), fail-closed on Unicode .{m,n}.
+    check(|regex|::compile_regex_with_unicode("let.{1,8}mut", false, false, false, false, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let bw_let: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((bw_let.kind in |rtypes|::PrefilterKind::BoundedWindow) && bw_let.is_exact_line && bw_let.anchors.count == 3u64 && bw_let.bounded_window.lit2_count == 3u64
+        && bw_let.bounded_window.min_gap >= 4u64 && bw_let.bounded_window.max_gap <= 13u64);
+
+    prepare(fixture, "foo[a-z ]{0,16}bar", false, false, false);
+    let bw_cls: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((bw_cls.kind in |rtypes|::PrefilterKind::BoundedWindow) && !bw_cls.is_exact_line && bw_cls.anchors.count == 3u64 && bw_cls.bounded_window.lit2_count == 3u64
+        && bw_cls.bounded_window.max_gap <= 21u64);
+
+    prepare(fixture, "let.{1,8}mut", false, false, false);
+    check(|rtypes|::prefilter_hint(@fixture.program).kind in |rtypes|::PrefilterKind::None);
+
+    // LineEndLit: none$, ;$, \.omg;$, and \z non-exact.
+    prepare(fixture, "none$", false, false, false);
+    let end_none: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((end_none.kind in |rtypes|::PrefilterKind::LineEndLit) && end_none.is_exact_line && end_none.anchors.count == 4u64);
+
+    prepare(fixture, ";$", false, false, false);
+    let end_semi: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((end_semi.kind in |rtypes|::PrefilterKind::LineEndLit) && end_semi.is_exact_line && end_semi.anchors.count == 1u64);
+
+    prepare(fixture, "\\.omg;$", false, false, false);
+    let end_omg: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((end_omg.kind in |rtypes|::PrefilterKind::LineEndLit) && end_omg.is_exact_line && end_omg.anchors.count == 5u64);
+
+    prepare(fixture, "none\\z", false, false, false);
+    let end_text: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((end_text.kind in |rtypes|::PrefilterKind::LineEndLit) && !end_text.is_exact_line && end_text.text_anchored_only);
+
+    // NonAscii: pure [^\x00-\x7f] and Unicode non-ASCII literal / case-folded.
+    check(|regex|::compile_regex_with_unicode("[^\\x00-\\x7f]", false, false, false, false, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let non_ascii_pure: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((non_ascii_pure.kind in |rtypes|::PrefilterKind::NonAscii) && non_ascii_pure.is_exact_line);
+
+    check(|regex|::compile_regex_with_unicode("caf\xc3\xa9", true, false, false, true, @mutable fixture.program) in |rtypes|::CompileResult::Ok);
+    let non_ascii_fold: |rtypes|::PrefilterHint = |rtypes|::prefilter_hint(@fixture.program);
+    check((non_ascii_fold.kind in |rtypes|::PrefilterKind::NonAscii) && !non_ascii_fold.is_exact_line);
+
+    // Fail-closed negative cases: alternation and optional.
+    prepare(fixture, "foo|caf\xc3\xa9", false, false, false);
+    check(|rtypes|::prefilter_hint(@fixture.program).kind in |rtypes|::PrefilterKind::None);
+
+    prepare(fixture, "([0-9a-f]{8})?", false, false, false);
+    check(|rtypes|::prefilter_hint(@fixture.program).kind in |rtypes|::PrefilterKind::None);
+}

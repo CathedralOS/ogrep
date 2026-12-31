@@ -66,8 +66,12 @@
 use source/subsystems/platform/fast_io.omg;
 use source/subsystems/traversal/glob.omg;
 use source/subsystems/matching/literal.omg;
+use source/subsystems/matching/kernels/types.omg as ktypes;
+use source/subsystems/matching/kernels/motif_filter.omg as motif;
+use source/subsystems/execution/scan_dispatcher.omg;
 use source/application/output.omg;
 use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
 use source/subsystems/matching/teddy.omg;
 use source/foundation/types.omg;
 use source/subsystems/matching/unicode.omg;
@@ -236,12 +240,12 @@ public data ParallelShared<'filters> {
     can_stream_large_base: bool8; // True when large relative files can stream via 256 KiB read_buf.
     allow_big_file_defer: bool8; // True when >= 4 MiB files can be deferred to parallel_file after join.
     need_span: bool8; // True when match start/end offsets are required (color, -o, --count-matches).
-    literal_searcher: |literal|::LiteralSearcher;
+    literal_searcher: |ktypes|::LiteralSearcher;
     teddy_searcher: |teddy|::TeddySearcher;
     // Full fixed string or extracted regex hint, matching literal_searcher.
     literal_bytes: [u8; 256];
     literal_len: u64; // Active prefix length in literal_bytes (0..=256).
-    program: |regex|::RegexProgram;
+    program: |rtypes|::RegexProgram;
     show_filename: bool8;
     show_line_number: bool8;
     use_color: bool8;
@@ -306,7 +310,7 @@ public data ParallelOutcome [copy] {
 // (:WorkerScratchNoZero). Never shared across threads.
 data WorkerLocal {
     // --- Matcher & ignore state ---
-    scratch: |regex|::RegexScratch;
+    scratch: |rtypes|::RegexScratch;
     rules: |walker|::IgnoreSet; // [0..root_rule_count) = immutable root prefix; tail = current nested scope.
     root_rule_count: u64; // Truncate watermark restored between stolen subtrees.
     shared_rule_scope: u64; // Cached 1-based scope ID (:DeltaScopePool) matching shared_rule_count, or 0.
@@ -322,8 +326,8 @@ data WorkerLocal {
     quick_ok: bool8; // True when quick_check_prefix_hit can reject/accept prefix hits inline.
     prefix_step: u64; // Safe advance distance on PREFIX_HIT_NO without missing overlapping hits.
     min_match_len: u64; // Exact ShiftOr minimum match length (0 when unavailable).
-    motif_plan: |literal|::MotifFilterPlan; // Precomputed AVX2 L2-window Stage 1 candidate filter.
-    motif_candidates: [|literal|::CandidateSpan; 128]; // Reusable L1-resident Stage 1 -> Stage 2 candidate list.
+    motif_plan: |motif|::MotifFilterPlan; // Precomputed AVX2 L2-window Stage 1 candidate filter.
+    motif_candidates: [|motif|::CandidateSpan; 128]; // Reusable L1-resident Stage 1 -> Stage 2 candidate list.
 
     // --- Worker-local outcome flags (merged into ParallelShared once on exit) ---
     local_match: bool8;
@@ -1311,7 +1315,7 @@ machine find_line_hit(
     line_end: u64,
     search_start: u64,
     shared: @ParallelShared,
-    scratch: @mutable |regex|::RegexScratch,
+    scratch: @mutable |rtypes|::RegexScratch,
     dfa_ok: bool8
 ) -> LineHit
     terminates?
@@ -1435,7 +1439,7 @@ machine emit_only_matching(
     line_start: u64,
     line_end: u64,
     shared: @ParallelShared,
-    scratch: @mutable |regex|::RegexScratch,
+    scratch: @mutable |rtypes|::RegexScratch,
     writer: @mutable |output|::OutputWriter,
     out_buf: @mutable [u8],
     first: LineHit
@@ -1452,7 +1456,7 @@ machine emit_only_matching(
         line_start: u64,
         line_end: u64,
         shared: @ParallelShared,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         previous_end: u64,
@@ -1501,7 +1505,7 @@ machine count_line_hits(
     line_start: u64,
     line_end: u64,
     shared: @ParallelShared,
-    scratch: @mutable |regex|::RegexScratch,
+    scratch: @mutable |rtypes|::RegexScratch,
     first: LineHit
 ) -> u64
     terminates?
@@ -1514,7 +1518,7 @@ machine count_line_hits(
         line_start: u64,
         line_end: u64,
         shared: @ParallelShared,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         previous_end: u64,
         current: LineHit,
         total: u64
@@ -1564,7 +1568,7 @@ machine emit_match(
     match_start: u64,
     match_end: u64,
     shared: @ParallelShared,
-    scratch: @mutable |regex|::RegexScratch,
+    scratch: @mutable |rtypes|::RegexScratch,
     writer: @mutable |output|::OutputWriter,
     out_buf: @mutable [u8],
     state: @mutable FileState
@@ -1727,7 +1731,7 @@ trait WorkerSimdMode {
     machine find_first_literal(
         content: @[u8],
         needle: @[u8],
-        searcher: @|literal|::LiteralSearcher
+        searcher: @|ktypes|::LiteralSearcher
     ) -> |types|::FindOffsetResult
         terminates?
         reaches none;
@@ -1768,7 +1772,7 @@ WorkerSimdAvx2 satisfies WorkerSimdMode {
     machine find_first_literal(
         content: @[u8],
         needle: @[u8],
-        searcher: @|literal|::LiteralSearcher
+        searcher: @|ktypes|::LiteralSearcher
     ) -> |types|::FindOffsetResult
         requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
         terminates?
@@ -1811,7 +1815,7 @@ WorkerSimdScalar satisfies WorkerSimdMode {
     machine find_first_literal(
         content: @[u8],
         needle: @[u8],
-        searcher: @|literal|::LiteralSearcher
+        searcher: @|ktypes|::LiteralSearcher
     ) -> |types|::FindOffsetResult
         terminates?
         reaches none
@@ -1886,19 +1890,11 @@ machine scan_prefiltered_avx2(
     let needle_len: u64 = min_u64(shared.literal_len, 256u64);
     let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
     let simple_lit: bool8 = shared.matcher_kind == MATCHER_PURE_LITERAL && !shared.config.whole_word && !shared.config.whole_line;
-    let range_exact_line: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && !shared.config.whole_word && !shared.config.whole_line && (
-        match shared.literal_searcher.scan_kind {
-            |literal|::LiteralScanKind::AsciiRangeRun -> |regex|::range_hint(@shared.program).is_pure_range_run,
-            |literal|::LiteralScanKind::AsciiShuftiRun -> |regex|::prefilter_hint(@shared.program).is_exact_line,
-            |literal|::LiteralScanKind::LineAnchoredLit -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
-            |literal|::LiteralScanKind::LineAnchoredClass -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
-            |literal|::LiteralScanKind::NonAscii -> |regex|::prefilter_hint(@shared.program).is_exact_line,
-            |literal|::LiteralScanKind::AsciiClassPair -> |regex|::prefilter_hint(@shared.program).is_exact_line,
-            |literal|::LiteralScanKind::LineEndLit -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
-            |literal|::LiteralScanKind::BoundedWindowPair ->
-                !shared.config.multiline && !shared.config.null_delimited && |regex|::prefilter_hint(@shared.program).is_exact_line,
-            _ -> false
-        }
+    let range_exact_line: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && !shared.config.whole_word && !shared.config.whole_line && |scan_dispatcher|::is_exact_line_prefilter(
+        @shared.program,
+        shared.literal_searcher.scan_kind,
+        shared.config.multiline,
+        shared.config.null_delimited
     );
     let exact_line_lit: bool8 = simple_lit || range_exact_line;
     let quick_ok: bool8 = local.quick_ok;
@@ -2166,7 +2162,7 @@ machine scan_prefiltered_avx2(
         advance_len: u64,
         delim: u8,
         delimiter_vec: @|simd|::Lanes<u8, 32>,
-        searcher: @|literal|::LiteralSearcher,
+        searcher: @|ktypes|::LiteralSearcher,
         hit_offset: u64,
         has_max: bool8,
         max_count: u64,
@@ -2222,7 +2218,7 @@ machine scan_prefiltered_avx2(
         content: @[u8],
         path: @[u8],
         shared: @ParallelShared,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         dfa_ok: bool8,
         quick_ok: bool8,
         prefix_step: u64,
@@ -2265,9 +2261,9 @@ machine scan_prefiltered_avx2(
                     |types|::FindOffsetResult::Found { offset } -> {
                         let quick: u8 = match quick_ok {
                             true -> |regex|::quick_check_prefix_hit(scratch, content, offset),
-                            false -> |regex|::PREFIX_HIT_FALLBACK
+                            false -> |rtypes|::PREFIX_HIT_FALLBACK
                         };
-                        match quick == |regex|::PREFIX_HIT_NO {
+                        match quick == |rtypes|::PREFIX_HIT_NO {
                             true -> {
                                 let next_scan: u64 = offset +| prefix_step;
                                 match next_scan < content.length && next_scan > cursor {
@@ -2286,7 +2282,7 @@ machine scan_prefiltered_avx2(
                                 match is_bin {
                                     true -> {},
                                     false -> {
-                                        match quick == |regex|::PREFIX_HIT_YES && !need_span && !shared.show_line_number && (shared.config.quiet
+                                        match quick == |rtypes|::PREFIX_HIT_YES && !need_span && !shared.show_line_number && (shared.config.quiet
                                                 || (shared.config.output_mode in |types|::OutputMode::CountLines) || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)) {
                                             true -> {
                                                 state.matched_any = true;
@@ -2338,7 +2334,7 @@ machine scan_prefiltered_avx2(
                                                     false -> content.length
                                                 };
                                                 let verify: LineHit = match {
-                                                    quick == |regex|::PREFIX_HIT_YES && !need_span ->
+                                                    quick == |rtypes|::PREFIX_HIT_YES && !need_span ->
                                                         LineHit {
                                                             matched: true,
                                                             match_start: span.start,
@@ -2564,7 +2560,7 @@ machine scan_prefiltered_avx2(
         content: @[u8],
         path: @[u8],
         shared: @ParallelShared,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         dfa_ok: bool8,
         teddy_pure: bool8,
         delim: u8,
@@ -2872,7 +2868,7 @@ machine scan_prefiltered_scalar(
         content: @[u8],
         needle: @[u8],
         delim: u8,
-        searcher: @|literal|::LiteralSearcher,
+        searcher: @|ktypes|::LiteralSearcher,
         hit_offset: u64,
         has_max: bool8,
         max_count: u64,
@@ -2918,7 +2914,7 @@ machine scan_prefiltered_scalar(
         content: @[u8],
         path: @[u8],
         shared: @ParallelShared,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         dfa_ok: bool8,
         quick_ok: bool8,
         prefix_step: u64,
@@ -2959,9 +2955,9 @@ machine scan_prefiltered_scalar(
                     |types|::FindOffsetResult::Found { offset } -> {
                         let quick: u8 = match quick_ok {
                             true -> |regex|::quick_check_prefix_hit(scratch, content, offset),
-                            false -> |regex|::PREFIX_HIT_FALLBACK
+                            false -> |rtypes|::PREFIX_HIT_FALLBACK
                         };
-                        match quick == |regex|::PREFIX_HIT_NO {
+                        match quick == |rtypes|::PREFIX_HIT_NO {
                             true -> {
                                 let next_scan: u64 = offset +| prefix_step;
                                 match next_scan < content.length && next_scan > cursor {
@@ -2997,7 +2993,7 @@ machine scan_prefiltered_scalar(
                                             false -> content.length
                                         };
                                         let verify: LineHit = match {
-                                            quick == |regex|::PREFIX_HIT_YES && !need_span ->
+                                            quick == |rtypes|::PREFIX_HIT_YES && !need_span ->
                                                 LineHit {
                                                     matched: true,
                                                     match_start: span.start,
@@ -3122,7 +3118,7 @@ machine scan_prefiltered_scalar(
         content: @[u8],
         path: @[u8],
         shared: @ParallelShared,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         dfa_ok: bool8,
         teddy_pure: bool8,
         delim: u8,
@@ -3332,9 +3328,9 @@ machine search_buffer_lines<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>
         content: @[u8],
         path: @[u8],
         shared: @ParallelShared,
-        plan: @|literal|::MotifFilterPlan,
-        candidates: @mutable [|literal|::CandidateSpan],
-        scratch: @mutable |regex|::RegexScratch,
+        plan: @|motif|::MotifFilterPlan,
+        candidates: @mutable [|motif|::CandidateSpan],
+        scratch: @mutable |rtypes|::RegexScratch,
         dfa_ok: bool8,
         file_is_ascii: bool8,
         offset: u64,
@@ -3356,7 +3352,7 @@ machine search_buffer_lines<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>
         match NEEDS_AVX2 && !stop_early && offset < content.length {
             false -> {},
             true -> {
-                let batch: |literal|::CandidateBatchResult = |literal|::collect_motif_candidates_avx2(content, offset, line_num, plan, candidates);
+                let batch: |motif|::CandidateBatchResult = |literal|::collect_motif_candidates_avx2(content, offset, line_num, plan, candidates);
                 verify_candidates(
                     content,
                     path,
@@ -3392,10 +3388,10 @@ machine search_buffer_lines<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>
         content: @[u8],
         path: @[u8],
         shared: @ParallelShared,
-        candidates: @[|literal|::CandidateSpan],
+        candidates: @[|motif|::CandidateSpan],
         idx: u64,
         count: u64,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         dfa_ok: bool8,
         file_is_ascii: bool8,
         writer: @mutable |output|::OutputWriter,
@@ -3411,7 +3407,7 @@ machine search_buffer_lines<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>
         match stop_early || idx >= count {
             true -> {},
             false -> {
-                let cand: |literal|::CandidateSpan = candidates[idx];
+                let cand: |motif|::CandidateSpan = candidates[idx];
                 match cand.start <= cand.end && cand.end <= content.length {
                     true -> {
                         let line_slice: @[u8] = strip_trailing_cr(@content[cand.start..cand.end], shared.config.null_delimited);
@@ -3433,7 +3429,7 @@ machine search_buffer_lines<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>
         content: @[u8],
         path: @[u8],
         shared: @ParallelShared,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         delim: u8,
         dfa_ok: bool8,
         fast_regex_bool: bool8,
@@ -3684,7 +3680,7 @@ machine search_buffer_context<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool
         content: @[u8],
         path: @[u8],
         shared: @ParallelShared,
-        scratch: @mutable |regex|::RegexScratch,
+        scratch: @mutable |rtypes|::RegexScratch,
         delim: u8,
         dfa_ok: bool8,
         before_cap: u64,
@@ -6006,10 +6002,10 @@ machine init_worker_matcher(
     let quick_ok: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && |literal|::allows_quick_prefix_check(shared.literal_searcher.scan_kind)
         && |regex|::can_quick_check_prefix_hit(@local.scratch, shared.delim);
     let prefix_step: u64 = |regex|::anchored_prefix_step(@local.scratch);
-    let so_filter: |regex|::ShiftOrFilter = match dfa_ok {
+    let so_filter: |rtypes|::ShiftOrFilter = match dfa_ok {
         true -> |regex|::shift_or_filter(@local.scratch),
         false ->
-            |regex|::ShiftOrFilter {
+            |rtypes|::ShiftOrFilter {
                 active: false,
                 min_match_len: 0u64,
                 has_motif: false,
@@ -6331,8 +6327,8 @@ machine default_worker_count(
 }
 
 machine copy_regex_program(
-    destination: @mutable |regex|::RegexProgram,
-    source: @|regex|::RegexProgram
+    destination: @mutable |rtypes|::RegexProgram,
+    source: @|rtypes|::RegexProgram
 )
     terminates?
     reaches none
@@ -6349,8 +6345,8 @@ machine copy_regex_program(
     copy_classes(destination, source, 0u64, min_u64(source.class_count, 32u64));
 
     machine copy_code(
-        destination: @mutable |regex|::RegexProgram,
-        source: @|regex|::RegexProgram,
+        destination: @mutable |rtypes|::RegexProgram,
+        source: @|rtypes|::RegexProgram,
         index: u64,
         limit: u64
     )
@@ -6371,8 +6367,8 @@ machine copy_regex_program(
     }
 
     machine copy_classes(
-        destination: @mutable |regex|::RegexProgram,
-        source: @|regex|::RegexProgram,
+        destination: @mutable |rtypes|::RegexProgram,
+        source: @|rtypes|::RegexProgram,
         index: u64,
         limit: u64
     )
@@ -6399,10 +6395,10 @@ public machine run_parallel_directory(
     pattern: @[u8],
     matcher_kind: u64,
     case_insensitive: bool8,
-    literal_searcher: |literal|::LiteralSearcher,
+    literal_searcher: |ktypes|::LiteralSearcher,
     teddy_searcher: @|teddy|::TeddySearcher,
     literal_bytes: @[u8],
-    program: @|regex|::RegexProgram,
+    program: @|rtypes|::RegexProgram,
     show_filename: bool8,
     show_line_number: bool8,
     use_color: bool8,

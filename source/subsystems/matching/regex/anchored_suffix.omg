@@ -1,0 +1,894 @@
+// Anchored-suffix fast-reject prefix verifier for prefiltered regex matches
+// (O(1) single-pass check before falling back to DFA/VM).
+
+use source/foundation/types.omg;
+use source/subsystems/matching/literal.omg as prefilter;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/regex/vm.omg;
+use source/subsystems/matching/regex/dfa.omg;
+
+machine prefix_continuation(
+    program: @|rtypes|::RegexProgram,
+    pc: u64,
+    index: u64
+) -> u64
+    terminates?
+{
+    let reached_end: bool8 = index == program.hint.prefix_len;
+    let out_of_bounds: bool8 = !reached_end && (index >= 64 || pc >= program.count || pc >= 512);
+    mutable should_step: bool8 = false;
+    mutable next_pc: u64 = 512;
+    match !reached_end && !out_of_bounds {
+        true -> {
+            let instruction: |rtypes|::Instruction = program.code[pc];
+            let insensitive: bool8 = instruction.op in |rtypes|::Op::ByteInsensitive;
+            match ((instruction.op in |rtypes|::Op::Byte) || insensitive) && instruction.byte == program.hint.prefix[index] && (!|rtypes|::letter(instruction.byte)
+                    || insensitive == program.hint.prefix_case_insensitive) {
+                true -> {
+                    should_step = true;
+                    next_pc = instruction.next;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition {
+        reached_end -> pc,
+        should_step && index < 64 -> prefix_continuation(program, next_pc, index + 1),
+        _ -> 512
+    }
+}
+
+// A greedy step must not eat a byte that could be needed later. Carry
+// every such step across nullable atoms, e.g. [a]+[b]?[a]. A mandatory
+// atom ends that ambiguity once its own disjointness has been checked.
+machine mask_suffix_atom(
+    program: @|rtypes|::RegexProgram,
+    plan: @mutable |rtypes|::AnchoredSuffix,
+    pc: u64,
+    bit: u32,
+    pending: u32,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let in_bounds: bool8 = index < 256 && pc < 512;
+    mutable has_conflict: bool8 = false;
+    match in_bounds {
+        true -> {
+            let matches: bool8 = |vm|::consumes(program, program.code[pc], index as u8);
+            match matches && (plan.masks[index] & pending) != 0 {
+                true -> {
+                    has_conflict = true;
+                },
+                false -> {
+                    match matches {
+                        true -> {
+                            plan.masks[index] = plan.masks[index] | bit;
+                        },
+                        false -> {}
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        index >= 256 || pc >= 512 -> true,
+        has_conflict -> false,
+        _ -> mask_suffix_atom(program, plan, pc, bit, pending, index + 1)
+    }
+}
+
+machine compile_suffix(
+    program: @|rtypes|::RegexProgram,
+    plan: @mutable |rtypes|::AnchoredSuffix,
+    pc: u64,
+    bit: u32,
+    pending: u32
+) -> bool8
+    terminates?
+{
+    mutable should_add: bool8 = false;
+    mutable result_ok: bool8 = false;
+    mutable atom_pc: u64 = 0u64;
+    mutable atom_next: u64 = 0u64;
+    mutable atom_required: bool8 = false;
+    mutable atom_repeated: bool8 = false;
+    match pc < program.count && pc < 512 {
+        false -> {},
+        true -> {
+            let instruction: |rtypes|::Instruction = program.code[pc];
+            let next: u64 = instruction.next;
+            match {
+                instruction.op in |rtypes|::Op::Match -> {
+                    plan.accept = bit;
+                    plan.finish = |rtypes|::Op::Match;
+                    result_ok = true;
+                },
+                next >= program.count || next >= 512 -> {},
+                |rtypes|::is_word_boundary_op(instruction.op) || (instruction.op in |rtypes|::Op::AssertLineEnd) || (instruction.op in |rtypes|::Op::AssertTextEnd) -> {
+                    plan.accept = bit;
+                    plan.finish = instruction.op;
+                    // Shortening a variable tail might expose a boundary or CRLF.
+                    result_ok = (program.code[next].op in |rtypes|::Op::Match) && match {
+                        |rtypes|::is_word_boundary_op(instruction.op) -> pending == 0,
+                        instruction.op in |rtypes|::Op::AssertLineEnd -> ((plan.masks[10] | plan.masks[13]) & pending) == 0,
+                        _ -> true
+                    };
+                },
+                bit >= |rtypes|::PREFIX_ALLOWED_AFTER -> {},
+                (instruction.op in |rtypes|::Op::Split) && instruction.branch < program.count && instruction.branch < 512 -> {
+                    let body: |rtypes|::Instruction = program.code[instruction.branch];
+                    // '*' loops to the split. '?' joins the bypass |rtypes|::at a jump.
+                    match {
+                        body.next == pc -> {
+                            atom_pc = instruction.branch;
+                            atom_next = next;
+                            atom_required = false;
+                            atom_repeated = true;
+                            should_add = true;
+                        },
+                        body.next == next && (program.code[next].op in |rtypes|::Op::Jump) -> {
+                            atom_pc = instruction.branch;
+                            atom_next = program.code[next].next;
+                            atom_required = false;
+                            atom_repeated = false;
+                            should_add = true;
+                        },
+                        _ -> {}
+                    };
+                },
+                (program.code[next].op in |rtypes|::Op::Split) && program.code[next].branch == pc -> {
+                    atom_pc = pc;
+                    atom_next = program.code[next].next;
+                    atom_required = true;
+                    atom_repeated = true;
+                    should_add = true;
+                },
+                _ -> {
+                    atom_pc = pc;
+                    atom_next = next;
+                    atom_required = true;
+                    atom_repeated = false;
+                    should_add = true;
+                }
+            };
+        }
+    };
+    transition should_add {
+        true -> add_atom(program, plan, atom_pc, atom_next, bit, pending, atom_required, atom_repeated),
+        false -> result_ok
+    }
+
+    machine add_atom(
+        program: @|rtypes|::RegexProgram,
+        plan: @mutable |rtypes|::AnchoredSuffix,
+        pc: u64,
+        next: u64,
+        bit: u32,
+        pending: u32,
+        required: bool8,
+        repeated: bool8
+    ) -> bool8
+        terminates?
+    {
+        mutable should_continue: bool8 = false;
+        mutable variable: u32 = 0u32;
+        match pc < 512 {
+            true -> {
+                let op: |rtypes|::Op = program.code[pc].op;
+                match |rtypes|::is_ascii_consumable_op(op) && mask_suffix_atom(program, plan, pc, bit, pending, 0) {
+                    true -> {
+                        match required {
+                            true -> {
+                                plan.required = plan.required | bit;
+                            },
+                            false -> {}
+                        };
+                        match repeated {
+                            true -> {
+                                plan.repeated = plan.repeated | bit;
+                            },
+                            false -> {}
+                        };
+                        variable = match {
+                            !required -> pending | bit,
+                            repeated -> bit,
+                            _ -> 0u32
+                        };
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition should_continue {
+            true -> compile_suffix(program, plan, next, bit *% 2u32, variable),
+            false -> false
+        }
+    }
+}
+
+// Store the leading assertion in the spare bit above the 16 suffix atoms.
+// A hit then needs a single lookup for its predecessor, even for \b!.
+machine init_predecessors(
+    plan: @mutable |rtypes|::AnchoredSuffix,
+    first_word: bool8,
+    index: u64
+)
+    terminates?
+{
+    match index < 256 {
+        true -> {
+            let allowed: bool8 = match {
+                |rtypes|::is_word_boundary_op(plan.start) -> |rtypes|::word(index as u8) != first_word,
+                plan.start in |rtypes|::Op::AssertLineStart -> index == 10,
+                plan.start in |rtypes|::Op::AssertTextStart -> false,
+                _ -> true
+            };
+            plan.masks[index] = match allowed {
+                true -> |rtypes|::PREFIX_ALLOWED_AFTER,
+                false -> 0u32
+            };
+        },
+        false -> {}
+    };
+    transition index < 256 {
+        true -> init_predecessors(plan, first_word, index + 1),
+        false -> {}
+    }
+}
+
+// Fixed-width chains need no disjointness test. For a variable-width
+// chain, reject any byte shared by adjacent atoms, in addition to the
+// overlap checks across nullable steps made during construction.
+machine disjoint_neighbors(
+    plan: @|rtypes|::AnchoredSuffix,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let in_bounds: bool8 = index < 256;
+    let is_disjoint: bool8 = match in_bounds {
+        true -> {
+            let atoms: u32 = plan.masks[index] & (|rtypes|::PREFIX_ALLOWED_AFTER - 1u32);
+            (atoms & (atoms >> 1u32)) == 0
+        },
+        false -> true
+    };
+    transition {
+        index >= 256 -> true,
+        is_disjoint -> disjoint_neighbors(plan, index + 1),
+        _ -> false
+    }
+}
+
+machine compute_prefix_step(
+    prefix: @[u8],
+    length: u64,
+    insensitive: bool8,
+    delta: u64
+) -> u64
+    requires length <= prefix.length && delta >= 1u64 && delta <= length
+    ensures result >= 1u64 && result <= length
+    reaches none
+    terminates by length - delta
+{
+    let is_overlap: bool8 = match delta < length {
+        true -> |prefilter|::bytes_equal_fold(@prefix[0u64..(length - delta)], @prefix[delta..length], insensitive),
+        false -> false
+    };
+    transition {
+        delta == length -> length,
+        is_overlap -> delta,
+        _ -> compute_prefix_step(prefix, length, insensitive, delta + 1u64)
+    }
+}
+
+// :LocalAsciiUnicodeFallback
+// Zero masks[128..255] under Unicode mode so every anchored-suffix table
+// lookup (including skip_repeated and start-assertion checks) rejects non-ASCII
+// bytes immediately and returns |rtypes|::PREFIX_HIT_FALLBACK to the exact UTF-8 VM,
+// avoiding an upfront whole-line is_pure_ascii scan on pure-ASCII lines.
+machine clear_non_ascii_masks(
+    plan: @mutable |rtypes|::AnchoredSuffix,
+    index: u64
+)
+    requires index >= 128u64 && index <= 256u64
+    reaches none
+    terminates by 256u64 - index
+{
+    match index < 256u64 {
+        true -> {
+            plan.masks[index] = 0u32;
+        },
+        false -> {}
+    };
+    transition index < 256u64 {
+        true -> clear_non_ascii_masks(plan, index + 1u64),
+        false -> {}
+    }
+}
+
+public machine prepare_anchored(
+    program: @|rtypes|::RegexProgram,
+    plan: @mutable |rtypes|::AnchoredSuffix,
+    uses_unicode: bool8
+)
+    terminates?
+{
+    plan.ready = false;
+    plan.uses_unicode = uses_unicode;
+    plan.prefix_has_lf = false;
+    let entry: u64 = program.entry;
+    let length: u64 = program.hint.prefix_len;
+    match program.hint.is_prefix && length > 0 && length <= 64 && entry < program.count && entry < 512 {
+        true -> {
+            let first: |rtypes|::Instruction = program.code[entry];
+            let assertion: bool8 = |rtypes|::is_word_boundary_op(first.op) || (first.op in |rtypes|::Op::AssertLineStart) || (first.op in |rtypes|::Op::AssertTextStart);
+            let non_ascii_boundary_start: bool8 = uses_unicode && |rtypes|::is_word_boundary_op(first.op) && program.hint.prefix[0] >= 128u8;
+            let begin: u64 = match assertion {
+                true -> first.next,
+                false -> entry
+            };
+            let suffix: u64 = match non_ascii_boundary_start {
+                true -> 512u64,
+                false -> prefix_continuation(program, begin, 0)
+            };
+            match suffix < program.count && suffix < 512 {
+                true -> {
+                    let first_word: bool8 = |rtypes|::word(program.hint.prefix[0]);
+                    plan.start = match assertion {
+                        true -> first.op,
+                        false -> |rtypes|::Op::Jump
+                    };
+                    plan.has_start_assert = assertion;
+                    plan.allowed_at_start = !|rtypes|::is_word_boundary_op(first.op) || first_word;
+                    init_predecessors(plan, first_word, 0);
+                    plan.required = 0;
+                    plan.repeated = 0;
+                    match compile_suffix(program, plan, suffix, 1u32, 0u32) && ((plan.repeated == 0 && plan.required +% 1u32 == plan.accept) || disjoint_neighbors(
+                            plan,
+                            0
+                        )) {
+                        true -> {
+                            // Under Unicode mode, zero non-ASCII mask entries so skip_repeated and
+                            // suffix steps stop immediately on any UTF-8 lead/continuation byte.
+                            match uses_unicode {
+                                true -> clear_non_ascii_masks(plan, 128u64),
+                                false -> {}
+                            };
+                            plan.line_masks = plan.masks;
+                            plan.line_masks[10u64] = plan.line_masks[10u64] & |rtypes|::PREFIX_ALLOWED_AFTER;
+                            let prefix_slice: @[u8] = @program.hint.prefix[0..length];
+                            plan.prefix_has_lf = match |prefilter|::find_byte(prefix_slice, 10u8, 0u64) {
+                                |types|::FindOffsetResult::Found { offset as _ } -> true,
+                                |types|::FindOffsetResult::NotFound -> false
+                            };
+                            plan.prefix_len = length;
+                            plan.prefix_step = compute_prefix_step(prefix_slice, length, program.hint.prefix_case_insensitive, 1u64);
+                            plan.all_required_match = (plan.finish in |rtypes|::Op::Match) && (plan.required +% 1u32 == plan.accept);
+                            plan.searcher = |prefilter|::prepare_literal_searcher(prefix_slice, program.hint.prefix_case_insensitive);
+                            plan.ready = true;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine skip_repeated(
+    masks: @[u32; 256],
+    line: @[u8],
+    offset: u64,
+    bit: u32
+) -> u64
+    requires offset <= line.length
+    ensures result <= line.length
+    reaches none
+    terminates by line.length - offset
+{
+    let can_unroll_4: bool8 = line.length >= 4u64 && offset <= line.length - 4u64;
+    mutable should_advance_4: bool8 = false;
+    mutable stop_offset: u64 = offset;
+    match can_unroll_4 {
+        true -> {
+            let mask_0: u32 = masks[line[offset] as u64];
+            let mask_1: u32 = masks[line[offset + 1u64] as u64];
+            let mask_2: u32 = masks[line[offset + 2u64] as u64];
+            let mask_3: u32 = masks[line[offset + 3u64] as u64];
+            match (mask_0 & mask_1 & mask_2 & mask_3 & bit) != 0u32 {
+                true -> {
+                    should_advance_4 = true;
+                },
+                false -> {
+                    stop_offset = match {
+                        (mask_0 & bit) == 0u32 -> offset,
+                        (mask_1 & bit) == 0u32 -> offset + 1u64,
+                        (mask_2 & bit) == 0u32 -> offset + 2u64,
+                        _ -> offset + 3u64
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        should_advance_4 && line.length >= 4u64 && offset <= line.length - 4u64 -> skip_repeated(masks, line, offset + 4u64, bit),
+        can_unroll_4 && stop_offset <= line.length -> stop_offset,
+        offset < line.length && (masks[line[offset] as u64] & bit) != 0u32 -> skip_repeated(masks, line, offset + 1u64, bit),
+        _ -> offset
+    }
+}
+
+// :LocalAsciiUnicodeFallback
+machine match_suffix_required_checked(
+    masks: @[u32; 256],
+    line: @[u8],
+    offset: u64,
+    bit: u32,
+    repeated: u32,
+    accept: u32,
+    uses_unicode: bool8
+) -> u8
+    requires offset <= line.length
+    reaches none
+    terminates?
+{
+    let is_accept: bool8 = bit == accept;
+    let is_eof: bool8 = !is_accept && offset >= line.length;
+    let byte: u8 = match !is_accept && !is_eof {
+        true -> line[offset],
+        false -> 0u8
+    };
+    let matches_byte: bool8 = !is_accept && !is_eof && (masks[byte as u64] & bit) != 0u32;
+    transition {
+        bit == accept -> |rtypes|::PREFIX_HIT_YES,
+        offset >= line.length -> |rtypes|::PREFIX_HIT_NO,
+        matches_byte -> advance_required(masks, line, offset + 1u64, bit, repeated, accept, uses_unicode),
+        uses_unicode && byte >= 128u8 -> |rtypes|::PREFIX_HIT_FALLBACK,
+        _ -> |rtypes|::PREFIX_HIT_NO
+    }
+
+    machine advance_required(
+        masks: @[u32; 256],
+        line: @[u8],
+        next_offset: u64,
+        bit: u32,
+        repeated: u32,
+        accept: u32,
+        uses_unicode: bool8
+    ) -> u8
+        requires next_offset <= line.length
+        reaches none
+        terminates?
+    {
+        let next_bit: u32 = bit *% 2u32;
+        let is_repeated: bool8 = (repeated & bit) != 0u32;
+        mutable next_action: u8 = 0u8;
+        mutable result_status: u8 = |rtypes|::PREFIX_HIT_NO;
+        mutable resume_offset: u64 = next_offset;
+        match {
+            !is_repeated -> {
+                next_action = 1u8;
+            },
+            next_offset >= line.length -> {
+                result_status = match next_bit == accept {
+                    true -> |rtypes|::PREFIX_HIT_YES,
+                    false -> |rtypes|::PREFIX_HIT_NO
+                };
+            },
+            _ -> {
+                let next_byte: u8 = line[next_offset];
+                let next_mask: u32 = masks[next_byte as u64];
+                match (next_mask & bit) != 0u32 {
+                    true -> {
+                        resume_offset = skip_repeated(masks, line, next_offset + 1u64, bit);
+                        next_action = 1u8;
+                    },
+                    false -> {
+                        match {
+                            next_bit == accept -> {
+                                result_status = |rtypes|::PREFIX_HIT_YES;
+                            },
+                            (next_mask & next_bit) == 0u32 -> {
+                                result_status = match uses_unicode && next_byte >= 128u8 {
+                                    true -> |rtypes|::PREFIX_HIT_FALLBACK,
+                                    false -> |rtypes|::PREFIX_HIT_NO
+                                };
+                            },
+                            _ -> {
+                                resume_offset = next_offset + 1u64;
+                                next_action = 2u8;
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition {
+            next_action == 1u8 && resume_offset <= line.length ->
+                match_suffix_required_checked(masks, line, resume_offset, next_bit, repeated, accept, uses_unicode),
+            next_action == 2u8 && resume_offset <= line.length -> advance_required(masks, line, resume_offset, next_bit, repeated, accept, uses_unicode),
+            _ -> result_status
+        }
+    }
+}
+
+// :LocalAsciiUnicodeFallback
+machine match_suffix_checked(
+    plan: @|rtypes|::AnchoredSuffix,
+    masks: @[u32; 256],
+    line: @[u8],
+    offset: u64,
+    bit: u32,
+    stop_at_lf: bool8
+) -> u8
+    requires offset <= line.length
+    reaches none
+    terminates?
+{
+    let required: u32 = plan.required;
+    let repeated: u32 = plan.repeated;
+    let accept: u32 = plan.accept;
+    let uses_unicode: bool8 = plan.uses_unicode;
+    match_suffix_general(plan.finish, masks, line, offset, bit, required, repeated, accept, uses_unicode, stop_at_lf)
+
+    machine match_suffix_general(
+        finish: |rtypes|::Op,
+        masks: @[u32; 256],
+        line: @[u8],
+        offset: u64,
+        bit: u32,
+        required: u32,
+        repeated: u32,
+        accept: u32,
+        uses_unicode: bool8,
+        stop_at_lf: bool8
+    ) -> u8
+        requires offset <= line.length
+        reaches none
+        terminates?
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = offset;
+        mutable result_status: u8 = |rtypes|::PREFIX_HIT_NO;
+        match {
+            bit == accept -> {
+                result_status = match {
+                    finish in |rtypes|::Op::Match -> |rtypes|::PREFIX_HIT_YES,
+                    |rtypes|::is_word_boundary_op(finish) -> {
+                        let at_end: bool8 = offset >= line.length || (stop_at_lf && line[offset] == 10u8);
+                        let next_non_ascii: bool8 = uses_unicode && !at_end && line[offset] >= 128u8;
+                        let prev_non_ascii: bool8 = uses_unicode && offset > 0u64 && line[offset - 1u64] >= 128u8;
+                        match next_non_ascii || prev_non_ascii {
+                            true -> |rtypes|::PREFIX_HIT_FALLBACK,
+                            false -> {
+                                let next_byte: u8 = match at_end {
+                                    true -> 0u8,
+                                    false -> line[offset]
+                                };
+                                match offset > 0u64 && |rtypes|::word(|rtypes|::at(line, offset - 1u64)) != |rtypes|::word(next_byte) {
+                                    true -> |rtypes|::PREFIX_HIT_YES,
+                                    false -> |rtypes|::PREFIX_HIT_NO
+                                }
+                            }
+                        }
+                    },
+                    finish in |rtypes|::Op::AssertLineEnd ->
+                        match stop_at_lf {
+                            true ->
+                                match {
+                                    offset >= line.length || line[offset] == 10u8 -> |rtypes|::PREFIX_HIT_YES,
+                                    line[offset] == 13u8 -> |rtypes|::PREFIX_HIT_FALLBACK,
+                                    _ -> |rtypes|::PREFIX_HIT_NO
+                                },
+                            false ->
+                                match |vm|::position_at(line, offset).line_end {
+                                    true -> |rtypes|::PREFIX_HIT_YES,
+                                    false -> |rtypes|::PREFIX_HIT_NO
+                                }
+                        },
+                    _ ->
+                        match offset >= line.length || (stop_at_lf && line[offset] == 10u8) {
+                            true -> |rtypes|::PREFIX_HIT_YES,
+                            false -> |rtypes|::PREFIX_HIT_NO
+                        }
+                };
+            },
+            offset < line.length -> {
+                let byte: u8 = line[offset];
+                match {
+                    (masks[byte as u64] & bit) != 0u32 -> {
+                        next_offset = match (repeated & bit) != 0u32 {
+                            true -> skip_repeated(masks, line, offset + 1u64, bit),
+                            false -> offset + 1u64
+                        };
+                        should_continue = true;
+                    },
+                    uses_unicode && byte >= 128u8 -> {
+                        result_status = |rtypes|::PREFIX_HIT_FALLBACK;
+                    },
+                    (required & bit) == 0u32 -> {
+                        should_continue = true;
+                    },
+                    _ -> {}
+                };
+            },
+            (required & bit) == 0u32 -> {
+                should_continue = true;
+            },
+            _ -> {}
+        };
+        transition should_continue && next_offset <= line.length {
+            true -> match_suffix_general(finish, masks, line, next_offset, bit *% 2u32, required, repeated, accept, uses_unicode, stop_at_lf),
+            false -> result_status
+        }
+    }
+}
+
+// :LocalAsciiUnicodeFallback
+machine check_start_assertion(
+    plan: @|rtypes|::AnchoredSuffix,
+    masks: @[u32; 256],
+    line: @[u8],
+    hit: u64
+) -> u8
+    requires hit <= line.length
+    reaches none
+{
+    let start_status: u8 = match !plan.has_start_assert {
+        true -> |rtypes|::PREFIX_HIT_YES,
+        false ->
+            match hit > 0u64 {
+                true -> {
+                    let previous_byte: u8 = line[hit - 1u64];
+                    match (masks[previous_byte as u64] & |rtypes|::PREFIX_ALLOWED_AFTER) != 0u32 {
+                        true -> |rtypes|::PREFIX_HIT_YES,
+                        false ->
+                            match plan.uses_unicode && |rtypes|::is_word_boundary_op(plan.start) && previous_byte >= 128u8 {
+                                true -> |rtypes|::PREFIX_HIT_FALLBACK,
+                                false -> |rtypes|::PREFIX_HIT_NO
+                            }
+                    }
+                },
+                false ->
+                    match plan.allowed_at_start {
+                        true -> |rtypes|::PREFIX_HIT_YES,
+                        false -> |rtypes|::PREFIX_HIT_NO
+                    }
+            }
+    };
+    start_status
+}
+
+// :LocalAsciiUnicodeFallback
+machine match_at_prefix_checked(
+    plan: @|rtypes|::AnchoredSuffix,
+    masks: @[u32; 256],
+    line: @[u8],
+    hit: u64,
+    stop_at_lf: bool8
+) -> u8
+    requires hit <= line.length && plan.prefix_len <= line.length - hit
+    reaches none
+    terminates?
+{
+    let suffix_start: u64 = hit + plan.prefix_len;
+    let result_status: u8 = match plan.all_required_match {
+        true -> {
+            let accept: u32 = plan.accept;
+            match {
+                accept == 1u32 -> check_start_assertion(plan, masks, line, hit),
+                suffix_start >= line.length -> |rtypes|::PREFIX_HIT_NO,
+                _ -> {
+                    // Reject non-matching suffix heads inline before touching line[hit - 1]
+                    // or entering the multi-step suffix loop.
+                    let byte_0: u8 = line[suffix_start];
+                    let mask_0: u32 = masks[byte_0 as u64];
+                    match (mask_0 & 1u32) == 0u32 {
+                        true ->
+                            match plan.uses_unicode && byte_0 >= 128u8 {
+                                true -> |rtypes|::PREFIX_HIT_FALLBACK,
+                                false -> |rtypes|::PREFIX_HIT_NO
+                            },
+                        false -> {
+                            match {
+                                accept == 2u32 -> check_start_assertion(plan, masks, line, hit),
+                                line.length - suffix_start < 2u64 -> |rtypes|::PREFIX_HIT_NO,
+                                _ -> {
+                                    let rest: @[u8] = @line[suffix_start..line.length];
+                                    let byte_1: u8 = rest[1u64];
+                                    let mask_1: u32 = masks[byte_1 as u64];
+                                    let repeated: u32 = plan.repeated;
+                                    let allow_1: u32 = 2u32 | (repeated & 1u32);
+                                    match (mask_1 & allow_1) == 0u32 {
+                                        true ->
+                                            match plan.uses_unicode && byte_1 >= 128u8 {
+                                                true -> |rtypes|::PREFIX_HIT_FALLBACK,
+                                                false -> |rtypes|::PREFIX_HIT_NO
+                                            },
+                                        false -> {
+                                            let start_status: u8 = check_start_assertion(plan, masks, line, hit);
+                                            match start_status == |rtypes|::PREFIX_HIT_YES {
+                                                false -> start_status,
+                                                true ->
+                                                    match (repeated & 1u32) != 0u32 && (mask_1 & 1u32) != 0u32 {
+                                                        true -> {
+                                                            let after_run: u64 = skip_repeated(masks, rest, 2u64, 1u32);
+                                                            match_suffix_required_checked(masks, rest, after_run, 2u32, repeated, accept, plan.uses_unicode)
+                                                        },
+                                                        false ->
+                                                            match accept == 4u32 {
+                                                                true -> |rtypes|::PREFIX_HIT_YES,
+                                                                false ->
+                                                                    match (repeated & 2u32) == 0u32 {
+                                                                        true ->
+                                                                            match_suffix_required_checked(
+                                                                                masks,
+                                                                                rest,
+                                                                                2u64,
+                                                                                4u32,
+                                                                                repeated,
+                                                                                accept,
+                                                                                plan.uses_unicode
+                                                                            ),
+                                                                        false -> {
+                                                                            let after_run: u64 = skip_repeated(masks, rest, 2u64, 2u32);
+                                                                            match_suffix_required_checked(
+                                                                                masks,
+                                                                                rest,
+                                                                                after_run,
+                                                                                4u32,
+                                                                                repeated,
+                                                                                accept,
+                                                                                plan.uses_unicode
+                                                                            )
+                                                                        }
+                                                                    }
+                                                            }
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        false -> {
+            let start_status: u8 = check_start_assertion(plan, masks, line, hit);
+            match start_status == |rtypes|::PREFIX_HIT_YES {
+                true -> match_suffix_checked(plan, masks, line, suffix_start, 1u32, stop_at_lf),
+                false -> start_status
+            }
+        }
+    };
+    result_status
+}
+
+// Fast pre-line-bounds verification for LF-delimited buffers. Stops |rtypes|::at '\n'
+// via line_masks so a suffix never crosses a line break, and checks only the
+// local bytes inspected by this prefix hit without scanning the whole line.
+public machine can_quick_check_prefix_hit(
+    scratch: @|rtypes|::RegexScratch,
+    delim: u8
+) -> bool8
+    reaches none
+{
+    scratch.anchored.ready && delim == 10u8 && !scratch.anchored.prefix_has_lf && !(scratch.anchored.start in |rtypes|::Op::AssertTextStart) && scratch.anchored.prefix_len > 0u64
+        && scratch.anchored.prefix_len <= 64u64
+}
+
+public machine anchored_prefix_step(
+    scratch: @|rtypes|::RegexScratch
+) -> u64
+    reaches none
+{
+    transition scratch.anchored.prefix_step > 0u64 {
+        true -> scratch.anchored.prefix_step,
+        false -> 1u64
+    }
+}
+
+public machine quick_check_prefix_hit(
+    scratch: @|rtypes|::RegexScratch,
+    content: @[u8],
+    hit_offset: u64
+) -> u8
+    reaches none
+    terminates?
+{
+    let length: u64 = scratch.anchored.prefix_len;
+    transition hit_offset <= content.length && length <= content.length - hit_offset {
+        false -> |rtypes|::PREFIX_HIT_FALLBACK,
+        true -> match_at_prefix_checked(@scratch.anchored, @scratch.anchored.line_masks, content, hit_offset, true)
+    }
+}
+
+// Pass the first verified occurrence of program.hint in this record, after
+// prepare_dfa. The suffix plan is independent of DFA availability. Keep the
+// original record for assertions and for the general matcher on dense hits.
+public machine is_match_line_from_hit(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    line: @[u8],
+    hit_rel_offset: u64,
+    dfa_ok: bool8
+) -> bool8
+    terminates?
+{
+    let length: u64 = scratch.anchored.prefix_len;
+    let matched: bool8 = match {
+        !scratch.anchored.ready || hit_rel_offset > line.length || length > line.length - hit_rel_offset || length == 0 || length > 64 ->
+            |dfa|::is_match_line_prepared(program, scratch, line, dfa_ok),
+        _ -> {
+            let first_check: u8 = match_at_prefix_checked(@scratch.anchored, @scratch.anchored.masks, line, hit_rel_offset, false);
+            match {
+                first_check == |rtypes|::PREFIX_HIT_YES -> true,
+                first_check == |rtypes|::PREFIX_HIT_FALLBACK -> |vm|::vm_is_match(program, scratch, line),
+                _ -> {
+                    match (scratch.anchored.start in |rtypes|::Op::AssertTextStart) || hit_rel_offset >= line.length - length {
+                        true -> false,
+                        false -> {
+                            // A NUL-delimited record may contain another line start. For
+                            // ordinary LF-delimited records a failed ^ is final.
+                            let resume_at: u64 = match scratch.anchored.start in |rtypes|::Op::AssertLineStart {
+                                true ->
+                                    match |prefilter|::find_byte(line, 10u8, hit_rel_offset) {
+                                        |types|::FindOffsetResult::NotFound -> line.length,
+                                        |types|::FindOffsetResult::Found { offset } -> offset +| 1u64
+                                    },
+                                false -> hit_rel_offset +| scratch.anchored.prefix_step
+                            };
+                            match resume_at > line.length || length > line.length - resume_at {
+                                true -> false,
+                                false -> {
+                                    let prefix: @[u8] = @program.hint.prefix[0..length];
+                                    match |prefilter|::find_literal_precomputed_ref(line, prefix, resume_at, @scratch.anchored.searcher) {
+                                        |types|::FindOffsetResult::NotFound -> false,
+                                        |types|::FindOffsetResult::Found { offset } -> {
+                                            // Cap retries so overlapping long repetitions cannot
+                                            // rescan the same suffix quadratically.
+                                            match offset > line.length || length > line.length - offset {
+                                                true -> false,
+                                                false -> {
+                                                    let second_check: u8 = match_at_prefix_checked(
+                                                        @scratch.anchored,
+                                                        @scratch.anchored.masks,
+                                                        line,
+                                                        offset,
+                                                        false
+                                                    );
+                                                    match {
+                                                        second_check == |rtypes|::PREFIX_HIT_YES -> true,
+                                                        second_check == |rtypes|::PREFIX_HIT_FALLBACK -> |vm|::vm_is_match(program, scratch, line),
+                                                        _ ->
+                                                            match offset >= line.length - length {
+                                                                true -> false,
+                                                                false -> |dfa|::is_match_line_prepared(program, scratch, line, dfa_ok)
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    matched
+}

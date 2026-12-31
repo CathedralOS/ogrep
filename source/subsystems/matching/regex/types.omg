@@ -1,0 +1,630 @@
+// Shared types, de-overloaded PrefilterHint sub-structs, NFA/DFA/Shift-Or/
+// AnchoredSuffix data structures, and pure opcode/class helpers for
+// source/subsystems/matching/regex/.
+
+use source/foundation/types.omg;
+use source/subsystems/matching/kernels/types.omg as ktypes;
+use {strings}/encodings/ascii.omg as strings_ascii;
+
+public data CompileResult [copy] {
+    case Ok;
+    case InvalidPattern;
+    case CapacityExceeded;
+}
+
+// Search prefix[0..prefix_len] when has_literal. If is_prefix is false,
+// hits locate required interior bytes only. A truncated run or mixed
+// case mode never sets is_pure_literal.
+public data LiteralHint [copy] {
+    prefix: [u8; 64];
+    prefix_len: u64;
+    prefix_case_insensitive: bool8;
+    has_literal: bool8;
+    is_prefix: bool8;
+    is_pure_literal: bool8;
+    starts_with_line_anchor: bool8;
+}
+
+public data MultiLiteralHint [copy] {
+    active: bool8;
+    is_pure_multi_literal: bool8;
+    line_anchored: bool8;
+    case_insensitive: bool8;
+    pattern_count: u64;
+    pattern_bytes: [u8; 4096];
+    pattern_starts: [u64; 64];
+    pattern_lengths: [u64; 64];
+}
+
+// Mandatory contiguous ASCII byte-range run extracted from a compiled regex
+// spine (e.g. [0-9]{4}, [A-Z]{6,}, [0-9]{4}-[0-9]{2}) for SIMD range-run
+// prefiltering when no strong literal prefix exists.
+public data RangeHint [copy] {
+    active: bool8;
+    is_pure_range_run: bool8;
+    fold_ascii: bool8;
+    range_lo: u8;
+    range_hi: u8;
+    min_run: u64;
+}
+
+public data PrefilterKind [copy] {
+    case None;
+    case ShuftiRun;
+    case SparseAnchors;
+    case LineAnchoredLit;
+    case LineAnchoredClass;
+    case LiteralClassPair;
+    case NonAscii;
+    case ClassPair;
+    case BoundedWindow;
+    case LineEndLit;
+}
+
+// Typed per-family prefilter hint sub-structs (zero cross-family field aliasing).
+public data ClassMaskHint [copy] {
+    bits0: u64;
+    bits1: u64;
+}
+
+public data ClassPairHint [copy] {
+    class1_bits0: u64;
+    class1_bits1: u64;
+    class2_bits0: u64;
+    class2_bits1: u64;
+    run1: u64;
+    run2: u64;
+}
+
+public data LiteralClassHint [copy] {
+    lit_byte: u8;
+    lit_fold: bool8;
+    lit_offset: u64;
+    class_offset: u64;
+}
+
+public data AnchorHint [copy] {
+    count: u64;
+    offsets: [u8; 8];
+    bytes: [u8; 8];
+    folds: [u8; 8];
+    class_offset: u64;
+    has_class_check: bool8;
+}
+
+public data BoundedWindowHint [copy] {
+    lit1_byte: u8;
+    lit1_fold: bool8;
+    lit1_offset: u64;
+    lit2_byte: u8;
+    lit2_fold: bool8;
+    lit2_count: u64;
+    lit2_best_offset: u64;
+    lit2_bytes_packed: u64;
+    lit2_folds_packed: u64;
+    min_gap: u64;
+    max_gap: u64;
+    no_newline_gap: bool8;
+}
+
+public data PrefilterHint [copy] {
+    kind: PrefilterKind;
+    is_exact_line: bool8;
+    text_anchored_only: bool8;
+    min_run: u64;
+    class_mask: ClassMaskHint;
+    class_pair: ClassPairHint;
+    lit_class: LiteralClassHint;
+    anchors: AnchorHint;
+    bounded_window: BoundedWindowHint;
+}
+
+public machine empty_class_mask_hint(
+) -> ClassMaskHint
+    reaches none
+{
+    ClassMaskHint { bits0: 0u64, bits1: 0u64 }
+}
+
+public machine empty_class_pair_hint(
+) -> ClassPairHint
+    reaches none
+{
+    ClassPairHint {
+        class1_bits0: 0u64,
+        class1_bits1: 0u64,
+        class2_bits0: 0u64,
+        class2_bits1: 0u64,
+        run1: 0u64,
+        run2: 0u64
+    }
+}
+
+public machine empty_lit_class_hint(
+) -> LiteralClassHint
+    reaches none
+{
+    LiteralClassHint {
+        lit_byte: 0u8,
+        lit_fold: false,
+        lit_offset: 0u64,
+        class_offset: 0u64
+    }
+}
+
+public machine empty_anchor_hint(
+) -> AnchorHint
+    reaches none
+{
+    AnchorHint {
+        count: 0u64,
+        offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        class_offset: 0xFFFF_FFFF_FFFF_FFFFu64,
+        has_class_check: false
+    }
+}
+
+public machine empty_bounded_window_hint(
+) -> BoundedWindowHint
+    reaches none
+{
+    BoundedWindowHint {
+        lit1_byte: 0u8,
+        lit1_fold: false,
+        lit1_offset: 0u64,
+        lit2_byte: 0u8,
+        lit2_fold: false,
+        lit2_count: 0u64,
+        lit2_best_offset: 0u64,
+        lit2_bytes_packed: 0u64,
+        lit2_folds_packed: 0u64,
+        min_gap: 0u64,
+        max_gap: 0u64,
+        no_newline_gap: false
+    }
+}
+
+public machine empty_prefilter_hint(
+) -> PrefilterHint
+    reaches none
+{
+    PrefilterHint {
+        kind: PrefilterKind::None,
+        is_exact_line: false,
+        text_anchored_only: false,
+        min_run: 0u64,
+        class_mask: empty_class_mask_hint(),
+        class_pair: empty_class_pair_hint(),
+        lit_class: empty_lit_class_hint(),
+        anchors: empty_anchor_hint(),
+        bounded_window: empty_bounded_window_hint()
+    }
+}
+
+public data Op [copy] {
+    case Jump;
+    case Byte;
+    case ByteInsensitive;
+    case AnyByteExceptNewline;
+    case AnyByte;
+    case Class;
+    case Split;
+    case AssertLineStart;
+    case AssertLineEnd;
+    case AssertWordBoundary;
+    case AssertNonWordBoundary;
+    case AssertNoWordBefore;
+    case AssertNoWordAfter;
+    case AssertTextStart;
+    case AssertTextEnd;
+    case UnicodeAnyCharExceptNewline;
+    case UnicodeAnyChar;
+    case UnicodeWord;
+    case UnicodeNonWord;
+    case UnicodeSpace;
+    case UnicodeNonSpace;
+    case UnicodeDigit;
+    case UnicodeNonDigit;
+    case UnicodeWordBoundary;
+    case UnicodeNonWordBoundary;
+    case UnicodeNoWordBefore;
+    case UnicodeNoWordAfter;
+    case UnicodeCharFold;
+    case Match;
+}
+
+// Every fragment has one unpatched 'next'. For a loop or optional
+// split, 'branch' points into the body and 'next' is the continuation.
+public data Instruction [copy] {
+    op: Op;
+    byte: u8;
+    codepoint: u32;
+    next: u64;
+    branch: u64;
+    lazy: bool8;
+}
+
+public data ByteClass [copy] {
+    bits: [u64; 4];
+}
+
+public data RegexProgram {
+    // Compiled NFA bytecode and character class bitsets.
+    code: [Instruction; 512]; // Fixed instruction table; count > 512 signals CapacityExceeded during compile.
+    classes: [ByteClass; 32]; // 256-bit byte-class masks referenced by Op::Class.byte.
+    count: u64; // Active instructions in code[0..count] (<= 512 on successful compile).
+    class_count: u64; // Active byte classes in classes[0..class_count] (<= 32).
+    entry: u64; // Start PC; set to 512 after reset_program so an uncompiled program never matches.
+
+    // Extracted prefilter hints and Unicode dispatch metadata.
+    hint: LiteralHint; // Single required literal run (prefix when is_prefix; exact bypass when is_pure_literal).
+    multi_hint: MultiLiteralHint; // Top-level alternation prefixes for Teddy when 2..=64 branches have literal heads.
+    range_hint: RangeHint; // Mandatory ASCII byte-range run for prefix-less regex prefiltering.
+    prefilter_hint: PrefilterHint; // Generalized SIMD prefilter hint (Shufti, SparseAnchors, LineAnchored, LiteralClassPair, NonAscii).
+    uses_unicode: bool8; // True iff any live instruction uses a Unicode-aware opcode (triggers UTF-8 VM on bytes >= 128).
+}
+
+public machine literal_hint(
+    program: @RegexProgram
+) -> LiteralHint {
+    program.hint
+}
+
+public machine multi_literal_hint(
+    program: @RegexProgram
+) -> MultiLiteralHint {
+    program.multi_hint
+}
+
+public machine range_hint(
+    program: @RegexProgram
+) -> RangeHint {
+    program.range_hint
+}
+
+public machine prefilter_hint(
+    program: @RegexProgram
+) -> PrefilterHint {
+    program.prefilter_hint
+}
+
+public machine ascii_space(
+    byte: u8
+) -> bool8 {
+    |strings_ascii|::is_ascii_whitespace(byte)
+}
+
+public machine is_unicode_op(
+    op: Op
+) -> bool8 {
+    transition op {
+        Op::UnicodeAnyCharExceptNewline -> true,
+        Op::UnicodeAnyChar -> true,
+        Op::UnicodeWord -> true,
+        Op::UnicodeNonWord -> true,
+        Op::UnicodeSpace -> true,
+        Op::UnicodeNonSpace -> true,
+        Op::UnicodeDigit -> true,
+        Op::UnicodeNonDigit -> true,
+        Op::UnicodeWordBoundary -> true,
+        Op::UnicodeNonWordBoundary -> true,
+        Op::UnicodeNoWordBefore -> true,
+        Op::UnicodeNoWordAfter -> true,
+        Op::UnicodeCharFold -> true,
+        _ -> false
+    }
+}
+
+public machine is_ascii_consumable_op(
+    op: Op
+) -> bool8 {
+    transition op {
+        Op::Byte -> true,
+        Op::ByteInsensitive -> true,
+        Op::AnyByteExceptNewline -> true,
+        Op::AnyByte -> true,
+        Op::Class -> true,
+        Op::UnicodeAnyCharExceptNewline -> true,
+        Op::UnicodeAnyChar -> true,
+        Op::UnicodeWord -> true,
+        Op::UnicodeNonWord -> true,
+        Op::UnicodeSpace -> true,
+        Op::UnicodeNonSpace -> true,
+        Op::UnicodeDigit -> true,
+        Op::UnicodeNonDigit -> true,
+        Op::UnicodeCharFold -> true,
+        _ -> false
+    }
+}
+
+public machine is_word_boundary_op(
+    op: Op
+) -> bool8 {
+    (op in Op::AssertWordBoundary) || (op in Op::UnicodeWordBoundary)
+}
+
+public machine is_non_word_boundary_op(
+    op: Op
+) -> bool8 {
+    (op in Op::AssertNonWordBoundary) || (op in Op::UnicodeNonWordBoundary)
+}
+
+public machine is_no_word_before_op(
+    op: Op
+) -> bool8 {
+    (op in Op::AssertNoWordBefore) || (op in Op::UnicodeNoWordBefore)
+}
+
+public machine is_no_word_after_op(
+    op: Op
+) -> bool8 {
+    (op in Op::AssertNoWordAfter) || (op in Op::UnicodeNoWordAfter)
+}
+
+public machine scan_has_unicode(
+    program: @RegexProgram,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let in_bounds: bool8 = index < program.count && index < 512u64;
+    let is_unicode: bool8 = match in_bounds {
+        true -> is_unicode_op(program.code[index].op),
+        false -> false
+    };
+    transition {
+        index >= program.count || index >= 512u64 -> false,
+        is_unicode -> true,
+        _ -> scan_has_unicode(program, index + 1u64)
+    }
+}
+
+public machine digit(
+    byte: u8
+) -> bool8 {
+    |strings_ascii|::is_ascii_digit(byte)
+}
+
+public machine letter(
+    byte: u8
+) -> bool8 {
+    |strings_ascii|::is_ascii_alpha(byte)
+}
+
+public machine word(
+    byte: u8
+) -> bool8 {
+    |strings_ascii|::is_ascii_alphanumeric(byte) || byte == 95u8
+}
+
+public machine fold(
+    byte: u8
+) -> u8 {
+    |strings_ascii|::to_ascii_lower(byte)
+}
+
+public machine at(
+    bytes: @[u8],
+    offset: u64
+) -> u8 {
+    transition offset < bytes.length {
+        true -> (bytes[offset]),
+        false -> 0
+    }
+}
+
+public machine contains(
+    mask: @ByteClass,
+    byte: u8
+) -> bool8 {
+    let index: u64 = (byte as u64) >> 6;
+    let bit: u64 = (byte as u64) & 63;
+    index < 4 && (mask.bits[index] & (1u64 << bit)) != 0
+}
+
+public machine include_byte(
+    mask: @mutable ByteClass,
+    byte: u8
+) {
+    let index: u64 = (byte as u64) >> 6;
+    let bit: u64 = (byte as u64) & 63;
+    match index < 4 {
+        true -> {
+            mask.bits[index] = mask.bits[index] | (1u64 << bit);
+        },
+        false -> {}
+    };
+}
+
+public machine include_range(
+    mask: @mutable ByteClass,
+    byte: u8,
+    last: u8,
+    insensitive: bool8
+)
+    terminates?
+{
+    include_byte(mask, byte);
+    match insensitive && letter(byte) {
+        true -> include_byte(mask, byte ^ 32),
+        false -> {}
+    };
+    transition byte < last {
+        true -> include_range(mask, byte + 1, last, insensitive),
+        false -> {}
+    }
+}
+
+public machine is_assertion_op(
+    opcode: Op
+) -> bool8
+    reaches none
+{
+    transition opcode {
+        Op::AssertLineStart -> true,
+        Op::AssertLineEnd -> true,
+        Op::AssertWordBoundary -> true,
+        Op::AssertNonWordBoundary -> true,
+        Op::AssertNoWordBefore -> true,
+        Op::AssertNoWordAfter -> true,
+        Op::AssertTextStart -> true,
+        Op::AssertTextEnd -> true,
+        Op::UnicodeWordBoundary -> true,
+        Op::UnicodeNonWordBoundary -> true,
+        Op::UnicodeNoWordBefore -> true,
+        Op::UnicodeNoWordAfter -> true,
+        _ -> false
+    }
+}
+
+public data Thread [copy] {
+    pc: u32;
+    skip: u32;
+    start: u64;
+}
+
+public data ThreadList {
+    dense: [Thread; 512];
+    sparse: [u16; 2048];
+    count: u64;
+}
+
+public data Closure {
+    visited: [u64; 512];
+    generation: u64;
+    deferred: [u64; 512];
+    depth: u64;
+    accepted: bool8;
+    winner: |types|::FindSpanResult;
+}
+
+// :DfaEdgeEncoding
+// Single-byte DFA transition encoding across 63 live states (rows 1..63):
+//   0         -> unpopulated edge (triggers lazy fill_edge)
+//   1..63     -> advance to next state, keeping both start registers
+//   64        -> DFA_MISS (terminal EOF miss; search restarts on empty frontier before EOF)
+//   65..127   -> advance to (edge & 63) and store current offset in start_a (DFA_SET_A)
+//   129..191  -> advance to (edge & 63) and store current offset in start_b (DFA_SET_B)
+//   192..196  -> terminal edges (accept A/B/here, refine via VM, or cache full / non-ASCII)
+public const MAX_DFA_STATES: u64 = 64;
+public const DFA_MISS: u8 = 64;
+public const DFA_SET_A: u8 = 64;
+public const DFA_SET_B: u8 = 128;
+public const DFA_ACCEPT_A: u8 = 192;
+public const DFA_ACCEPT_B: u8 = 193;
+public const DFA_ACCEPT_HERE: u8 = 194;
+public const DFA_REFINE: u8 = 195;
+public const DFA_FULL: u8 = 196;
+
+public data DfaState [copy] {
+    // Ordered pending roots, low six bits pc, high two bits start tag.
+    roots: [u8; 64];
+    count: u64;
+    previous_word: bool8;
+}
+
+public data DfaRow {
+    bytes: [u8; 256];
+}
+
+public const ALL_ONES: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+// A clear bit denotes a reachable position. Bit zero permits a new start,
+// and each consuming instruction gets one more bit. A zero accept mask
+// disables Shift-Or for programs that need the general DFA or VM.
+public data ShiftOrFilter [copy] {
+    active: bool8;
+    min_match_len: u64;
+    has_motif: bool8;
+    run_a: u64;
+    min_count: u64;
+    a_bits0: u64;
+    a_bits1: u64;
+    b_bits0: u64;
+    b_bits1: u64;
+}
+
+public data ShiftOr {
+    masks: [u64; 256];
+    initial: u64;
+    no_loop: u64;
+    accept: u64;
+    filter: ShiftOrFilter;
+}
+
+public data DfaCache {
+    rows: [DfaRow; 64];
+    eof: [u8; 64];
+    states: [DfaState; 64];
+    used: u64;
+    has_boundary: bool8;
+    uses_unicode: bool8;
+    bits: ShiftOr;
+    // Exact program identity, including class contents. A program can
+    // be recompiled in place between any two calls using this scratch.
+    code: [Instruction; 64];
+    classes: [ByteClass; 32];
+    count: u64;
+    class_count: u64;
+    entry: u64;
+}
+
+// One bit per suffix atom (bits 0..15). Bit 16 (PREFIX_ALLOWED_AFTER) caches
+// whether the byte immediately before a prefix hit satisfies plan.start.
+public const PREFIX_ALLOWED_AFTER: u32 = 0x0001_0000u32;
+
+public const PREFIX_HIT_NO: u8 = 0u8;
+public const PREFIX_HIT_YES: u8 = 1u8;
+public const PREFIX_HIT_FALLBACK: u8 = 2u8;
+
+public data AnchoredSuffix {
+    // Validity, mode, and boundary assertion state.
+    ready: bool8; // True iff prefix + deterministic <= 16-atom suffix compiled cleanly.
+    uses_unicode: bool8; // When true, masks[128..255] are zeroed so any inspected non-ASCII byte yields PREFIX_HIT_FALLBACK.
+    prefix_has_lf: bool8; // True if the literal prefix contains '\n' (disables pre-line-bounds quick_check_prefix_hit).
+    start: Op; // Leading assertion before prefix (AssertWordBoundary/UnicodeWordBoundary/AssertLineStart/AssertTextStart/Jump).
+    finish: Op; // Trailing assertion after suffix (Match, word boundary, AssertLineEnd, or AssertTextEnd).
+    allowed_at_start: bool8; // Whether start assertion passes at offset 0 (no predecessor byte).
+    has_start_assert: bool8; // False when start is Op::Jump (skips loading line[hit - 1]).
+    all_required_match: bool8; // True when finish is Op::Match and every suffix atom is required (enables inline 2-byte fast-reject).
+
+    // Prefix literal geometry and retry prefilter.
+    prefix_len: u64; // Verified prefix byte length (1..=64 when ready).
+    prefix_step: u64; // Shortest self-overlap shift (1..=prefix_len) for advancing past a failed prefix hit.
+    searcher: |ktypes|::LiteralSearcher; // Precomputed searcher for same-line second-hit retries in is_match_line_from_hit.
+
+    // Suffix atom bitsets and per-byte transition tables.
+    required: u32; // Bit k set iff suffix atom k has minimum count 1 (not '?' or '*').
+    repeated: u32; // Bit k set iff suffix atom k is unbounded ('+' or '*').
+    accept: u32; // Single sentinel bit (1 << atom_count) reached when all suffix atoms succeed.
+    masks: [u32; 256]; // Per-byte bitset: bit k set iff byte satisfies atom k; bit 16 set iff byte satisfies start before prefix.
+    line_masks: [u32; 256]; // Copy of masks with suffix bits cleared on '\n' (bit 16 kept) so quick_check_prefix_hit never crosses lines.
+}
+
+public data RegexScratch {
+    dfa: DfaCache;
+    even: ThreadList;
+    odd: ThreadList;
+    closure: Closure;
+    anchored: AnchoredSuffix;
+}
+
+public data DfaResult [copy] {
+    case Miss;
+    case Hit(start: u64, end: u64);
+    case Refine;
+    case NeedsVm;
+}
+
+public machine popcount_u64(
+    value: u64
+) -> u64
+    reaches none
+{
+    let step1: u64 = value -% ((value >> 1u64) & 0x5555555555555555u64);
+    let step2: u64 = (step1 & 0x3333333333333333u64) +% ((step1 >> 2u64) & 0x3333333333333333u64);
+    let step3: u64 = (step2 +% (step2 >> 4u64)) & 0x0f0f0f0f0f0f0f0fu64;
+    (step3 *% 0x0101010101010101u64) >> 56u64
+}
