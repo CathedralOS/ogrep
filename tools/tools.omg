@@ -2,6 +2,7 @@
 // build packager, 238-case differential oracle against `ripgrep`, and hyperfine
 // benchmark runner for the `ogrep` repository.
 
+use bench_suite.omg;
 use build_all.omg;
 use oracle.omg;
 use support.omg;
@@ -25,6 +26,7 @@ machine print_top_help()
     |console|::Console::write_line("  build-all  Cross-compile ogrep into dist/<target>/ for up to six hosted targets");
     |console|::Console::write_line("  oracle     Run the differential compatibility suite against ripgrep");
     |console|::Console::write_line("  bench      Validate per-file counts and run the five-workload hyperfine benchmark");
+    |console|::Console::write_line("  suite      Auto-fetch competitors/corpora and run the full standardized benchmark suite");
     |console|::Console::write_line("  --help     Show this help message and exit");
 }
 
@@ -49,6 +51,7 @@ public machine main()
             let is_build_all: bool8 = |support|::bytes_equal(cmd, "build-all");
             let is_oracle: bool8 = |support|::bytes_equal(cmd, "oracle");
             let is_bench: bool8 = |support|::bytes_equal(cmd, "bench");
+            let is_suite: bool8 = |support|::bytes_equal(cmd, "suite");
             match {
                 is_help -> {
                     print_top_help();
@@ -57,6 +60,7 @@ public machine main()
                 is_build_all -> blocks? |build_all|::run_build_all(2u64),
                 is_oracle -> blocks? |oracle|::run_oracle(2u64, false),
                 is_bench -> blocks? |oracle|::run_oracle(2u64, true),
+                is_suite -> blocks? |bench_suite|::run_suite_cli(2u64),
                 _ -> {
                     |stderr|::ErrorConsole::write("ogrep-tools: unknown subcommand: ");
                     |stderr|::ErrorConsole::write_line(cmd);

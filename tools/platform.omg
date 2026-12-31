@@ -14,6 +14,22 @@ public boundary trait HostPlatform {
     machine default_ogrep_binary(
     ) -> @[u8]
         reaches none;
+
+    machine platform_label(
+    ) -> @[u8]
+        reaches none;
+
+    machine bgrep_target(
+    ) -> @[u8]
+        reaches none;
+
+    machine rg_asset_suffix(
+    ) -> @[u8]
+        reaches none;
+
+    machine rawgrep_asset_name(
+    ) -> @[u8]
+        reaches none;
 }
 
 public WindowsX86_64Platform satisfies HostPlatform {
@@ -36,6 +52,34 @@ public WindowsX86_64Platform satisfies HostPlatform {
         reaches none
     {
         "target/release/omega-program.exe"
+    }
+
+    machine platform_label(
+    ) -> @[u8]
+        reaches none
+    {
+        "windows_x86_64"
+    }
+
+    machine bgrep_target(
+    ) -> @[u8]
+        reaches none
+    {
+        "windows-x64"
+    }
+
+    machine rg_asset_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        "x86_64-pc-windows-msvc.zip"
+    }
+
+    machine rawgrep_asset_name(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
     }
 }
 
@@ -60,6 +104,34 @@ public WindowsArm64Platform satisfies HostPlatform {
     {
         "target/release/omega-program.exe"
     }
+
+    machine platform_label(
+    ) -> @[u8]
+        reaches none
+    {
+        "windows_arm64"
+    }
+
+    machine bgrep_target(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
+
+    machine rg_asset_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        "aarch64-pc-windows-msvc.zip"
+    }
+
+    machine rawgrep_asset_name(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
 }
 
 public LinuxX86_64Platform satisfies HostPlatform {
@@ -82,6 +154,34 @@ public LinuxX86_64Platform satisfies HostPlatform {
         reaches none
     {
         "target/release/omega-program"
+    }
+
+    machine platform_label(
+    ) -> @[u8]
+        reaches none
+    {
+        "linux_x86_64"
+    }
+
+    machine bgrep_target(
+    ) -> @[u8]
+        reaches none
+    {
+        "linux-x64"
+    }
+
+    machine rg_asset_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        "x86_64-unknown-linux-gnu.tar.gz"
+    }
+
+    machine rawgrep_asset_name(
+    ) -> @[u8]
+        reaches none
+    {
+        "rawgrep-x86_64-v3"
     }
 }
 
@@ -106,6 +206,34 @@ public LinuxArm64Platform satisfies HostPlatform {
     {
         "target/release/omega-program"
     }
+
+    machine platform_label(
+    ) -> @[u8]
+        reaches none
+    {
+        "linux_arm64"
+    }
+
+    machine bgrep_target(
+    ) -> @[u8]
+        reaches none
+    {
+        "linux-arm64"
+    }
+
+    machine rg_asset_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        "aarch64-unknown-linux-gnu.tar.gz"
+    }
+
+    machine rawgrep_asset_name(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
 }
 
 public MacosArm64Platform satisfies HostPlatform {
@@ -129,6 +257,34 @@ public MacosArm64Platform satisfies HostPlatform {
     {
         "target/release/omega-program"
     }
+
+    machine platform_label(
+    ) -> @[u8]
+        reaches none
+    {
+        "macos_arm64"
+    }
+
+    machine bgrep_target(
+    ) -> @[u8]
+        reaches none
+    {
+        "macos-arm64"
+    }
+
+    machine rg_asset_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        "aarch64-apple-darwin.tar.gz"
+    }
+
+    machine rawgrep_asset_name(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
 }
 
 public MacosX86_64Platform satisfies HostPlatform {
@@ -151,5 +307,33 @@ public MacosX86_64Platform satisfies HostPlatform {
         reaches none
     {
         "target/release/omega-program"
+    }
+
+    machine platform_label(
+    ) -> @[u8]
+        reaches none
+    {
+        "macos_x86_64"
+    }
+
+    machine bgrep_target(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
+    }
+
+    machine rg_asset_suffix(
+    ) -> @[u8]
+        reaches none
+    {
+        "x86_64-apple-darwin.tar.gz"
+    }
+
+    machine rawgrep_asset_name(
+    ) -> @[u8]
+        reaches none
+    {
+        ""
     }
 }

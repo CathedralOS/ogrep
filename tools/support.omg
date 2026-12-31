@@ -808,3 +808,499 @@ public machine write_stderr_line(
 {
     |stderr|::ErrorConsole::write_line(text);
 }
+
+public data TimedRun [copy] {
+    spawned: bool8;
+    exit_code: u32;
+    elapsed_ns: u64;
+}
+
+public data HashRun [copy] {
+    spawned: bool8;
+    exit_code: u32;
+    stdout_bytes: u64;
+    stdout_lines: u64;
+    sep_lines: u64;
+    fnv1a_hash: u64;
+}
+
+public machine file_size_of(
+    path: @[u8]
+) -> u64
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: u64 = match path.length > 0u64 && |byte_obs|::no_nul(path) {
+        false -> 0u64,
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |fs_paths|::Path) {
+                |fs|::MetadataResult::Ok { meta } ->
+                    match meta.length > 0i64 {
+                        true -> meta.length as u64,
+                        false -> 0u64
+                    },
+                |fs|::MetadataResult::Error { kind as _ } -> 0u64
+            }
+    };
+    result_value
+}
+
+public machine write_file_direct(
+    path: @[u8],
+    content: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: bool8 = match path.length > 0u64 && |byte_obs|::no_nul(path) {
+        false -> false,
+        true ->
+            match blocks? ensure_parent_dir(path) {
+                false -> false,
+                true ->
+                    match blocks? |fs|::Filesystem::write_all(path as + |fs_paths|::Path, content) {
+                        |fs|::UnitResult::Ok -> true,
+                        |fs|::UnitResult::Error { kind as _ } -> false
+                    }
+            }
+    };
+    result_value
+}
+
+public machine read_file_into(
+    path: @[u8],
+    destination: @mutable [u8]
+) -> u64
+    blocks?
+    ensures result <= destination.length
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let result_value: u64 = match path.length > 0u64 && destination.length > 0u64 && |byte_obs|::no_nul(path) {
+        false -> 0u64,
+        true ->
+            match blocks? |fs|::Filesystem::read_all(path as + |fs_paths|::Path, destination, destination.length) {
+                |fs|::IoResult::Ok { count } -> min_u64(count, destination.length),
+                |fs|::IoResult::Error { kind as _ } -> 0u64
+            }
+    };
+    result_value
+}
+
+public machine ticks_to_ns(
+    delta_ticks: u64,
+    ticks_per_second: u64
+) -> u64
+    reaches none
+{
+    let result_value: u64 = match ticks_per_second == 0u64 {
+        true -> delta_ticks,
+        false ->
+            match ticks_per_second == 1000000000u64 {
+                true -> delta_ticks,
+                false -> {
+                    let secs: u64 = delta_ticks / ticks_per_second;
+                    let rem: u64 = delta_ticks % ticks_per_second;
+                    let sub_ns: u64 = match rem <= 18446744073u64 {
+                        true -> (rem *| 1000000000u64) / ticks_per_second,
+                        false -> (rem / ticks_per_second) *| 1000000000u64
+                    };
+                    (secs *| 1000000000u64) +| sub_ns
+                }
+            }
+    };
+    result_value
+}
+
+public machine run_timed_null(
+    executable: @[u8],
+    arguments: @[@[u8]],
+    working_directory: @[u8]
+) -> TimedRun
+    blocks?
+    reaches |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    let empty_env_holder: [@[u8]; 1] = [""];
+    let stdio: |console_process|::StdioConfig = |console_process|::StdioConfig {
+        stdin: |console_process|::StreamMode::Null,
+        stdout: |console_process|::StreamMode::Null,
+        stderr: |console_process|::StreamMode::Null
+    };
+    let tps: u64 = |time_host|::TimeHost::monotonic_ticks_per_second();
+    let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let result_value: TimedRun = match blocks? |console_process|::ConsoleProcessService::spawn(
+            executable,
+            arguments,
+            working_directory,
+            @empty_env_holder[0u64..0u64],
+            stdio
+        ) {
+        |console_process|::SpawnOutcome::Error { kind as _ } -> TimedRun { spawned: false, exit_code: 127u32, elapsed_ns: 0u64 },
+        |console_process|::SpawnOutcome::Ok { child as spawned } -> {
+            let |console_process|::SpawnedChild {
+                process as proc_handle,
+                stdin as stdin_pipe,
+                stdout as stdout_pipe,
+                stderr as stderr_pipe
+            } = move spawned;
+            _ = |console_process|::ConsoleProcessService::close_writer(move stdin_pipe);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stdout_pipe);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stderr_pipe);
+            let code: u32 = match blocks? |console_process|::ConsoleProcessService::wait(move proc_handle) {
+                |console_process|::WaitOutcome::Error { kind as _ } -> 1u32,
+                |console_process|::WaitOutcome::Ok { status } -> exit_status_code(status)
+            };
+            let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let delta: u64 = t1 -| t0;
+            TimedRun {
+                spawned: true,
+                exit_code: code,
+                elapsed_ns: ticks_to_ns(delta, tps)
+            }
+        }
+    };
+    result_value
+}
+
+public machine run_hash_stream(
+    executable: @[u8],
+    arguments: @[@[u8]],
+    working_directory: @[u8]
+) -> HashRun
+    blocks?
+    terminates?
+    reaches |launch_auth|::ProgramLaunch
+{
+    let empty_env_holder: [@[u8]; 1] = [""];
+    let stdio: |console_process|::StdioConfig = |console_process|::StdioConfig {
+        stdin: |console_process|::StreamMode::Null,
+        stdout: |console_process|::StreamMode::Pipe,
+        stderr: |console_process|::StreamMode::Null
+    };
+    let result_value: HashRun = match blocks? |console_process|::ConsoleProcessService::spawn(
+            executable,
+            arguments,
+            working_directory,
+            @empty_env_holder[0u64..0u64],
+            stdio
+        ) {
+        |console_process|::SpawnOutcome::Error { kind as _ } ->
+            HashRun {
+                spawned: false,
+                exit_code: 127u32,
+                stdout_bytes: 0u64,
+                stdout_lines: 0u64,
+                sep_lines: 0u64,
+                fnv1a_hash: 0u64
+            },
+        |console_process|::SpawnOutcome::Ok { child as spawned } -> {
+            let |console_process|::SpawnedChild {
+                process as proc_handle,
+                stdin as stdin_pipe,
+                stdout as stdout_pipe,
+                stderr as stderr_pipe
+            } = move spawned;
+            _ = |console_process|::ConsoleProcessService::close_writer(move stdin_pipe);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stderr_pipe);
+            mutable scratch: [u8; 65536];
+            mutable total_bytes: u64 = 0u64;
+            mutable total_lines: u64 = 0u64;
+            mutable total_seps: u64 = 0u64;
+            mutable line_state: u8 = 0u8;
+            mutable hash_acc: u64 = 0xcbf29ce484222325u64;
+            blocks? drain_and_hash(
+                @stdout_pipe,
+                @mutable scratch[..],
+                @mutable total_bytes,
+                @mutable total_lines,
+                @mutable total_seps,
+                @mutable line_state,
+                @mutable hash_acc
+            );
+            _ = |console_process|::ConsoleProcessService::close_reader(move stdout_pipe);
+            let code: u32 = match blocks? |console_process|::ConsoleProcessService::wait(move proc_handle) {
+                |console_process|::WaitOutcome::Error { kind as _ } -> 1u32,
+                |console_process|::WaitOutcome::Ok { status } -> exit_status_code(status)
+            };
+            HashRun {
+                spawned: true,
+                exit_code: code,
+                stdout_bytes: total_bytes,
+                stdout_lines: total_lines,
+                sep_lines: total_seps,
+                fnv1a_hash: hash_acc
+            }
+        }
+    };
+    result_value
+
+    machine drain_and_hash(
+        pipe: @|console_process|::PipeReader,
+        buffer: @mutable [u8],
+        total_bytes: @mutable u64,
+        total_lines: @mutable u64,
+        total_seps: @mutable u64,
+        line_state: @mutable u8,
+        hash_acc: @mutable u64
+    )
+        blocks?
+        terminates?
+        reaches none
+    {
+        mutable keep_going: bool8 = false;
+        match blocks? |console_process|::ConsoleProcessService::read_pipe(pipe, buffer, buffer.length) {
+            |console_process|::PipeTransferOutcome::Ok { count } ->
+                match count > 0u64 && count <= buffer.length {
+                    true -> {
+                        let chunk: @[u8] = @buffer[0u64..count];
+                        $total_bytes = $total_bytes +| count;
+                        let line_inc: u64 = update_hash_and_lines(chunk, 0u64, 0u64, $total_seps, $line_state, $hash_acc, total_seps, line_state, hash_acc);
+                        $total_lines = $total_lines +| line_inc;
+                        keep_going = true;
+                    },
+                    false -> {}
+                },
+            |console_process|::PipeTransferOutcome::Error { kind as _ } -> {}
+        };
+        match keep_going {
+            true -> blocks? drain_and_hash(pipe, buffer, total_bytes, total_lines, total_seps, line_state, hash_acc),
+            false -> {}
+        };
+    }
+
+    // line_state: 0 = line start, 1 = "-", 2 = "--", 3 = other
+    machine update_hash_and_lines(
+        chunk: @[u8],
+        index: u64,
+        line_acc: u64,
+        sep_acc: u64,
+        state: u8,
+        current_hash: u64,
+        out_seps: @mutable u64,
+        out_state: @mutable u8,
+        out_hash: @mutable u64
+    ) -> u64
+        requires index <= chunk.length
+        reaches none
+        terminates by chunk.length - index
+    {
+        let at_end: bool8 = index == chunk.length;
+        match at_end {
+            true -> {
+                $out_seps = sep_acc;
+                $out_state = state;
+                $out_hash = current_hash;
+            },
+            false -> {}
+        };
+        let byte_val: u8 = match at_end {
+            true -> 0u8,
+            false -> chunk[index]
+        };
+        let next_hash: u64 = (current_hash ^ (byte_val as u64)) *% 0x00000100000001b3u64;
+        let is_nl: bool8 = !at_end && byte_val == 10u8;
+        let inc: u64 = match is_nl {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let sep_inc: u64 = match is_nl && state == 2u8 {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let next_state: u8 = match {
+            at_end -> state,
+            byte_val == 10u8 -> 0u8,
+            byte_val == 13u8 && state == 2u8 -> 2u8,
+            byte_val == 45u8 && state == 0u8 -> 1u8,
+            byte_val == 45u8 && state == 1u8 -> 2u8,
+            _ -> 3u8
+        };
+        transition at_end {
+            true -> line_acc,
+            false -> update_hash_and_lines(chunk, index + 1u64, line_acc +| inc, sep_acc +| sep_inc, next_state, next_hash, out_seps, out_state, out_hash)
+        }
+    }
+}
+
+public machine find_subslice_from(
+    haystack: @[u8],
+    needle: @[u8],
+    start: u64
+) -> u64
+    requires start <= haystack.length
+    ensures result <= haystack.length
+    reaches none
+{
+    let result_value: u64 = match needle.length == 0u64 {
+        true -> start,
+        false ->
+            match haystack.length >= needle.length && start <= haystack.length - needle.length {
+                false -> haystack.length,
+                true -> scan_sub(haystack, needle, start, haystack.length - needle.length)
+            }
+    };
+    result_value
+
+    machine scan_sub(
+        haystack: @[u8],
+        needle: @[u8],
+        index: u64,
+        last_start: u64
+    ) -> u64
+        requires needle.length <= haystack.length && last_start == haystack.length - needle.length && index <= last_start
+        ensures result <= haystack.length
+        reaches none
+        terminates by last_start - index
+    {
+        let matched: bool8 = bytes_equal(@haystack[index..(index + needle.length)], needle);
+        transition {
+            matched -> index,
+            index == last_start -> haystack.length,
+            _ -> scan_sub(haystack, needle, index + 1u64, last_start)
+        }
+    }
+}
+
+public machine parse_u64_ascii(
+    bytes: @[u8]
+) -> u64
+    reaches none
+{
+    step(bytes, 0u64, 0u64)
+
+    machine step(
+        bytes: @[u8],
+        index: u64,
+        acc: u64
+    ) -> u64
+        requires index <= bytes.length
+        reaches none
+        terminates by bytes.length - index
+    {
+        let at_end: bool8 = index == bytes.length;
+        let is_digit: bool8 = match at_end {
+            true -> false,
+            false -> bytes[index] >= 48u8 && bytes[index] <= 57u8
+        };
+        let next_acc: u64 = match is_digit {
+            true -> (acc *| 10u64) +| ((bytes[index] - 48u8) as u64),
+            false -> acc
+        };
+        transition is_digit {
+            false -> acc,
+            true -> step(bytes, index + 1u64, next_acc)
+        }
+    }
+}
+
+public machine push_bytes(
+    buffer: @mutable [u8],
+    length: u64,
+    bytes: @[u8]
+) -> u64
+    requires length <= buffer.length
+    ensures result <= buffer.length
+    reaches none
+{
+    mutable cursor: u64 = length;
+    _ = append_bytes(buffer, @mutable cursor, bytes);
+    min_u64(cursor, buffer.length)
+}
+
+public machine push_byte(
+    buffer: @mutable [u8],
+    length: u64,
+    value: u8
+) -> u64
+    requires length <= buffer.length
+    ensures result <= buffer.length
+    reaches none
+{
+    mutable cursor: u64 = length;
+    _ = append_byte(buffer, @mutable cursor, value);
+    min_u64(cursor, buffer.length)
+}
+
+public machine push_repeated_byte(
+    buffer: @mutable [u8],
+    length: u64,
+    value: u8,
+    count: u64
+) -> u64
+    requires length <= buffer.length
+    ensures result <= buffer.length
+    reaches none
+{
+    mutable cursor: u64 = length;
+    _ = append_repeated_byte(buffer, @mutable cursor, value, count);
+    min_u64(cursor, buffer.length)
+}
+
+public machine push_u64(
+    buffer: @mutable [u8],
+    length: u64,
+    number: u64
+) -> u64
+    requires length <= buffer.length
+    ensures result <= buffer.length
+    reaches none
+{
+    mutable cursor: u64 = length;
+    _ = append_u64(buffer, @mutable cursor, number);
+    min_u64(cursor, buffer.length)
+}
+
+public machine append_fixed2(
+    destination: @mutable [u8],
+    length: u64,
+    hundredths: u64
+) -> u64
+    requires length <= destination.length
+    ensures result <= destination.length
+    reaches none
+{
+    let whole: u64 = hundredths / 100u64;
+    let frac: u64 = hundredths % 100u64;
+    let l1: u64 = push_u64(destination, length, whole);
+    let l2: u64 = push_byte(destination, l1, 46u8);
+    let tens: u8 = ((frac / 10u64) as u8) +% 48u8;
+    let ones: u8 = ((frac % 10u64) as u8) +% 48u8;
+    let l3: u64 = push_byte(destination, l2, tens);
+    push_byte(destination, l3, ones)
+}
+
+public machine append_padded_left(
+    destination: @mutable [u8],
+    length: u64,
+    text: @[u8],
+    width: u64
+) -> u64
+    requires length <= destination.length
+    ensures result <= destination.length
+    reaches none
+{
+    let pad: u64 = match text.length < width {
+        true -> width - text.length,
+        false -> 0u64
+    };
+    let l1: u64 = push_repeated_byte(destination, length, 32u8, pad);
+    push_bytes(destination, l1, text)
+}
+
+public machine append_padded_right(
+    destination: @mutable [u8],
+    length: u64,
+    text: @[u8],
+    width: u64
+) -> u64
+    requires length <= destination.length
+    ensures result <= destination.length
+    reaches none
+{
+    let pad: u64 = match text.length < width {
+        true -> width - text.length,
+        false -> 0u64
+    };
+    let l1: u64 = push_bytes(destination, length, text);
+    push_repeated_byte(destination, l1, 32u8, pad)
+}
