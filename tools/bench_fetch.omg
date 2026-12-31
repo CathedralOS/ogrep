@@ -1,0 +1,870 @@
+// Pure-Omega release manifest parser and cached benchmark asset/corpus fetcher
+// for `ogrep-tools suite`. Shells out only to `curl` and `tar` (standard on
+// Linux, macOS, and Windows 10/11) with zero extra Omega package dependencies.
+
+use platform.omg as host_platform;
+use support.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as fs_paths;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+public data FetchOutcome [copy] {
+    ready: bool8;
+    path_len: u64;
+    version_len: u64;
+}
+
+// Extract the JSON string value immediately following `"key"` (starting at `start`).
+// Handles basic JSON escapes (`\"`, `\\`, `\/`). Returns bytes written to `out_buf` (0 on miss).
+public machine json_extract_string_after(
+    json: @[u8],
+    start: u64,
+    quoted_key: @[u8],
+    out_buf: @mutable [u8]
+) -> u64
+    requires start <= json.length
+    ensures result <= out_buf.length
+    reaches none
+{
+    let key_pos: u64 = |support|::find_subslice_from(json, quoted_key, start);
+    let after_key: u64 = key_pos +| quoted_key.length;
+    let result_value: u64 = match key_pos >= json.length || after_key >= json.length {
+        true -> 0u64,
+        false -> {
+            let colon_pos: u64 = |support|::find_byte_from(json, 58u8, after_key);
+            let after_colon: u64 = colon_pos +| 1u64;
+            match colon_pos >= json.length || after_colon >= json.length {
+                true -> 0u64,
+                false -> {
+                    let quote_pos: u64 = skip_ws_to_quote(json, after_colon);
+                    let str_start: u64 = quote_pos +| 1u64;
+                    match quote_pos >= json.length || str_start >= json.length {
+                        true -> 0u64,
+                        false -> copy_json_string(json, str_start, out_buf, 0u64)
+                    }
+                }
+            }
+        }
+    };
+    result_value
+
+    machine skip_ws_to_quote(
+        bytes: @[u8],
+        index: u64
+    ) -> u64
+        requires index <= bytes.length
+        ensures result <= bytes.length
+        reaches none
+        terminates by bytes.length - index
+    {
+        let at_end: bool8 = index == bytes.length;
+        let b: u8 = match at_end {
+            true -> 0u8,
+            false -> bytes[index]
+        };
+        let is_ws: bool8 = !at_end && (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8);
+        transition {
+            at_end -> bytes.length,
+            b == 34u8 -> index,
+            is_ws -> skip_ws_to_quote(bytes, index + 1u64),
+            _ -> bytes.length
+        }
+    }
+
+    machine copy_json_string(
+        bytes: @[u8],
+        index: u64,
+        out_buf: @mutable [u8],
+        written: u64
+    ) -> u64
+        requires index <= bytes.length && written <= out_buf.length
+        ensures result <= out_buf.length
+        reaches none
+        terminates by bytes.length - index
+    {
+        let at_end: bool8 = index == bytes.length;
+        let b: u8 = match at_end {
+            true -> 0u8,
+            false -> bytes[index]
+        };
+        let done: bool8 = at_end || b == 34u8;
+        let is_escape: bool8 = !done && b == 92u8 && index + 1u64 < bytes.length;
+        let emit_byte: u8 = match {
+            done -> 0u8,
+            is_escape -> bytes[index + 1u64],
+            _ -> b
+        };
+        let next_written: u64 = match done {
+            true -> written,
+            false -> |support|::push_byte(out_buf, written, emit_byte)
+        };
+        transition {
+            done -> written,
+            is_escape -> copy_json_string(bytes, index + 2u64, out_buf, next_written),
+            _ -> copy_json_string(bytes, index + 1u64, out_buf, next_written)
+        }
+    }
+}
+
+// Scan all `"browser_download_url"` entries in a GitHub Releases JSON payload
+// and copy the first URL ending with `suffix` into `out_buf`.
+public machine json_find_download_url_ending(
+    json: @[u8],
+    suffix: @[u8],
+    out_buf: @mutable [u8]
+) -> u64
+    ensures result <= out_buf.length
+    reaches none
+{
+    scan(json, 0u64, suffix, out_buf)
+
+    machine scan(
+        json: @[u8],
+        cursor: u64,
+        suffix: @[u8],
+        out_buf: @mutable [u8]
+    ) -> u64
+        requires cursor <= json.length
+        ensures result <= out_buf.length
+        reaches none
+        terminates by json.length - cursor
+    {
+        let key: @[u8] = "\"browser_download_url\"";
+        let pos: u64 = |support|::find_subslice_from(json, key, cursor);
+        let next_cursor: u64 = match pos < json.length && pos +| key.length < json.length {
+            true -> pos +| key.length,
+            false -> json.length
+        };
+        let url_len: u64 = match pos < json.length {
+            true -> json_extract_string_after(json, pos, key, out_buf),
+            false -> 0u64
+        };
+        let matched: bool8 = url_len >= suffix.length && |support|::ends_with(@out_buf[0u64..url_len], suffix);
+        transition {
+            pos >= json.length -> 0u64,
+            matched -> url_len,
+            next_cursor > cursor && next_cursor < json.length -> scan(json, next_cursor, suffix, out_buf),
+            _ -> 0u64
+        }
+    }
+}
+
+machine fetch_url_text(
+    curl_exe: @[u8],
+    url: @[u8],
+    out_buf: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    ensures result <= out_buf.length
+    reaches |launch_auth|::ProgramLaunch
+{
+    let args: [@[u8]; 4] = ["-fsSL", "-H", "User-Agent: ogrep-tools", url];
+    mutable err_buf: [u8; 1024];
+    let run: |support|::CapturedRun = blocks? |support|::run_captured(curl_exe, @args[..], ".", "", out_buf, @mutable err_buf[..]);
+    transition run.spawned && run.exit_code == 0u32 {
+        true -> |support|::min_u64(run.stdout_len, out_buf.length),
+        false -> 0u64
+    }
+}
+
+machine download_to_file(
+    curl_exe: @[u8],
+    url: @[u8],
+    dest_path: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |launch_auth|::ProgramLaunch + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let parent_ok: bool8 = blocks? |support|::ensure_parent_dir(dest_path);
+    let result_value: bool8 = match parent_ok {
+        false -> false,
+        true -> {
+            let args: [@[u8]; 6] = ["-fsSL", "-H", "User-Agent: ogrep-tools", "-o", dest_path, url];
+            let code: u32 = blocks? |support|::run_inherited(curl_exe, @args[..], ".");
+            code == 0u32 && blocks? |support|::is_regular_file(dest_path)
+        }
+    };
+    result_value
+}
+
+machine trim_trailing_ws(
+    bytes: @[u8]
+) -> u64
+    ensures result <= bytes.length
+    reaches none
+{
+    step(bytes, bytes.length)
+
+    machine step(
+        bytes: @[u8],
+        len: u64
+    ) -> u64
+        requires len <= bytes.length
+        ensures result <= bytes.length
+        reaches none
+        terminates by len
+    {
+        let trim: bool8 = match len > 0u64 {
+            true -> {
+                let b: u8 = bytes[len - 1u64];
+                b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8
+            },
+            false -> false
+        };
+        transition trim {
+            true -> step(bytes, len - 1u64),
+            false -> len
+        }
+    }
+}
+
+machine read_cached_meta(
+    cache_dir: @[u8],
+    path_rel: @[u8],
+    ver_rel: @[u8],
+    out_path: @mutable [u8],
+    out_ver: @mutable [u8]
+) -> FetchOutcome
+    blocks?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable pfile: [u8; 512];
+    let pfile_len: u64 = |support|::join_path(cache_dir, path_rel, @mutable pfile[..]);
+    mutable vfile: [u8; 512];
+    let vfile_len: u64 = |support|::join_path(cache_dir, ver_rel, @mutable vfile[..]);
+    let raw_plen: u64 = blocks? |support|::read_file_into(@pfile[0u64..pfile_len], out_path);
+    let plen: u64 = trim_trailing_ws(@out_path[0u64..raw_plen]);
+    let raw_vlen: u64 = blocks? |support|::read_file_into(@vfile[0u64..vfile_len], out_ver);
+    let vlen: u64 = trim_trailing_ws(@out_ver[0u64..raw_vlen]);
+    let exists: bool8 = plen > 0u64 && blocks? |support|::is_regular_file(@out_path[0u64..plen]);
+    FetchOutcome {
+        ready: exists,
+        path_len: match exists {
+            true -> plen,
+            false -> 0u64
+        },
+        version_len: match exists {
+            true -> vlen,
+            false -> 0u64
+        }
+    }
+}
+
+machine write_cached_meta(
+    cache_dir: @[u8],
+    path_rel: @[u8],
+    ver_rel: @[u8],
+    bin_path: @[u8],
+    ver_str: @[u8]
+)
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    _ = blocks? |support|::write_file_at(cache_dir, path_rel, bin_path);
+    _ = blocks? |support|::write_file_at(cache_dir, ver_rel, ver_str);
+}
+
+public machine fetch_ripgrep(
+    curl_exe: @[u8],
+    tar_exe: @[u8],
+    cache_dir: @[u8],
+    allow_fetch: bool8,
+    out_bin: @mutable [u8],
+    out_ver: @mutable [u8]
+) -> FetchOutcome
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let cached: FetchOutcome = blocks? read_cached_meta(cache_dir, "bin/rg_path.txt", "bin/rg_ver.txt", out_bin, out_ver);
+    let suffix: @[u8] = |host_platform|::HostPlatform::rg_asset_suffix();
+    let outcome: FetchOutcome = match cached.ready || !allow_fetch || suffix.length == 0u64 || curl_exe.length == 0u64 || tar_exe.length == 0u64 {
+        true -> cached,
+        false -> {
+            |console|::Console::write_line("[fetch] Querying latest ripgrep release...");
+            let result: FetchOutcome = match |pages|::allocate_bytes(262144u64) {
+                |pages|::ZeroedAllocation::Failed -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                |pages|::ZeroedAllocation::Ready { storage as json_pages } -> {
+                    mutable json_storage: |pages|::PageBuffer<u8> = move json_pages;
+                    let jlen: u64 = blocks? fetch_url_text(
+                        curl_exe,
+                        "https://api.github.com/repos/BurntSushi/ripgrep/releases/latest",
+                        |pages|::as_mut_slice::<u8>(@mutable json_storage)
+                    );
+                    let json_raw: @[u8] = |pages|::as_slice::<u8>(@json_storage);
+                    let json: @[u8] = @json_raw[0u64..|support|::min_u64(jlen, json_raw.length)];
+                    let vlen: u64 = json_extract_string_after(json, 0u64, "\"tag_name\"", out_ver);
+                    mutable url_buf: [u8; 512];
+                    let ulen: u64 = json_find_download_url_ending(json, suffix, @mutable url_buf[..]);
+                    |pages|::release_plain::<u8>(move json_storage);
+                    match vlen > 0u64 && ulen > 0u64 {
+                        false -> {
+                            |stderr|::ErrorConsole::write_line("[fetch] Could not resolve ripgrep release asset for this host.");
+                            FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 }
+                        },
+                        true -> {
+                            let ver: @[u8] = @out_ver[0u64..|support|::min_u64(vlen, out_ver.length)];
+                            let url: @[u8] = @url_buf[0u64..ulen];
+                            mutable dl_rel: [u8; 160];
+                            let d0: u64 = |support|::copy_slice(@mutable dl_rel[..], "downloads/rg-");
+                            let d1: u64 = |support|::push_bytes(@mutable dl_rel[..], d0, ver);
+                            let d2: u64 = |support|::push_byte(@mutable dl_rel[..], d1, 45u8);
+                            let d3: u64 = |support|::push_bytes(@mutable dl_rel[..], d2, suffix);
+                            mutable dl_path: [u8; 512];
+                            let dl_len: u64 = |support|::join_path(cache_dir, @dl_rel[0u64..d3], @mutable dl_path[..]);
+                            mutable ext_rel: [u8; 128];
+                            let e0: u64 = |support|::copy_slice(@mutable ext_rel[..], "bin/rg-");
+                            let e1: u64 = |support|::push_bytes(@mutable ext_rel[..], e0, ver);
+                            mutable ext_dir: [u8; 512];
+                            let ext_len: u64 = |support|::join_path(cache_dir, @ext_rel[0u64..e1], @mutable ext_dir[..]);
+                            let dl_ok: bool8 = blocks? |support|::is_regular_file(@dl_path[0u64..dl_len]) || blocks? download_to_file(
+                                curl_exe,
+                                url,
+                                @dl_path[0u64..dl_len]
+                            );
+                            let dir_ok: bool8 = dl_ok && blocks? |support|::ensure_dir_all(@ext_dir[0u64..ext_len]);
+                            match dir_ok {
+                                false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                                true -> {
+                                    let tar_args: [@[u8]; 5] = [
+                                        "-xf",
+                                        @dl_path[0u64..dl_len],
+                                        "-C",
+                                        @ext_dir[0u64..ext_len],
+                                        "--strip-components=1"
+                                    ];
+                                    _ = blocks? |support|::run_inherited(tar_exe, @tar_args[..], ".");
+                                    mutable bin_name: [u8; 32];
+                                    let bn0: u64 = |support|::copy_slice(@mutable bin_name[..], "rg");
+                                    let bn1: u64 = |support|::push_bytes(@mutable bin_name[..], bn0, |host_platform|::HostPlatform::executable_suffix());
+                                    let b_len: u64 = |support|::join_path(@ext_dir[0u64..ext_len], @bin_name[0u64..bn1], out_bin);
+                                    let ok: bool8 = b_len > 0u64 && blocks? |support|::is_regular_file(@out_bin[0u64..b_len]);
+                                    match ok {
+                                        true -> {
+                                            blocks? write_cached_meta(cache_dir, "bin/rg_path.txt", "bin/rg_ver.txt", @out_bin[0u64..b_len], ver);
+                                            FetchOutcome { ready: true, path_len: b_len, version_len: vlen }
+                                        },
+                                        false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            result
+        }
+    };
+    outcome
+}
+
+public machine fetch_bgrep(
+    curl_exe: @[u8],
+    tar_exe: @[u8],
+    cache_dir: @[u8],
+    allow_fetch: bool8,
+    out_bin: @mutable [u8],
+    out_ver: @mutable [u8]
+) -> FetchOutcome
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let cached: FetchOutcome = blocks? read_cached_meta(cache_dir, "bin/bgrep_path.txt", "bin/bgrep_ver.txt", out_bin, out_ver);
+    let target_key: @[u8] = |host_platform|::HostPlatform::bgrep_target();
+    let outcome: FetchOutcome = match cached.ready || !allow_fetch || target_key.length == 0u64 || curl_exe.length == 0u64 || tar_exe.length == 0u64 {
+        true -> cached,
+        false -> {
+            |console|::Console::write_line("[fetch] Querying latest bgrep release...");
+            let result: FetchOutcome = match |pages|::allocate_bytes(65536u64) {
+                |pages|::ZeroedAllocation::Failed -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                |pages|::ZeroedAllocation::Ready { storage as json_pages } -> {
+                    mutable json_storage: |pages|::PageBuffer<u8> = move json_pages;
+                    let jlen: u64 = blocks? fetch_url_text(
+                        curl_exe,
+                        "https://anoma.ly/release/bgrep/cli/stable.json",
+                        |pages|::as_mut_slice::<u8>(@mutable json_storage)
+                    );
+                    let json_raw: @[u8] = |pages|::as_slice::<u8>(@json_storage);
+                    let json: @[u8] = @json_raw[0u64..|support|::min_u64(jlen, json_raw.length)];
+                    let vlen: u64 = json_extract_string_after(json, 0u64, "\"version\"", out_ver);
+                    mutable quoted_target: [u8; 64];
+                    let qt0: u64 = |support|::push_byte(@mutable quoted_target[..], 0u64, 34u8);
+                    let qt1: u64 = |support|::push_bytes(@mutable quoted_target[..], qt0, target_key);
+                    let qt2: u64 = |support|::push_byte(@mutable quoted_target[..], qt1, 34u8);
+                    let tpos: u64 = |support|::find_subslice_from(json, @quoted_target[0u64..qt2], 0u64);
+                    mutable rel_url: [u8; 384];
+                    let rel_len: u64 = match tpos < json.length {
+                        true -> json_extract_string_after(json, tpos, "\"url\"", @mutable rel_url[..]),
+                        false -> 0u64
+                    };
+                    |pages|::release_plain::<u8>(move json_storage);
+                    match vlen > 0u64 && rel_len > 0u64 {
+                        false -> {
+                            |stderr|::ErrorConsole::write_line("[fetch] Could not resolve bgrep release asset for this host.");
+                            FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 }
+                        },
+                        true -> {
+                            let ver: @[u8] = @out_ver[0u64..|support|::min_u64(vlen, out_ver.length)];
+                            mutable full_url: [u8; 512];
+                            let ulen: u64 = match |support|::starts_with(@rel_url[0u64..rel_len], "http") {
+                                true -> |support|::copy_slice(@mutable full_url[..], @rel_url[0u64..rel_len]),
+                                false -> {
+                                    let u0: u64 = |support|::copy_slice(@mutable full_url[..], "https://anoma.ly");
+                                    |support|::push_bytes(@mutable full_url[..], u0, @rel_url[0u64..rel_len])
+                                }
+                            };
+                            mutable dl_rel: [u8; 160];
+                            let d0: u64 = |support|::copy_slice(@mutable dl_rel[..], "downloads/bgrep-");
+                            let d1: u64 = |support|::push_bytes(@mutable dl_rel[..], d0, ver);
+                            let d2: u64 = |support|::push_byte(@mutable dl_rel[..], d1, 45u8);
+                            let d3: u64 = |support|::push_bytes(@mutable dl_rel[..], d2, target_key);
+                            let d4: u64 = match |host_platform|::HostPlatform::is_windows() {
+                                true -> |support|::push_bytes(@mutable dl_rel[..], d3, ".zip"),
+                                false -> |support|::push_bytes(@mutable dl_rel[..], d3, ".tar.gz")
+                            };
+                            mutable dl_path: [u8; 512];
+                            let dl_len: u64 = |support|::join_path(cache_dir, @dl_rel[0u64..d4], @mutable dl_path[..]);
+                            mutable ext_rel: [u8; 128];
+                            let e0: u64 = |support|::copy_slice(@mutable ext_rel[..], "bin/bgrep-");
+                            let e1: u64 = |support|::push_bytes(@mutable ext_rel[..], e0, ver);
+                            mutable ext_dir: [u8; 512];
+                            let ext_len: u64 = |support|::join_path(cache_dir, @ext_rel[0u64..e1], @mutable ext_dir[..]);
+                            let dl_ok: bool8 = blocks? |support|::is_regular_file(@dl_path[0u64..dl_len]) || blocks? download_to_file(
+                                curl_exe,
+                                @full_url[0u64..ulen],
+                                @dl_path[0u64..dl_len]
+                            );
+                            let dir_ok: bool8 = dl_ok && blocks? |support|::ensure_dir_all(@ext_dir[0u64..ext_len]);
+                            match dir_ok {
+                                false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                                true -> {
+                                    let tar_args: [@[u8]; 4] = ["-xf", @dl_path[0u64..dl_len], "-C", @ext_dir[0u64..ext_len]];
+                                    _ = blocks? |support|::run_inherited(tar_exe, @tar_args[..], ".");
+                                    mutable bin_name: [u8; 32];
+                                    let bn0: u64 = |support|::copy_slice(@mutable bin_name[..], "bgrep");
+                                    let bn1: u64 = |support|::push_bytes(@mutable bin_name[..], bn0, |host_platform|::HostPlatform::executable_suffix());
+                                    let flat_len: u64 = |support|::join_path(@ext_dir[0u64..ext_len], @bin_name[0u64..bn1], out_bin);
+                                    let flat_ok: bool8 = flat_len > 0u64 && blocks? |support|::is_regular_file(@out_bin[0u64..flat_len]);
+                                    let final_len: u64 = match flat_ok {
+                                        true -> flat_len,
+                                        false -> {
+                                            // Some releases nest inside `bgrep-<ver>-<target>/bgrep` or `bin/bgrep`.
+                                            mutable nested_rel: [u8; 160];
+                                            let n0: u64 = |support|::copy_slice(@mutable nested_rel[..], "bgrep-");
+                                            let n1: u64 = |support|::push_bytes(@mutable nested_rel[..], n0, ver);
+                                            let n2: u64 = |support|::push_byte(@mutable nested_rel[..], n1, 45u8);
+                                            let n3: u64 = |support|::push_bytes(@mutable nested_rel[..], n2, target_key);
+                                            let n4: u64 = |support|::push_byte(@mutable nested_rel[..], n3, 47u8);
+                                            let n5: u64 = |support|::push_bytes(@mutable nested_rel[..], n4, @bin_name[0u64..bn1]);
+                                            let cand1: u64 = |support|::join_path(@ext_dir[0u64..ext_len], @nested_rel[0u64..n5], out_bin);
+                                            match cand1 > 0u64 && blocks? |support|::is_regular_file(@out_bin[0u64..cand1]) {
+                                                true -> cand1,
+                                                false -> {
+                                                    mutable bin_sub: [u8; 64];
+                                                    let s0: u64 = |support|::copy_slice(@mutable bin_sub[..], "bin/");
+                                                    let s1: u64 = |support|::push_bytes(@mutable bin_sub[..], s0, @bin_name[0u64..bn1]);
+                                                    let cand2: u64 = |support|::join_path(@ext_dir[0u64..ext_len], @bin_sub[0u64..s1], out_bin);
+                                                    match cand2 > 0u64 && blocks? |support|::is_regular_file(@out_bin[0u64..cand2]) {
+                                                        true -> cand2,
+                                                        false -> 0u64
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    };
+                                    match final_len > 0u64 {
+                                        true -> {
+                                            blocks? write_cached_meta(cache_dir, "bin/bgrep_path.txt", "bin/bgrep_ver.txt", @out_bin[0u64..final_len], ver);
+                                            FetchOutcome { ready: true, path_len: final_len, version_len: vlen }
+                                        },
+                                        false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            result
+        }
+    };
+    outcome
+}
+
+public machine fetch_rawgrep(
+    curl_exe: @[u8],
+    chmod_exe: @[u8],
+    cache_dir: @[u8],
+    allow_fetch: bool8,
+    out_bin: @mutable [u8],
+    out_ver: @mutable [u8]
+) -> FetchOutcome
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let cached: FetchOutcome = blocks? read_cached_meta(cache_dir, "bin/rawgrep_path.txt", "bin/rawgrep_ver.txt", out_bin, out_ver);
+    let asset: @[u8] = |host_platform|::HostPlatform::rawgrep_asset_name();
+    let outcome: FetchOutcome = match cached.ready || !allow_fetch || asset.length == 0u64 || curl_exe.length == 0u64 {
+        true -> cached,
+        false -> {
+            |console|::Console::write_line("[fetch] Querying latest rawgrep release...");
+            let result: FetchOutcome = match |pages|::allocate_bytes(131072u64) {
+                |pages|::ZeroedAllocation::Failed -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                |pages|::ZeroedAllocation::Ready { storage as json_pages } -> {
+                    mutable json_storage: |pages|::PageBuffer<u8> = move json_pages;
+                    let jlen: u64 = blocks? fetch_url_text(
+                        curl_exe,
+                        "https://api.github.com/repos/rakivo/rawgrep/releases/latest",
+                        |pages|::as_mut_slice::<u8>(@mutable json_storage)
+                    );
+                    let json_raw: @[u8] = |pages|::as_slice::<u8>(@json_storage);
+                    let json: @[u8] = @json_raw[0u64..|support|::min_u64(jlen, json_raw.length)];
+                    let vlen: u64 = json_extract_string_after(json, 0u64, "\"tag_name\"", out_ver);
+                    mutable url_buf: [u8; 512];
+                    let ulen: u64 = json_find_download_url_ending(json, asset, @mutable url_buf[..]);
+                    |pages|::release_plain::<u8>(move json_storage);
+                    match vlen > 0u64 && ulen > 0u64 {
+                        false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                        true -> {
+                            let ver: @[u8] = @out_ver[0u64..|support|::min_u64(vlen, out_ver.length)];
+                            mutable bin_rel: [u8; 160];
+                            let r0: u64 = |support|::copy_slice(@mutable bin_rel[..], "bin/rawgrep-");
+                            let r1: u64 = |support|::push_bytes(@mutable bin_rel[..], r0, ver);
+                            let b_len: u64 = |support|::join_path(cache_dir, @bin_rel[0u64..r1], out_bin);
+                            let dl_ok: bool8 = blocks? |support|::is_regular_file(@out_bin[0u64..b_len]) || blocks? download_to_file(
+                                curl_exe,
+                                @url_buf[0u64..ulen],
+                                @out_bin[0u64..b_len]
+                            );
+                            match dl_ok {
+                                false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                                true -> {
+                                    match !|host_platform|::HostPlatform::is_windows() && chmod_exe.length > 0u64 {
+                                        true -> {
+                                            let cm_args: [@[u8]; 2] = ["+x", @out_bin[0u64..b_len]];
+                                            _ = blocks? |support|::run_inherited(chmod_exe, @cm_args[..], ".");
+                                        },
+                                        false -> {}
+                                    };
+                                    blocks? write_cached_meta(cache_dir, "bin/rawgrep_path.txt", "bin/rawgrep_ver.txt", @out_bin[0u64..b_len], ver);
+                                    FetchOutcome { ready: true, path_len: b_len, version_len: vlen }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            result
+        }
+    };
+    outcome
+}
+
+public data CorpusOutcome [copy] {
+    ready: bool8;
+    tree_len: u64;
+    single_len: u64;
+    single_bytes: u64;
+}
+
+// Fetch and extract `torvalds/linux v6.12` and deterministically build the
+// ~1.05 GB concatenated C single-file corpus using `ogrep --list-files`.
+public machine fetch_linux_corpus(
+    curl_exe: @[u8],
+    tar_exe: @[u8],
+    ogrep_exe: @[u8],
+    cache_dir: @[u8],
+    allow_fetch: bool8,
+    need_single: bool8,
+    out_tree: @mutable [u8],
+    out_single: @mutable [u8]
+) -> CorpusOutcome
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let tree_len: u64 = |support|::join_path(cache_dir, "corpora/linux-6.12", out_tree);
+    let single_len: u64 = |support|::join_path(cache_dir, "corpora/linux_1g.c", out_single);
+    mutable marker: [u8; 512];
+    let marker_len: u64 = |support|::join_path(@out_tree[0u64..tree_len], "Makefile", @mutable marker[..]);
+    let has_tree: bool8 = blocks? |support|::is_regular_file(@marker[0u64..marker_len]);
+    let tree_ready: bool8 = match has_tree {
+        true -> true,
+        false ->
+            match allow_fetch && curl_exe.length > 0u64 && tar_exe.length > 0u64 {
+                false -> false,
+                true -> {
+                    mutable tar_path: [u8; 512];
+                    let tar_len: u64 = |support|::join_path(cache_dir, "downloads/linux-6.12.tar.xz", @mutable tar_path[..]);
+                    mutable corp_dir: [u8; 512];
+                    let corp_len: u64 = |support|::join_path(cache_dir, "corpora", @mutable corp_dir[..]);
+                    let dl_ok: bool8 = match blocks? |support|::is_regular_file(@tar_path[0u64..tar_len]) {
+                        true -> true,
+                        false -> {
+                            |console|::Console::write_line("[fetch] Downloading linux-6.12.tar.xz (~145 MB from cdn.kernel.org)...");
+                            blocks? download_to_file(curl_exe, "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz", @tar_path[0u64..tar_len])
+                        }
+                    };
+                    match dl_ok && blocks? |support|::ensure_dir_all(@corp_dir[0u64..corp_len]) {
+                        false -> false,
+                        true -> {
+                            |console|::Console::write_line("[fetch] Extracting linux-6.12 tree...");
+                            let tar_args: [@[u8]; 4] = [
+                                "-xf",
+                                @tar_path[0u64..tar_len],
+                                "-C",
+                                @corp_dir[0u64..corp_len]
+                            ];
+                            let code: u32 = blocks? |support|::run_inherited(tar_exe, @tar_args[..], ".");
+                            code == 0u32 && blocks? |support|::is_regular_file(@marker[0u64..marker_len])
+                        }
+                    }
+                }
+            }
+    };
+    let existing_single: u64 = blocks? |support|::file_size_of(@out_single[0u64..single_len]);
+    let single_bytes: u64 = match {
+        !tree_ready -> 0u64,
+        !need_single -> existing_single,
+        existing_single >= 1000000000u64 -> existing_single,
+        _ -> {
+            |console|::Console::write_line("[fetch] Building deterministic 1.05 GB linux_1g.c corpus via ogrep --list-files...");
+            blocks? build_concat_corpus(ogrep_exe, @out_tree[0u64..tree_len], @out_single[0u64..single_len], 1050000000u64)
+        }
+    };
+    let ok: bool8 = tree_ready && (!need_single || single_bytes >= 1000000000u64);
+    CorpusOutcome {
+        ready: ok,
+        tree_len: match tree_ready {
+            true -> tree_len,
+            false -> 0u64
+        },
+        single_len: match single_bytes > 0u64 {
+            true -> single_len,
+            false -> 0u64
+        },
+        single_bytes: single_bytes
+    }
+}
+
+public machine build_concat_corpus(
+    ogrep_exe: @[u8],
+    source_tree: @[u8],
+    dest_file: @[u8],
+    target_bytes: u64
+) -> u64
+    blocks?
+    terminates?
+    reaches |launch_auth|::ProgramLaunch + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let list_args: [@[u8]; 9] = [
+        "--list-files",
+        "--threads",
+        "1",
+        "--no-ignore",
+        "--glob",
+        "*.c",
+        "--glob",
+        "*.h",
+        source_tree
+    ];
+    let result_bytes: u64 = match |pages|::allocate_bytes(33554432u64) {
+        |pages|::ZeroedAllocation::Failed -> 0u64,
+        |pages|::ZeroedAllocation::Ready { storage as list_pages } -> {
+            mutable list_storage: |pages|::PageBuffer<u8> = move list_pages;
+            mutable err_buf: [u8; 512];
+            let listed: |support|::CapturedRun = blocks? |support|::run_captured(
+                ogrep_exe,
+                @list_args[..],
+                ".",
+                "",
+                |pages|::as_mut_slice::<u8>(@mutable list_storage),
+                @mutable err_buf[..]
+            );
+            let written: u64 = match listed.spawned && listed.exit_code == 0u32 && listed.stdout_len > 0u64 && |byte_obs|::no_nul(dest_file) {
+                false -> 0u64,
+                true ->
+                    match blocks? |support|::ensure_parent_dir(dest_file) {
+                        false -> 0u64,
+                        true ->
+                            match blocks? |fs|::Filesystem::create(dest_file as + |fs_paths|::Path) {
+                                |fs|::OpenResult::Error { kind as _ } -> 0u64,
+                                |fs|::OpenResult::Ok { file as out_handle } -> {
+                                    mutable chunk_buf: [u8; 65536];
+                                    let list_raw: @[u8] = |pages|::as_slice::<u8>(@list_storage);
+                                    let paths_slice: @[u8] = @list_raw[0u64..|support|::min_u64(listed.stdout_len, list_raw.length)];
+                                    let total: u64 = blocks? concat_passes(paths_slice, out_handle, @mutable chunk_buf[..], target_bytes, 0u64, 0u64);
+                                    _ = blocks? |fs|::Filesystem::close(out_handle);
+                                    total
+                                }
+                            }
+                    }
+            };
+            |pages|::release_plain::<u8>(move list_storage);
+            written
+        }
+    };
+    result_bytes
+
+    machine concat_passes(
+        paths_blob: @[u8],
+        out_handle: |fs|::File,
+        chunk_buf: @mutable [u8],
+        target_bytes: u64,
+        written: u64,
+        pass_index: u64
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let stop_now: bool8 = written >= target_bytes || pass_index >= 16u64;
+        let after_pass: u64 = match stop_now {
+            true -> written,
+            false -> blocks? concat_lines(paths_blob, 0u64, out_handle, chunk_buf, target_bytes, written)
+        };
+        let keep_going: bool8 = !stop_now && after_pass > written && after_pass < target_bytes;
+        transition keep_going {
+            true -> blocks? concat_passes(paths_blob, out_handle, chunk_buf, target_bytes, after_pass, pass_index + 1u64),
+            false -> after_pass
+        }
+    }
+
+    machine concat_lines(
+        paths_blob: @[u8],
+        cursor: u64,
+        out_handle: |fs|::File,
+        chunk_buf: @mutable [u8],
+        target_bytes: u64,
+        written: u64
+    ) -> u64
+        requires cursor <= paths_blob.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let done: bool8 = cursor >= paths_blob.length || written >= target_bytes;
+        let nl: u64 = match done {
+            true -> paths_blob.length,
+            false -> |support|::find_byte_from(paths_blob, 10u8, cursor)
+        };
+        let line_end: u64 = match !done && nl > cursor && paths_blob[nl - 1u64] == 13u8 {
+            true -> nl - 1u64,
+            false -> nl
+        };
+        let next_cursor: u64 = match nl < paths_blob.length {
+            true -> nl + 1u64,
+            false -> paths_blob.length
+        };
+        let next_written: u64 = match !done && line_end > cursor {
+            true -> blocks? append_single_file(@paths_blob[cursor..line_end], out_handle, chunk_buf, written),
+            false -> written
+        };
+        transition done {
+            true -> written,
+            false -> blocks? concat_lines(paths_blob, next_cursor, out_handle, chunk_buf, target_bytes, next_written)
+        }
+    }
+
+    machine append_single_file(
+        src_path: @[u8],
+        out_handle: |fs|::File,
+        chunk_buf: @mutable [u8],
+        written: u64
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let result_value: u64 = match src_path.length == 0u64 || !|byte_obs|::no_nul(src_path) {
+            true -> written,
+            false ->
+                match blocks? |fs|::Filesystem::open(src_path as + |fs_paths|::Path) {
+                    |fs|::OpenResult::Error { kind as _ } -> written,
+                    |fs|::OpenResult::Ok { file as in_handle } -> {
+                        let next_written: u64 = blocks? copy_chunks(in_handle, out_handle, chunk_buf, written);
+                        _ = blocks? |fs|::Filesystem::close(in_handle);
+                        next_written
+                    }
+                }
+        };
+        result_value
+    }
+
+    machine copy_chunks(
+        in_handle: |fs|::File,
+        out_handle: |fs|::File,
+        chunk_buf: @mutable [u8],
+        written: u64
+    ) -> u64
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite
+    {
+        mutable got: u64 = 0u64;
+        mutable ok: bool8 = false;
+        match blocks? |fs|::Filesystem::read(in_handle, chunk_buf, chunk_buf.length) {
+            |fs|::IoResult::Ok { count } ->
+                match count > 0u64 && count <= chunk_buf.length {
+                    true -> {
+                        got = count;
+                        ok = blocks? write_all_handle(out_handle, @chunk_buf[0u64..count], 0u64);
+                    },
+                    false -> {}
+                },
+            |fs|::IoResult::Error { kind as _ } -> {}
+        };
+        transition ok && got > 0u64 {
+            true -> blocks? copy_chunks(in_handle, out_handle, chunk_buf, written +| got),
+            false -> written
+        }
+    }
+
+    machine write_all_handle(
+        out_handle: |fs|::File,
+        data: @[u8],
+        offset: u64
+    ) -> bool8
+        requires offset <= data.length
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentWrite
+    {
+        mutable keep_going: bool8 = false;
+        mutable next_offset: u64 = offset;
+        mutable finished_ok: bool8 = false;
+        match offset >= data.length {
+            true -> {
+                finished_ok = true;
+            },
+            false ->
+                match blocks? |fs|::Filesystem::write(out_handle, @data[offset..data.length]) {
+                    |fs|::IoResult::Ok { count } ->
+                        match count > 0u64 && count <= data.length - offset {
+                            true -> {
+                                next_offset = offset + count;
+                                keep_going = true;
+                            },
+                            false -> {}
+                        },
+                    |fs|::IoResult::Error { kind as _ } -> {}
+                }
+        };
+        transition keep_going && next_offset <= data.length {
+            true -> blocks? write_all_handle(out_handle, data, next_offset),
+            false -> finished_ok
+        }
+    }
+}
