@@ -288,7 +288,7 @@ machine test_sixteen_way_and_sixty_four_way()
         4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64
     ];
     let searcher16: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(sixteen_bytes, @sixteen_starts[..], @sixteen_lengths[..], 16u64, false);
-    expect_true(searcher16.valid && searcher16.pattern_count == 16u64);
+    expect_true(searcher16.valid && !searcher16.use_fat && searcher16.pattern_count == 16u64);
     expect_true(searcher16.bucket_counts[0u64] == 2u64 && searcher16.bucket_counts[7u64] == 2u64);
 
     mutable buffer: [u8; 200];
@@ -304,14 +304,14 @@ machine test_sixteen_way_and_sixty_four_way()
     expect_both_hit(@buffer[..], 129u64, @searcher16, 196u64, 7u64, 4u64);
     expect_both_miss(@buffer[..], 197u64, @searcher16);
 
-    // 64-way (full capacity: 8 patterns in every bucket).
+    // 64-way (16-bucket Fat Teddy: 4 patterns in every bucket 0..15).
     mutable sixty_four_bytes: [u8; 256];
     mutable sixty_four_starts: [u64; 64];
     mutable sixty_four_lengths: [u64; 64];
     build_sixty_four_patterns(@mutable sixty_four_bytes, @mutable sixty_four_starts, @mutable sixty_four_lengths, 0u64);
     let searcher64: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(@sixty_four_bytes[..], @sixty_four_starts[..], @sixty_four_lengths[..], 64u64, false);
-    expect_true(searcher64.valid && searcher64.pattern_count == 64u64);
-    expect_true(searcher64.bucket_counts[0u64] == 8u64 && searcher64.bucket_counts[7u64] == 8u64);
+    expect_true(searcher64.valid && searcher64.use_fat && searcher64.pattern_count == 64u64);
+    expect_true(searcher64.bucket_counts[0u64] == 4u64 && searcher64.bucket_counts[15u64] == 4u64);
 
     fill_buffer(@mutable buffer[..], 46u8, 0u64);
     stamp_slice(@mutable buffer[..], 0u64, "P00_", 0u64);
@@ -936,6 +936,108 @@ machine test_line_anchored_teddy()
     expect_both_hit(@buffer[..], 0u64, @anchored64, 200u64, 42u64, 4u64);
 }
 
+machine build_hundred_twenty_eight_patterns(
+    bytes: @mutable [u8; 640],
+    starts: @mutable [u64; 128],
+    lengths: @mutable [u64; 128],
+    pattern_index: u64
+)
+    requires pattern_index <= 128u64
+    reaches none
+    terminates by 128u64 - pattern_index
+{
+    match pattern_index < 128u64 {
+        true -> {
+            let offset: u64 = pattern_index * 5u64;
+            bytes[offset] = 70u8;
+            bytes[offset + 1u64] = (48u64 + (pattern_index / 100u64)) as u8;
+            bytes[offset + 2u64] = (48u64 + ((pattern_index / 10u64) % 10u64)) as u8;
+            bytes[offset + 3u64] = (48u64 + (pattern_index % 10u64)) as u8;
+            bytes[offset + 4u64] = 95u8;
+            starts[pattern_index] = offset;
+            lengths[pattern_index] = 5u64;
+        },
+        false -> {}
+    };
+    transition pattern_index < 128u64 {
+        true -> build_hundred_twenty_eight_patterns(bytes, starts, lengths, pattern_index + 1u64),
+        false -> {}
+    }
+}
+
+machine test_fat_teddy_128()
+    terminates?
+    crashes? Trap
+{
+    // 128-way 3-stream Fat Teddy (8 patterns in every bucket 0..15).
+    mutable fat_bytes: [u8; 640];
+    mutable fat_starts: [u64; 128];
+    mutable fat_lengths: [u64; 128];
+    build_hundred_twenty_eight_patterns(@mutable fat_bytes, @mutable fat_starts, @mutable fat_lengths, 0u64);
+    let searcher128: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(@fat_bytes[..], @fat_starts[..], @fat_lengths[..], 128u64, false);
+    expect_true(searcher128.valid && searcher128.use_fat && searcher128.fingerprint_len == 3u64 && searcher128.pattern_count == 128u64);
+    expect_true(searcher128.bucket_counts[0u64] == 8u64 && searcher128.bucket_counts[15u64] == 8u64);
+
+    mutable buffer: [u8; 320];
+    fill_buffer(@mutable buffer[..], 46u8, 0u64);
+    // Test hits across 16B, 64B, 128B, 256B seams and scalar tail, hitting both low (0..7) and high (8..15) Fat buckets:
+    stamp_slice(@mutable buffer[..], 15u64, "F015_", 0u64);
+    stamp_slice(@mutable buffer[..], 63u64, "F008_", 0u64);
+    stamp_slice(@mutable buffer[..], 143u64, "F073_", 0u64);
+    stamp_slice(@mutable buffer[..], 255u64, "F000_", 0u64);
+    stamp_slice(@mutable buffer[..], 314u64, "F111_", 0u64);
+
+    expect_both_hit(@buffer[..], 0u64, @searcher128, 15u64, 15u64, 5u64);
+    expect_both_hit(@buffer[..], 16u64, @searcher128, 63u64, 8u64, 5u64);
+    expect_both_hit(@buffer[..], 64u64, @searcher128, 143u64, 73u64, 5u64);
+    expect_both_hit(@buffer[..], 144u64, @searcher128, 255u64, 0u64, 5u64);
+    expect_both_hit(@buffer[..], 256u64, @searcher128, 314u64, 111u64, 5u64);
+    expect_both_miss(@buffer[..], 315u64, @searcher128);
+
+    // Also test exact 64B block boundary (offset 64) cleanly without overlap:
+    fill_buffer(@mutable buffer[..], 46u8, 0u64);
+    stamp_slice(@mutable buffer[..], 64u64, "F127_", 0u64);
+    expect_both_hit(@buffer[..], 0u64, @searcher128, 64u64, 127u64, 5u64);
+    expect_both_miss(@buffer[..], 65u64, @searcher128);
+
+    // 32-way lazy 3-stream Fat Teddy (2 patterns in every bucket 0..15, exercises lazy gap2 filter):
+    let searcher32: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(@fat_bytes[..], @fat_starts[..], @fat_lengths[..], 32u64, false);
+    expect_true(searcher32.valid && searcher32.use_fat && searcher32.fingerprint_len == 3u64 && searcher32.pattern_count == 32u64);
+    expect_true(searcher32.bucket_counts[0u64] == 2u64 && searcher32.bucket_counts[15u64] == 2u64);
+    fill_buffer(@mutable buffer[..], 46u8, 0u64);
+    // Decoy near-misses plus real hits in low and high Fat buckets across 64B seams:
+    stamp_slice(@mutable buffer[..], 10u64, "F01X_", 0u64);
+    stamp_slice(@mutable buffer[..], 50u64, "F02Y_", 0u64);
+    stamp_slice(@mutable buffer[..], 63u64, "F025_", 0u64);
+    stamp_slice(@mutable buffer[..], 192u64, "F003_", 0u64);
+    stamp_slice(@mutable buffer[..], 314u64, "F031_", 0u64);
+    expect_both_hit(@buffer[..], 0u64, @searcher32, 63u64, 25u64, 5u64);
+    expect_both_hit(@buffer[..], 64u64, @searcher32, 192u64, 3u64, 5u64);
+    expect_both_hit(@buffer[..], 193u64, @searcher32, 314u64, 31u64, 5u64);
+    expect_both_miss(@buffer[..], 315u64, @searcher32);
+
+    // 20-way 2-byte Fat Teddy + leftmost-first alternation priority across buckets 3 and 19 (both bucket 3) and bucket 11:
+    let twenty_bytes: @[u8] = "a0a1a2a3a4a5a6a7a8a9b0b1b2b3b4b5b6b7b8a3b";
+    let twenty_starts: [u64; 20] = [
+        0u64, 2u64, 4u64, 6u64, 8u64, 10u64, 12u64, 14u64, 16u64, 18u64, 20u64, 22u64, 24u64, 26u64, 28u64, 30u64, 32u64, 34u64, 36u64, 38u64
+    ];
+    let twenty_lengths: [u64; 20] = [
+        2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 3u64
+    ];
+    let searcher20: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(twenty_bytes, @twenty_starts[..], @twenty_lengths[..], 20u64, false);
+    expect_true(searcher20.valid && searcher20.use_fat && searcher20.fingerprint_len == 2u64);
+
+    fill_buffer(@mutable buffer[..], 46u8, 0u64);
+    stamp_slice(@mutable buffer[..], 47u64, "a3b", 0u64);
+    stamp_slice(@mutable buffer[..], 128u64, "b1", 0u64);
+    stamp_slice(@mutable buffer[..], 200u64, "b8", 0u64);
+    // Pattern 3 ("a3") must win over pattern 19 ("a3b") at offset 47 (leftmost-first).
+    expect_both_hit(@buffer[..], 0u64, @searcher20, 47u64, 3u64, 2u64);
+    expect_both_hit(@buffer[..], 48u64, @searcher20, 128u64, 11u64, 2u64);
+    expect_both_hit(@buffer[..], 129u64, @searcher20, 200u64, 18u64, 2u64);
+    expect_both_miss(@buffer[..], 201u64, @searcher20);
+}
+
 public machine test_teddy()
     terminates?
     crashes? Trap
@@ -952,4 +1054,5 @@ public machine test_teddy()
     test_rare_columns_and_linux_kernel_8way();
     test_128_byte_block_fp_and_multi_iter();
     test_line_anchored_teddy();
+    test_fat_teddy_128();
 }

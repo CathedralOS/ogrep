@@ -8,6 +8,7 @@ use source/subsystems/execution/parallel_directory/search.omg as pdsearch;
 use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
 use source/subsystems/matching/teddy/types.omg as ttypes;
 use source/subsystems/platform/fast_io.omg;
+use source/subsystems/traversal/glob.omg;
 use source/subsystems/traversal/walker/ignore.omg as wignore;
 use source/subsystems/traversal/walker/paths.omg as wpaths;
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
@@ -907,11 +908,11 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
                     raw.valid && raw.is_file -> {
                         match shared.allow_relative_reads {
                             true -> {
-                                let may_whitelist_hidden: bool8 = !shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules);
+                                let may_whitelist_hidden: bool8 = shared.has_glob_or_type_filters || (!shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules));
                                 let skip_hidden: bool8 = !shared.config.include_hidden && !may_whitelist_hidden && raw.first_unit == 46u16;
                                 match !skip_hidden {
                                     true -> {
-                                        let check_status: u8 = match needs_rule_check(@local.rules, dir_io_buf, raw) {
+                                        let check_status: u8 = match needs_rule_check(@local.rules, shared.has_glob_or_type_filters, dir_io_buf, raw) {
                                             false -> 0u8,
                                             true -> check_relative_file_rules(shared, @local.rules, dir_io_buf, raw, parent, path_scratch)
                                         };
@@ -1160,11 +1161,11 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
                         match raw.is_file && shared.allow_relative_reads {
                             true -> {
                                 // Retain relative openat / NtOpenFile even when rule checks run.
-                                let may_whitelist_hidden: bool8 = !shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules);
+                                let may_whitelist_hidden: bool8 = shared.has_glob_or_type_filters || (!shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules));
                                 let skip_hidden: bool8 = !shared.config.include_hidden && !may_whitelist_hidden && raw.first_unit == 46u16;
                                 match !skip_hidden {
                                     true -> {
-                                        let check_status: u8 = match needs_rule_check(@local.rules, dir_io_buf, raw) {
+                                        let check_status: u8 = match needs_rule_check(@local.rules, shared.has_glob_or_type_filters, dir_io_buf, raw) {
                                             false -> 0u8,
                                             true -> check_relative_file_rules(shared, @local.rules, dir_io_buf, raw, parent, path_scratch)
                                         };
@@ -1358,6 +1359,7 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
     // On POSIX, the dirent buffer already stores UTF-8 bytes directly.
     machine needs_rule_check(
         rules: @|wignore|::IgnoreSet,
+        has_filters: bool8,
         buffer: @|fast_io|::FastDirBuffer,
         raw: |fast_io|::FastBatchRawEntry
     ) -> bool8
@@ -1365,6 +1367,7 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
     {
         let end: u64 = raw.name_offset +| raw.name_bytes;
         let check_needed: bool8 = match {
+            has_filters -> true,
             rules.rule_count == 0u64 -> false,
             raw.first_unit == 46u16 && |wignore|::has_negated_rules(rules) -> true,
             raw.first_unit >= 128u16 -> true,
@@ -1400,39 +1403,61 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
                     rules,
                     @buffer.bytes[raw.name_offset..(raw.name_offset + raw.name_bytes)],
                     parent,
-                    @mutable path_scratch.rel_path
+                    @mutable path_scratch.rel_path,
+                    @mutable path_scratch.child_path
                 ),
             false -> {
                 let decoded_len: u64 = |fast_io|::decode_batch_name(buffer, raw.name_offset, raw.name_bytes, @mutable path_scratch.name_buf[..]);
                 match decoded_len > 0u64 && decoded_len <= 765u64 {
-                    true -> check_file_name_ignored(shared, rules, @path_scratch.name_buf[0u64..decoded_len], parent, @mutable path_scratch.rel_path),
+                    true ->
+                        check_file_name_ignored(
+                            shared,
+                            rules,
+                            @path_scratch.name_buf[0u64..decoded_len],
+                            parent,
+                            @mutable path_scratch.rel_path,
+                            @mutable path_scratch.child_path
+                        ),
                     false -> 2u8
                 }
             }
         };
         check_status
 
-        machine check_file_name_ignored(
+        machine check_ignore_only(
             shared: @|pdtypes|::ParallelShared,
             rules: @|wignore|::IgnoreSet,
             name: @[u8],
             parent: @[u8],
-            rel_buf: @mutable [u8; 4096]
+            rel_buf: @mutable [u8; 4096],
+            include_hidden: bool8
         ) -> u8
             terminates?
             reaches none
         {
             let ignore_status: u8 = match {
-                |wpaths|::is_dot_or_dotdot(name) -> 1u8,
+                rules.rule_count == 0u64 ->
+                    match !include_hidden && |wpaths|::is_hidden_name(name) {
+                        true -> 1u8,
+                        false -> 0u8
+                    },
                 !|wignore|::has_anchored_rules(rules) -> {
-                    let skip_as_hidden: bool8 = !shared.config.include_hidden && |wpaths|::is_hidden_name(name);
-                    match |wignore|::evaluate_unanchored_ignore_rules(rules, name, false) {
-                        |wignore|::IgnoreDecision::Ignored -> 1u8,
-                        |wignore|::IgnoreDecision::Whitelisted -> 0u8,
-                        |wignore|::IgnoreDecision::None ->
+                    let skip_as_hidden: bool8 = !include_hidden && |wpaths|::is_hidden_name(name);
+                    match shared.config.no_ignore {
+                        true ->
                             match skip_as_hidden {
                                 true -> 1u8,
                                 false -> 0u8
+                            },
+                        false ->
+                            match |wignore|::evaluate_unanchored_ignore_rules(rules, name, false) {
+                                |wignore|::IgnoreDecision::Ignored -> 1u8,
+                                |wignore|::IgnoreDecision::Whitelisted -> 0u8,
+                                |wignore|::IgnoreDecision::None ->
+                                    match skip_as_hidden {
+                                        true -> 1u8,
+                                        false -> 0u8
+                                    }
                             }
                     }
                 },
@@ -1440,7 +1465,7 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
                     let root_end: u64 = shared.root_len;
                     match root_end >= parent.length {
                         true ->
-                            match |wignore|::is_ignored_path(rules, name, name, false, shared.config.include_hidden, shared.config.no_ignore) {
+                            match |wignore|::is_ignored_path(rules, name, name, false, include_hidden, shared.config.no_ignore) {
                                 true -> 1u8,
                                 false -> 0u8
                             },
@@ -1451,7 +1476,7 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
                             };
                             match rel_start >= parent.length {
                                 true ->
-                                    match |wignore|::is_ignored_path(rules, name, name, false, shared.config.include_hidden, shared.config.no_ignore) {
+                                    match |wignore|::is_ignored_path(rules, name, name, false, include_hidden, shared.config.no_ignore) {
                                         true -> 1u8,
                                         false -> 0u8
                                     },
@@ -1464,7 +1489,7 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
                                                     @rel_buf[0u64..rel_len],
                                                     name,
                                                     false,
-                                                    shared.config.include_hidden,
+                                                    include_hidden,
                                                     shared.config.no_ignore
                                                 ) {
                                                 true -> 1u8,
@@ -1477,6 +1502,78 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
                         }
                     }
                 }
+            };
+            ignore_status
+        }
+
+        machine check_file_name_ignored(
+            shared: @|pdtypes|::ParallelShared,
+            rules: @|wignore|::IgnoreSet,
+            name: @[u8],
+            parent: @[u8],
+            rel_buf: @mutable [u8; 4096],
+            child_buf: @mutable [u8; 4096]
+        ) -> u8
+            terminates?
+            reaches none
+        {
+            let ignore_status: u8 = match |wpaths|::is_dot_or_dotdot(name) {
+                true -> 1u8,
+                false ->
+                    match shared.filters {
+                        |pdtypes|::FilterReferences::Unfiltered -> check_ignore_only(shared, rules, name, parent, rel_buf, shared.config.include_hidden),
+                        |pdtypes|::FilterReferences::Filtered { glob_filters, type_filters } ->
+                            match !glob_filters.has_relative_rule {
+                                true -> {
+                                    // Zero-copy basename fast path for `*.ext` globs and `-t`/`-T` type filters.
+                                    let filter_match: bool8 = |glob|::glob_set_allows_file(glob_filters, name, name) && |glob|::type_set_allows_file(
+                                        type_filters,
+                                        name
+                                    );
+                                    match {
+                                        !filter_match -> 1u8,
+                                        glob_filters.has_positive_rule -> 0u8,
+                                        _ ->
+                                            check_ignore_only(
+                                                shared,
+                                                rules,
+                                                name,
+                                                parent,
+                                                rel_buf,
+                                                shared.config.include_hidden || type_filters.has_include_types
+                                            )
+                                    }
+                                },
+                                false -> {
+                                    let child_len: u64 = |wpaths|::join_path(parent, name, @mutable child_buf[..]);
+                                    let root_end: u64 = shared.root_len;
+                                    let glob_start: u64 = shared.glob_path_start;
+                                    match {
+                                        child_len == 0u64 || child_len > 4096u64 -> 2u8,
+                                        root_end >= child_len || glob_start >= child_len -> 1u8,
+                                        _ -> {
+                                            let rel_start: u64 = match |wpaths|::normalize_separator(child_buf[root_end]) == 47u8 {
+                                                true -> root_end + 1u64,
+                                                false -> root_end
+                                            };
+                                            match rel_start <= child_len && |wignore|::filtered_path_allowed(
+                                                    glob_filters,
+                                                    type_filters,
+                                                    rules,
+                                                    @child_buf[rel_start..child_len],
+                                                    @child_buf[glob_start..child_len],
+                                                    name,
+                                                    false,
+                                                    shared.config.include_hidden
+                                                ) {
+                                                true -> 0u8,
+                                                false -> 1u8
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                    }
             };
             ignore_status
         }

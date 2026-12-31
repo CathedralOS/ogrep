@@ -504,7 +504,7 @@ public machine run_parallel_directory(
             shared.config = $config;
             let has_glob_or_type_filters: bool8 = glob_filters.rule_count != 0u64 || type_filters.include_count != 0u64 || type_filters.exclude_count != 0u64;
             shared.has_glob_or_type_filters = has_glob_or_type_filters;
-            shared.allow_relative_reads = !config.list_files && !has_glob_or_type_filters;
+            shared.allow_relative_reads = !config.list_files;
             shared.filters = match has_glob_or_type_filters {
                 true -> |pdtypes|::FilterReferences::Filtered { glob_filters: glob_filters, type_filters: type_filters },
                 false -> |pdtypes|::FilterReferences::Unfiltered
@@ -565,7 +565,7 @@ public machine run_parallel_directory(
             shared.next_rule_word.store(0u64, NoOrdering);
 
             // The probe deliberately does not decode ignore rules or evaluate filters.
-            let early_quiet_hit: bool8 = match workers > 1u64 && config.quiet && config.no_ignore && shared.allow_relative_reads {
+            let early_quiet_hit: bool8 = match workers > 1u64 && config.quiet && config.no_ignore && shared.allow_relative_reads && !shared.has_glob_or_type_filters {
                 true -> blocks? probe_quiet_early(@shared, root),
                 false -> false
             };

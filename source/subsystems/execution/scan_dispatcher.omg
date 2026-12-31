@@ -933,22 +933,42 @@ public machine dispatch_count_literal_lines(
                         initial_count
                     ),
                 |ktypes|::LiteralScanKind::ExactPair ->
-                    run_count_literal_lines_pair::<|pair_lit|::ExactPairKernel>(
-                        content,
-                        needle,
-                        needle.length,
-                        stream1,
-                        stream2,
-                        limit,
-                        delimiter,
-                        delimiter_vec,
-                        searcher,
-                        check_binary,
-                        stop_on_first,
-                        has_max_count,
-                        max_count,
-                        initial_count
-                    ),
+                    match !check_binary && !stop_on_first {
+                        true -> {
+                            let final_count: u64 = |pair_lit|::count_exact_pair_lines_avx2(
+                                content,
+                                needle,
+                                stream1,
+                                stream2,
+                                limit,
+                                0u64,
+                                delimiter,
+                                delimiter_vec,
+                                searcher,
+                                has_max_count,
+                                max_count,
+                                initial_count
+                            );
+                            CountScanResult { matched_any: final_count > initial_count, count: final_count }
+                        },
+                        false ->
+                            run_count_literal_lines_pair::<|pair_lit|::ExactPairKernel>(
+                                content,
+                                needle,
+                                needle.length,
+                                stream1,
+                                stream2,
+                                limit,
+                                delimiter,
+                                delimiter_vec,
+                                searcher,
+                                check_binary,
+                                stop_on_first,
+                                has_max_count,
+                                max_count,
+                                initial_count
+                            )
+                    },
                 |ktypes|::LiteralScanKind::FoldedPair ->
                     run_count_literal_lines_pair::<|pair_lit|::FoldedPairKernel>(
                         content,
