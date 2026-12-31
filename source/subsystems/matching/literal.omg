@@ -2443,7 +2443,12 @@ public machine prepare_bounded_window_searcher(
     anchor_count: u64,
     anchor_offsets: @[u8; 8],
     anchor_bytes: @[u8; 8],
-    anchor_folds: @[u8; 8]
+    anchor_folds: @[u8; 8],
+    lit2_count: u64,
+    lit2_best_off: u64,
+    lit2_bytes_packed: u64,
+    lit2_folds_packed: u64,
+    no_nl_gap: bool8
 ) -> LiteralSearcher
     reaches none
 {
@@ -2467,6 +2472,14 @@ public machine prepare_bounded_window_searcher(
     let clamped_count: u64 = match anchor_count <= 8u64 {
         true -> anchor_count,
         false -> 8u64
+    };
+    let safe_lit2_count: u64 = match lit2_count >= 1u64 && lit2_count <= 8u64 {
+        true -> lit2_count,
+        false -> 1u64
+    };
+    let safe_lit2_off: u64 = match lit2_best_off < safe_lit2_count {
+        true -> lit2_best_off,
+        false -> 0u64
     };
     let set1_fallback: ByteSet = variants(lit1_byte, lit1_fold);
     let set2_lit: ByteSet = variants(lit2_byte, lit2_fold);
@@ -2516,15 +2529,18 @@ public machine prepare_bounded_window_searcher(
         case_insensitive: use_pair_128,
         is_single_byte: false,
         has_avx2: avx2_ok,
-        class_bits0: 0u64,
-        class_bits1: 0u64,
-        class2_bits0: 0u64,
-        class2_bits1: 0u64,
+        class_bits0: lit2_bytes_packed,
+        class_bits1: lit2_folds_packed,
+        class2_bits0: match no_nl_gap {
+            true -> 1u64,
+            false -> 0u64
+        },
+        class2_bits1: safe_lit2_off,
         run1: safe_lit1_off,
-        run2: 0u64,
+        run2: safe_lit2_count,
         window_min_gap: safe_min_gap,
         window_max_gap: safe_max_gap,
-        class_offset: 0xffffffffffffffffu64,
+        class_offset: 0xFFFF_FFFF_FFFF_FFFFu64,
         anchor_count: clamped_count,
         anchor_offsets: $anchor_offsets,
         anchor_bytes: $anchor_bytes,
@@ -3185,8 +3201,62 @@ machine matches_bounded_window_at(
     let min_gap: u64 = searcher.window_min_gap;
     let max_gap: u64 = searcher.window_max_gap;
     transition lit1_ok && min_gap <= max_gap && max_gap <= 63u64 {
-        true -> check_lit2_window(haystack, base, min_gap, max_gap, searcher.range_lo, searcher.range_fold_ascii),
+        true -> check_lit2_window(haystack, base, min_gap, max_gap, searcher),
         false -> false
+    }
+
+    machine verify_packed_lit2(
+        haystack: @[u8],
+        lit2_start: u64,
+        index: u64,
+        count: u64,
+        bytes_packed: u64,
+        folds_packed: u64
+    ) -> bool8
+        requires count <= 8u64 && index <= count
+        reaches none
+        terminates by count - index
+    {
+        let done: bool8 = index == count;
+        let matched: bool8 = match !done && lit2_start +| index < haystack.length {
+            true -> {
+                let shift_bits: u64 = index * 8u64;
+                let expected: u8 = ((bytes_packed >> shift_bits) & 0xFFu64) as u8;
+                let fold: bool8 = ((folds_packed >> shift_bits) & 0xFFu64) != 0u64;
+                let actual: u8 = haystack[lit2_start +| index];
+                match fold {
+                    true -> (actual | 32u8) == expected,
+                    false -> actual == expected
+                }
+            },
+            false -> false
+        };
+        transition {
+            done -> true,
+            !matched -> false,
+            _ -> verify_packed_lit2(haystack, lit2_start, index + 1u64, count, bytes_packed, folds_packed)
+        }
+    }
+
+    machine gap_has_no_newline(
+        haystack: @[u8],
+        pos: u64,
+        end: u64
+    ) -> bool8
+        requires pos <= end && end <= haystack.length
+        reaches none
+        terminates by end - pos
+    {
+        let done: bool8 = pos == end;
+        let is_nl: bool8 = match !done {
+            true -> haystack[pos] == 10u8,
+            false -> false
+        };
+        transition {
+            done -> true,
+            is_nl -> false,
+            _ -> gap_has_no_newline(haystack, pos + 1u64, end)
+        }
     }
 
     machine check_lit2_window(
@@ -3194,15 +3264,16 @@ machine matches_bounded_window_at(
         base: u64,
         gap: u64,
         max_gap: u64,
-        expected: u8,
-        fold_lit2: bool8
+        searcher: @LiteralSearcher
     ) -> bool8
         requires gap <= max_gap && max_gap <= 63u64
         reaches none
         terminates by max_gap - gap
     {
         let pos: u64 = base +| gap;
-        let hit: bool8 = match pos < haystack.length {
+        let expected: u8 = searcher.range_lo;
+        let fold_lit2: bool8 = searcher.range_fold_ascii;
+        let byte_hit: bool8 = match pos < haystack.length {
             true ->
                 match fold_lit2 {
                     true -> (haystack[pos] | 32u8) == expected,
@@ -3210,10 +3281,40 @@ machine matches_bounded_window_at(
                 },
             false -> false
         };
+        let full_hit: bool8 = match byte_hit {
+            false -> false,
+            true -> {
+                let lit2_count: u64 = searcher.run2;
+                let lit2_off: u64 = searcher.class2_bits1;
+                let need_no_nl: bool8 = searcher.class2_bits0 != 0u64;
+                match lit2_count <= 1u64 && !need_no_nl {
+                    true -> true,
+                    false -> {
+                        let lit2_start_valid: bool8 = lit2_count >= 1u64 && lit2_count <= 8u64 && lit2_off < lit2_count && pos >= lit2_off;
+                        let lit2_start: u64 = pos -| lit2_off;
+                        let gap_start: u64 = base +| searcher.anchor_count;
+                        let lit2_ok: bool8 = lit2_start_valid && lit2_start +| lit2_count <= haystack.length && (lit2_count <= 1u64 || verify_packed_lit2(
+                            haystack,
+                            lit2_start,
+                            0u64,
+                            lit2_count,
+                            searcher.class_bits0,
+                            searcher.class_bits1
+                        ));
+                        let gap_ok: bool8 = !need_no_nl || (gap_start <= lit2_start && lit2_start <= haystack.length && gap_has_no_newline(
+                            haystack,
+                            gap_start,
+                            lit2_start
+                        ));
+                        lit2_ok && gap_ok
+                    }
+                }
+            }
+        };
         transition {
-            hit -> true,
+            full_hit -> true,
             gap == max_gap || pos >= haystack.length -> false,
-            _ -> check_lit2_window(haystack, base, gap + 1u64, max_gap, expected, fold_lit2)
+            _ -> check_lit2_window(haystack, base, gap + 1u64, max_gap, searcher)
         }
     }
 }
@@ -8800,19 +8901,151 @@ machine scan_bounded_window_swar64(
     }
 }
 
+machine matches_bounded_window_at_avx2(
+    haystack: @[u8],
+    base: u64,
+    searcher: @LiteralSearcher
+) -> bool8
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let lit1_count: u64 = searcher.anchor_count;
+    let min_gap: u64 = searcher.window_min_gap;
+    let max_gap: u64 = searcher.window_max_gap;
+    let win_len: u64 = (max_gap -| min_gap) +| 1u64;
+    let win_start: u64 = base +| min_gap;
+    let fast_eligible: bool8 = lit1_count >= 1u64 && lit1_count <= 8u64 && min_gap <= max_gap && max_gap <= 63u64 && win_len <= 32u64 && haystack.length >= 32u64
+        && base <= haystack.length - 8u64 && win_start <= haystack.length - 32u64;
+    let matched: bool8 = match fast_eligible {
+        false -> matches_bounded_window_at(haystack, base, searcher),
+        true -> {
+            // 1-word SWAR verify of lit1 (contiguous bytes at base..base+lit1_count).
+            let len_mask: u64 = match lit1_count == 8u64 {
+                true -> 0xFFFF_FFFF_FFFF_FFFFu64,
+                false -> (1u64 << (lit1_count * 8u64)) - 1u64
+            };
+            let expected: u64 = |byte_obs|::load_u64_le(@searcher.anchor_bytes[..], 0u64) & len_mask;
+            let fold_or: u64 = (|byte_obs|::load_u64_le(@searcher.anchor_folds[..], 0u64) & len_mask) <<% 5u64;
+            let actual: u64 = (|byte_obs|::load_u64_le(haystack, base) | fold_or) & len_mask;
+            match actual == expected {
+                false -> false,
+                true -> {
+                    // Single 32-byte SIMD scan for lit2_byte across [min_gap..=max_gap].
+                    let raw_win: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(haystack, win_start);
+                    let cmp_win: |simd|::Lanes<u8, 32> = match searcher.range_fold_ascii {
+                        true -> |u8x32|::bit_or(@raw_win, @searcher.aux_vec),
+                        false -> raw_win
+                    };
+                    let lit2_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(searcher.range_lo);
+                    let eq_vec: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@cmp_win, @lit2_vec);
+                    let win_mask: u32 = match win_len == 32u64 {
+                        true -> 0xFFFF_FFFFu32,
+                        false -> (1u32 << (win_len as u32)) -% 1u32
+                    };
+                    let hits: u32 = to_bitmask_u8x32_fast(@eq_vec) & win_mask;
+                    match hits == 0u32 {
+                        true -> false,
+                        false -> {
+                            let lit2_count: u64 = searcher.run2;
+                            let need_no_nl: bool8 = searcher.class2_bits0 != 0u64;
+                            match lit2_count <= 1u64 && !need_no_nl {
+                                true -> true,
+                                false -> verify_win_hits(haystack, base, win_start, hits, lit1_count, lit2_count, need_no_nl, searcher)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    matched
+
+    machine gap_has_no_nl(
+        haystack: @[u8],
+        pos: u64,
+        end: u64
+    ) -> bool8
+        requires pos <= end && end <= haystack.length
+        reaches none
+        terminates by end - pos
+    {
+        let done: bool8 = pos == end;
+        let is_nl: bool8 = match !done {
+            true -> haystack[pos] == 10u8,
+            false -> false
+        };
+        transition {
+            done -> true,
+            is_nl -> false,
+            _ -> gap_has_no_nl(haystack, pos + 1u64, end)
+        }
+    }
+
+    machine verify_win_hits(
+        haystack: @[u8],
+        base: u64,
+        win_start: u64,
+        hits: u32,
+        lit1_count: u64,
+        lit2_count: u64,
+        need_no_nl: bool8,
+        searcher: @LiteralSearcher
+    ) -> bool8
+        requires hits != 0u32
+        reaches none
+        terminates by hits
+    {
+        let tz: u64 = |integer|::trailing_zeros_u32(hits) as u64;
+        let remaining: u32 = hits & (hits - 1u32);
+        let pos: u64 = win_start +| tz;
+        let lit2_off: u64 = searcher.class2_bits1;
+        let lit2_start_valid: bool8 = lit2_count >= 1u64 && lit2_count <= 8u64 && lit2_off < lit2_count && pos >= lit2_off;
+        let lit2_start: u64 = pos -| lit2_off;
+        let lit2_ok: bool8 = match lit2_start_valid && lit2_start <= haystack.length && haystack.length - lit2_start >= lit2_count {
+            false -> false,
+            true ->
+                match {
+                    lit2_count <= 1u64 -> true,
+                    haystack.length >= 8u64 && lit2_start <= haystack.length - 8u64 -> {
+                        let l2_mask: u64 = match lit2_count == 8u64 {
+                            true -> 0xFFFF_FFFF_FFFF_FFFFu64,
+                            false -> (1u64 << (lit2_count * 8u64)) - 1u64
+                        };
+                        let l2_fold: u64 = (searcher.class_bits1 & l2_mask) <<% 5u64;
+                        let l2_actual: u64 = (|byte_obs|::load_u64_le(haystack, lit2_start) | l2_fold) & l2_mask;
+                        l2_actual == (searcher.class_bits0 & l2_mask)
+                    },
+                    _ -> matches_bounded_window_at(haystack, base, searcher)
+                }
+        };
+        let gap_start: u64 = base +| lit1_count;
+        let full_ok: bool8 = lit2_ok && (!need_no_nl || (gap_start <= lit2_start && lit2_start <= haystack.length && gap_has_no_nl(
+            haystack,
+            gap_start,
+            lit2_start
+        )));
+        transition {
+            full_ok -> true,
+            remaining != 0u32 && remaining < hits -> verify_win_hits(haystack, base, win_start, remaining, lit1_count, lit2_count, need_no_nl, searcher),
+            _ -> false
+        }
+    }
+}
+
 machine verify_lanes_bounded_window_nonzero(
     haystack: @[u8],
     base: u64,
     bits: u64,
     searcher: @LiteralSearcher
 ) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
     requires bits != 0u64
     reaches none
     terminates by bits
 {
     let offset: u64 = base +% (|integer|::trailing_zeros_u64(bits) as u64);
     let remaining: u64 = bits & (bits - 1u64);
-    let matched: bool8 = matches_bounded_window_at(haystack, offset, searcher);
+    let matched: bool8 = matches_bounded_window_at_avx2(haystack, offset, searcher);
     transition {
         matched -> offset,
         remaining != 0u64 && remaining < bits -> verify_lanes_bounded_window_nonzero(haystack, base, remaining, searcher),
@@ -8854,7 +9087,8 @@ public BoundedWindowKernel satisfies PairCursorKernel {
                         match masked_low != 0u64 {
                             true ->
                                 match {
-                                    use_pair_128 -> verify_lanes_bounded_window_nonzero(haystack, block_base, masked_low, searcher),
+                                    use_pair_128 || searcher.run2 > 1u64 || searcher.class2_bits0 != 0u64 ->
+                                        verify_lanes_bounded_window_nonzero(haystack, block_base, masked_low, searcher),
                                     searcher.anchor_count <= 1u64 -> block_base +% (|integer|::trailing_zeros_u64(masked_low) as u64),
                                     _ -> verify_lanes_anchors_nonzero(haystack, block_base, masked_low, searcher)
                                 },
@@ -8975,9 +9209,11 @@ public BoundedWindowKernel satisfies PairCursorKernel {
                         false ->
                             match block.low != 0u64 {
                                 true ->
-                                    match searcher.anchor_count <= 1u64 {
-                                        true -> block.base +% (|integer|::trailing_zeros_u64(block.low) as u64),
-                                        false -> verify_lanes_anchors_nonzero(haystack, block.base, block.low, searcher)
+                                    match {
+                                        searcher.run2 > 1u64 || searcher.class2_bits0 != 0u64 ->
+                                            verify_lanes_bounded_window_nonzero(haystack, block.base, block.low, searcher),
+                                        searcher.anchor_count <= 1u64 -> block.base +% (|integer|::trailing_zeros_u64(block.low) as u64),
+                                        _ -> verify_lanes_anchors_nonzero(haystack, block.base, block.low, searcher)
                                     },
                                 false -> VERIFY_NOT_FOUND
                             }
@@ -10927,12 +11163,13 @@ public machine test_literal()
                 @cp_searcher
             );
             expect(cp1.hit == 128u64);
-            // BoundedWindowKernel: "let" + gap [4..=11] to 'm' straddling 64B and 128B seams.
+            // BoundedWindowKernel: "let" + gap [1..=8] to "mut" (full lit2 + no-newline gap) straddling 64B and 128B seams.
             let bw_offs: [u8; 8] = [0u8, 1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8];
             let bw_bytes: [u8; 8] = [108u8, 101u8, 116u8, 0u8, 0u8, 0u8, 0u8, 0u8];
             let bw_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let mut_packed: u64 = 109u64 | (117u64 << 8u64) | (116u64 << 16u64);
             let bw_searcher: LiteralSearcher = prepare_bounded_window_searcher(
-                5u64,
+                7u64,
                 108u8,
                 false,
                 0u64,
@@ -10943,11 +11180,16 @@ public machine test_literal()
                 3u64,
                 @bw_offs,
                 @bw_bytes,
-                @bw_folds
+                @bw_folds,
+                3u64,
+                0u64,
+                mut_packed,
+                0u64,
+                true
             );
-            let bw_buf: @[u8] = "let xxxxxxxxxxxx mut..........................................let xy mut........................................................let  mut";
-            let bw_limit: u64 = (bw_buf.length - 5u64) + 1u64;
-            match bw_searcher.rare1_index < 5u64 && bw_searcher.rare2_index < 5u64 {
+            let bw_buf: @[u8] = "let ab\nmut.......let map.....let xxxxxxxxxxxx mut.............let xy mut........................................................let  mut";
+            let bw_limit: u64 = (bw_buf.length - 7u64) + 1u64;
+            match bw_searcher.rare1_index < 7u64 && bw_searcher.rare2_index < 7u64 {
                 true -> {
                     let bw_s1: @[u8] = @bw_buf[bw_searcher.rare1_index..];
                     let bw_s2: @[u8] = @bw_buf[bw_searcher.rare2_index..];
