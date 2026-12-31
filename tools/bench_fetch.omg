@@ -572,6 +572,137 @@ public machine fetch_rawgrep(
     outcome
 }
 
+// Auto-fetch and compile the latest Genivia/ugrep release from its GitHub
+// source tarball on POSIX hosts when `sh` and `make` are available.
+public machine fetch_ugrep(
+    curl_exe: @[u8],
+    tar_exe: @[u8],
+    sh_exe: @[u8],
+    make_exe: @[u8],
+    cache_dir: @[u8],
+    allow_fetch: bool8,
+    out_bin: @mutable [u8],
+    out_ver: @mutable [u8]
+) -> FetchOutcome
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let cached: FetchOutcome = blocks? read_cached_meta(cache_dir, "bin/ugrep_path.txt", "bin/ugrep_ver.txt", out_bin, out_ver);
+    let can_build: bool8 = !|host_platform|::HostPlatform::is_windows() && curl_exe.length > 0u64 && tar_exe.length > 0u64 && sh_exe.length > 0u64
+        && make_exe.length > 0u64;
+    let outcome: FetchOutcome = match cached.ready || !allow_fetch || !can_build {
+        true -> cached,
+        false -> {
+            |console|::Console::write_line("[fetch] Querying latest ugrep release...");
+            let result: FetchOutcome = match |pages|::allocate_bytes(131072u64) {
+                |pages|::ZeroedAllocation::Failed -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                |pages|::ZeroedAllocation::Ready { storage as json_pages } -> {
+                    mutable json_storage: |pages|::PageBuffer<u8> = move json_pages;
+                    let jlen: u64 = blocks? fetch_url_text(
+                        curl_exe,
+                        "https://api.github.com/repos/Genivia/ugrep/releases/latest",
+                        |pages|::as_mut_slice::<u8>(@mutable json_storage)
+                    );
+                    let json_raw: @[u8] = |pages|::as_slice::<u8>(@json_storage);
+                    let json: @[u8] = @json_raw[0u64..|support|::min_u64(jlen, json_raw.length)];
+                    let vlen: u64 = json_extract_string_after(json, 0u64, "\"tag_name\"", out_ver);
+                    |pages|::release_plain::<u8>(move json_storage);
+                    match vlen > 0u64 {
+                        false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                        true -> {
+                            let ver: @[u8] = @out_ver[0u64..|support|::min_u64(vlen, out_ver.length)];
+                            mutable bin_rel: [u8; 160];
+                            let br0: u64 = |support|::copy_slice(@mutable bin_rel[..], "bin/ugrep-");
+                            let br1: u64 = |support|::push_bytes(@mutable bin_rel[..], br0, ver);
+                            let br2: u64 = |support|::push_bytes(@mutable bin_rel[..], br1, "/ugrep");
+                            let b_len: u64 = |support|::join_path(cache_dir, @bin_rel[0u64..br2], out_bin);
+                            let already_built: bool8 = b_len > 0u64 && blocks? |support|::is_regular_file(@out_bin[0u64..b_len]);
+                            match already_built {
+                                true -> {
+                                    blocks? write_cached_meta(cache_dir, "bin/ugrep_path.txt", "bin/ugrep_ver.txt", @out_bin[0u64..b_len], ver);
+                                    FetchOutcome { ready: true, path_len: b_len, version_len: vlen }
+                                },
+                                false -> {
+                                    mutable url_buf: [u8; 256];
+                                    let u0: u64 = |support|::copy_slice(@mutable url_buf[..], "https://github.com/Genivia/ugrep/archive/refs/tags/");
+                                    let u1: u64 = |support|::push_bytes(@mutable url_buf[..], u0, ver);
+                                    let u2: u64 = |support|::push_bytes(@mutable url_buf[..], u1, ".tar.gz");
+                                    mutable dl_rel: [u8; 160];
+                                    let d0: u64 = |support|::copy_slice(@mutable dl_rel[..], "downloads/ugrep-");
+                                    let d1: u64 = |support|::push_bytes(@mutable dl_rel[..], d0, ver);
+                                    let d2: u64 = |support|::push_bytes(@mutable dl_rel[..], d1, ".tar.gz");
+                                    mutable dl_path: [u8; 512];
+                                    let dl_len: u64 = |support|::join_path(cache_dir, @dl_rel[0u64..d2], @mutable dl_path[..]);
+                                    mutable src_rel: [u8; 160];
+                                    let s0: u64 = |support|::copy_slice(@mutable src_rel[..], "downloads/ugrep-src-");
+                                    let s1: u64 = |support|::push_bytes(@mutable src_rel[..], s0, ver);
+                                    mutable src_dir: [u8; 512];
+                                    let src_len: u64 = |support|::join_path(cache_dir, @src_rel[0u64..s1], @mutable src_dir[..]);
+                                    let dl_ok: bool8 = blocks? |support|::is_regular_file(@dl_path[0u64..dl_len]) || blocks? download_to_file(
+                                        curl_exe,
+                                        @url_buf[0u64..u2],
+                                        @dl_path[0u64..dl_len]
+                                    );
+                                    let prep_ok: bool8 = dl_ok && blocks? |support|::ensure_dir_all(@src_dir[0u64..src_len]) && blocks? |support|::ensure_parent_dir(@out_bin[0u64..b_len]);
+                                    match prep_ok {
+                                        false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                                        true -> {
+                                            |console|::Console::write_line("[fetch] Building ugrep from GitHub source tarball...");
+                                            let tar_args: [@[u8]; 5] = [
+                                                "-xf",
+                                                @dl_path[0u64..dl_len],
+                                                "-C",
+                                                @src_dir[0u64..src_len],
+                                                "--strip-components=1"
+                                            ];
+                                            _ = blocks? |support|::run_inherited(tar_exe, @tar_args[..], ".");
+                                            let build_cmd: @[u8] = "./configure --disable-mmap --disable-pcre2 --disable-boost-regex --disable-zlib --disable-bzlib --disable-lzma --disable-lz4 --disable-zstd --disable-brotli --disable-bzip3 >/dev/null 2>&1 && make -j4 >/dev/null 2>&1";
+                                            let sh_args: [@[u8]; 2] = ["-c", build_cmd];
+                                            _ = blocks? |support|::run_inherited(sh_exe, @sh_args[..], @src_dir[0u64..src_len]);
+                                            mutable built_bin: [u8; 512];
+                                            let built_len: u64 = |support|::join_path(@src_dir[0u64..src_len], "src/ugrep", @mutable built_bin[..]);
+                                            match built_len > 0u64 && blocks? |support|::is_regular_file(@built_bin[0u64..built_len]) {
+                                                false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 },
+                                                true -> {
+                                                    let cp_cmd: @[u8] = "cp \"$1\" \"$2\" && chmod +x \"$2\"";
+                                                    let cp_args: [@[u8]; 5] = [
+                                                        "-c",
+                                                        cp_cmd,
+                                                        "sh",
+                                                        @built_bin[0u64..built_len],
+                                                        @out_bin[0u64..b_len]
+                                                    ];
+                                                    _ = blocks? |support|::run_inherited(sh_exe, @cp_args[..], ".");
+                                                    match blocks? |support|::is_regular_file(@out_bin[0u64..b_len]) {
+                                                        true -> {
+                                                            blocks? write_cached_meta(
+                                                                cache_dir,
+                                                                "bin/ugrep_path.txt",
+                                                                "bin/ugrep_ver.txt",
+                                                                @out_bin[0u64..b_len],
+                                                                ver
+                                                            );
+                                                            FetchOutcome { ready: true, path_len: b_len, version_len: vlen }
+                                                        },
+                                                        false -> FetchOutcome { ready: false, path_len: 0u64, version_len: 0u64 }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            result
+        }
+    };
+    outcome
+}
+
 public data CorpusOutcome [copy] {
     ready: bool8;
     tree_len: u64;
