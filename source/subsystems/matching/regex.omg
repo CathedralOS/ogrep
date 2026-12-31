@@ -5828,17 +5828,18 @@ machine dfa_is_match(
     }
 }
 
-public machine is_match_line_prepared(
+public machine is_match_line_prepared_ascii(
     program: @RegexProgram,
     scratch: @mutable RegexScratch,
     line: @[u8],
-    dfa_ok: bool8
+    dfa_ok: bool8,
+    known_ascii: bool8
 ) -> bool8
     terminates?
 {
     let matched: bool8 = match {
         dfa_ok && scratch.dfa.bits.accept != 0 -> {
-            match scratch.dfa.uses_unicode && !|unicode|::is_pure_ascii(line) {
+            match !known_ascii && scratch.dfa.uses_unicode && !|unicode|::is_pure_ascii(line) {
                 true -> vm_is_match(program, scratch, line),
                 false -> shift_or_match(@scratch.dfa.bits, line, 0, scratch.dfa.bits.initial, scratch.dfa.bits.no_loop, scratch.dfa.bits.accept)
             }
@@ -5854,6 +5855,17 @@ public machine is_match_line_prepared(
         _ -> vm_is_match(program, scratch, line)
     };
     matched
+}
+
+public machine is_match_line_prepared(
+    program: @RegexProgram,
+    scratch: @mutable RegexScratch,
+    line: @[u8],
+    dfa_ok: bool8
+) -> bool8
+    terminates?
+{
+    is_match_line_prepared_ascii(program, scratch, line, dfa_ok, false)
 }
 
 machine skip_repeated(

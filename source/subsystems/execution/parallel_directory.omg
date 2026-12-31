@@ -222,6 +222,7 @@ public data ParallelShared<'filters> {
     allow_relative_reads: bool8; // True when !list_files && !has_glob_or_type_filters; enables openat/NtOpenFile.
     filters: FilterReferences<'filters>;
     root_rules: RootIgnoreRules<'filters>;
+    root_in_git_repo: bool8; // True when root or an ancestor contains a .git marker (enables .gitignore).
     matcher_kind: u64; // One of MATCHER_* constants above.
     case_insensitive: bool8;
     delim: u8; // 0x0A ('\n') or 0x00 for --null-data.
@@ -3107,7 +3108,7 @@ machine scan_prefiltered_scalar(
     }
 }
 
-machine search_buffer_lines(
+machine search_buffer_lines<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
     content: @[u8],
     path: @[u8],
     shared: @ParallelShared,
@@ -3115,6 +3116,7 @@ machine search_buffer_lines(
     writer: @mutable |output|::OutputWriter,
     out_buf: @mutable [u8]
 )
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
     terminates?
     reaches |proc_auth|::StandardOutput
 {
@@ -3126,7 +3128,17 @@ machine search_buffer_lines(
         matched_any: false
     };
     let delim: u8 = delimiter_byte(shared.config.null_delimited);
-    scan_line(content, path, shared, @mutable local.scratch, delim, 0u64, 1u64, writer, out_buf, @mutable state);
+    let dfa_ok: bool8 = local.dfa_ok;
+    let fast_regex_bool: bool8 = dfa_ok && shared.matcher_kind == MATCHER_REGEX_DIRECT && !shared.need_span;
+    let file_is_ascii: bool8 = match fast_regex_bool && shared.program.uses_unicode {
+        true ->
+            match NEEDS_AVX2 {
+                true -> |unicode|::is_pure_ascii_avx2(content),
+                false -> |unicode|::is_pure_ascii(content)
+            },
+        false -> false
+    };
+    scan_line(content, path, shared, @mutable local.scratch, delim, dfa_ok, fast_regex_bool, file_is_ascii, 0u64, 1u64, writer, out_buf, @mutable state);
     finalize_file(path, shared, writer, out_buf, @state, local);
 
     machine scan_line(
@@ -3135,12 +3147,16 @@ machine search_buffer_lines(
         shared: @ParallelShared,
         scratch: @mutable |regex|::RegexScratch,
         delim: u8,
+        dfa_ok: bool8,
+        fast_regex_bool: bool8,
+        file_is_ascii: bool8,
         line_start: u64,
         line_num: u64,
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable FileState
     )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
         terminates?
         reaches |proc_auth|::StandardOutput
     {
@@ -3152,7 +3168,11 @@ machine search_buffer_lines(
         match stop_early || line_start >= content.length {
             true -> {},
             false -> {
-                let line_end: u64 = match |literal|::find_byte(content, delim, line_start) {
+                let delim_found: |types|::FindOffsetResult = match NEEDS_AVX2 {
+                    true -> |literal|::find_byte_avx2(content, delim, line_start),
+                    false -> |literal|::find_byte(content, delim, line_start)
+                };
+                let line_end: u64 = match delim_found {
                     |types|::FindOffsetResult::Found { offset } -> offset,
                     |types|::FindOffsetResult::NotFound -> content.length
                 };
@@ -3160,7 +3180,18 @@ machine search_buffer_lines(
                     true -> line_end + 1u64,
                     false -> content.length
                 };
-                let hit: LineHit = find_line_hit(content, line_start, line_end, line_start, shared, scratch, false);
+                let hit: LineHit = match fast_regex_bool && line_start <= line_end && line_end <= content.length {
+                    true -> {
+                        let line_slice: @[u8] = strip_trailing_cr(@content[line_start..line_end], shared.config.null_delimited);
+                        let matched: bool8 = |regex|::is_match_line_prepared_ascii(@shared.program, scratch, line_slice, dfa_ok, file_is_ascii);
+                        LineHit {
+                            matched: matched,
+                            match_start: line_start,
+                            match_end: line_start
+                        }
+                    },
+                    false -> find_line_hit(content, line_start, line_end, line_start, shared, scratch, dfa_ok)
+                };
                 let selected: bool8 = match shared.config.invert_match {
                     true -> !hit.matched,
                     false -> hit.matched
@@ -3182,7 +3213,312 @@ machine search_buffer_lines(
             }
         };
         transition should_continue {
-            true -> scan_line(content, path, shared, scratch, delim, next_line_start, next_line_num, writer, out_buf, state),
+            true ->
+                scan_line(content, path, shared, scratch, delim, dfa_ok, fast_regex_bool, file_is_ascii, next_line_start, next_line_num, writer, out_buf, state),
+            false -> {}
+        }
+    }
+}
+
+machine buffer_has_prefilter_hit<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    shared: @ParallelShared
+) -> bool8
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let has_hit: bool8 = match shared.is_teddy {
+        true ->
+            match NEEDS_AVX2 {
+                true -> |teddy|::find_teddy_avx2(content, 0u64, @shared.teddy_searcher).found,
+                false -> |teddy|::find_teddy(content, 0u64, @shared.teddy_searcher).found
+            },
+        false -> {
+            let needle_len: u64 = min_u64(shared.literal_len, 256u64);
+            let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
+            let found: |types|::FindOffsetResult = match NEEDS_AVX2 {
+                true -> |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher),
+                false -> |literal|::find_literal_precomputed_ref(content, needle, 0u64, @shared.literal_searcher)
+            };
+            found in |types|::FindOffsetResult::Found
+        }
+    };
+    has_hit
+}
+
+machine search_buffer_context<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    path: @[u8],
+    shared: @ParallelShared,
+    local: @mutable WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    mutable state: FileState = FileState {
+        lines_matched: 0u64,
+        matches_found: 0u64,
+        last_printed_line: 0u64,
+        printed_any: false,
+        matched_any: false
+    };
+    let delim: u8 = delimiter_byte(shared.config.null_delimited);
+    let dfa_ok: bool8 = local.dfa_ok;
+    let before_cap: u64 = min_u64(shared.config.context_before, 64u64);
+    let after_cap: u64 = shared.config.context_after;
+    mutable ring_starts: [u64; 64];
+    mutable ring_ends: [u64; 64];
+    mutable ring_nums: [u64; 64];
+    scan_context_line(
+        content,
+        path,
+        shared,
+        @mutable local.scratch,
+        delim,
+        dfa_ok,
+        before_cap,
+        after_cap,
+        @mutable ring_starts,
+        @mutable ring_ends,
+        @mutable ring_nums,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+        writer,
+        out_buf,
+        @mutable state
+    );
+    finalize_file(path, shared, writer, out_buf, @state, local);
+
+    machine emit_context_record(
+        content: @[u8],
+        path: @[u8],
+        line_num: u64,
+        line_start: u64,
+        line_end: u64,
+        shared: @ParallelShared,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable FileState
+    )
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        match line_start <= line_end && line_end <= content.length {
+            true -> {
+                let locked: bool8 = begin_record(shared, writer, out_buf, line_end - line_start);
+                _ = |output|::format_context_line(writer, out_buf, path, line_num, @content[line_start..line_end]);
+                end_record(shared, writer, out_buf, locked);
+                state.last_printed_line = line_num;
+                state.printed_any = true;
+            },
+            false -> {}
+        };
+    }
+
+    machine flush_before_ring(
+        content: @[u8],
+        path: @[u8],
+        shared: @ParallelShared,
+        ring_starts: @[u64; 64],
+        ring_ends: @[u64; 64],
+        ring_nums: @[u64; 64],
+        before_cap: u64,
+        ring_head: u64,
+        ring_count: u64,
+        step_index: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable FileState
+    )
+        requires before_cap > 0u64 && before_cap <= 64u64 && ring_count <= before_cap && step_index <= ring_count
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        match step_index == ring_count {
+            true -> {},
+            false -> {
+                let slot: u64 = (ring_head +| step_index) % before_cap;
+                let r_num: u64 = ring_nums[slot];
+                match r_num > state.last_printed_line {
+                    true -> {
+                        emit_context_record(content, path, r_num, ring_starts[slot], ring_ends[slot], shared, writer, out_buf, state);
+                    },
+                    false -> {}
+                };
+                flush_before_ring(
+                    content,
+                    path,
+                    shared,
+                    ring_starts,
+                    ring_ends,
+                    ring_nums,
+                    before_cap,
+                    ring_head,
+                    ring_count,
+                    step_index + 1u64,
+                    writer,
+                    out_buf,
+                    state
+                )
+            }
+        };
+    }
+
+    machine scan_context_line(
+        content: @[u8],
+        path: @[u8],
+        shared: @ParallelShared,
+        scratch: @mutable |regex|::RegexScratch,
+        delim: u8,
+        dfa_ok: bool8,
+        before_cap: u64,
+        after_cap: u64,
+        ring_starts: @mutable [u64; 64],
+        ring_ends: @mutable [u64; 64],
+        ring_nums: @mutable [u64; 64],
+        ring_head: u64,
+        ring_count: u64,
+        after_remaining: u64,
+        line_start: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable FileState
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires before_cap <= 64u64 && ring_count <= before_cap && ring_head < 64u64
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_line_start: u64 = line_start;
+        mutable next_line_num: u64 = line_num;
+        mutable next_ring_head: u64 = ring_head;
+        mutable next_ring_count: u64 = ring_count;
+        mutable next_after: u64 = after_remaining;
+        match line_start >= content.length {
+            true -> {},
+            false -> {
+                let delim_found: |types|::FindOffsetResult = match NEEDS_AVX2 {
+                    true -> |literal|::find_byte_avx2(content, delim, line_start),
+                    false -> |literal|::find_byte(content, delim, line_start)
+                };
+                let line_end: u64 = match delim_found {
+                    |types|::FindOffsetResult::Found { offset } -> offset,
+                    |types|::FindOffsetResult::NotFound -> content.length
+                };
+                let next_start: u64 = match line_end < content.length {
+                    true -> line_end + 1u64,
+                    false -> content.length
+                };
+                let hit: LineHit = find_line_hit(content, line_start, line_end, line_start, shared, scratch, dfa_ok);
+                match hit.matched {
+                    true -> {
+                        let first_line: u64 = match before_cap > 0u64 && ring_count > 0u64 {
+                            true -> ring_nums[ring_head],
+                            false -> line_num
+                        };
+                        match state.printed_any && state.last_printed_line > 0u64 && first_line > state.last_printed_line +| 1u64 {
+                            true -> {
+                                let sep_locked: bool8 = begin_record(shared, writer, out_buf, 3u64);
+                                _ = |output|::format_context_separator(writer, out_buf);
+                                end_record(shared, writer, out_buf, sep_locked);
+                            },
+                            false -> {}
+                        };
+                        match before_cap > 0u64 && ring_count > 0u64 {
+                            true -> {
+                                flush_before_ring(
+                                    content,
+                                    path,
+                                    shared,
+                                    ring_starts,
+                                    ring_ends,
+                                    ring_nums,
+                                    before_cap,
+                                    ring_head,
+                                    ring_count,
+                                    0u64,
+                                    writer,
+                                    out_buf,
+                                    state
+                                );
+                            },
+                            false -> {}
+                        };
+                        next_ring_head = 0u64;
+                        next_ring_count = 0u64;
+                        emit_match(content, path, line_num, line_start, line_end, hit.match_start, hit.match_end, shared, scratch, writer, out_buf, state);
+                        next_after = after_cap;
+                    },
+                    false ->
+                        match after_remaining > 0u64 {
+                            true -> {
+                                emit_context_record(content, path, line_num, line_start, line_end, shared, writer, out_buf, state);
+                                next_after = after_remaining - 1u64;
+                            },
+                            false ->
+                                match before_cap > 0u64 {
+                                    true -> {
+                                        match ring_count < before_cap {
+                                            true -> {
+                                                let write_slot: u64 = (ring_head +| ring_count) % before_cap;
+                                                ring_starts[write_slot] = line_start;
+                                                ring_ends[write_slot] = line_end;
+                                                ring_nums[write_slot] = line_num;
+                                                next_ring_count = ring_count + 1u64;
+                                            },
+                                            false -> {
+                                                ring_starts[ring_head] = line_start;
+                                                ring_ends[ring_head] = line_end;
+                                                ring_nums[ring_head] = line_num;
+                                                next_ring_head = (ring_head + 1u64) % before_cap;
+                                            }
+                                        };
+                                    },
+                                    false -> {}
+                                }
+                        }
+                };
+                match next_start > line_start {
+                    true -> {
+                        next_line_start = next_start;
+                        next_line_num = line_num +| 1u64;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue && next_ring_count <= before_cap && next_ring_head < 64u64 {
+            true ->
+                scan_context_line(
+                    content,
+                    path,
+                    shared,
+                    scratch,
+                    delim,
+                    dfa_ok,
+                    before_cap,
+                    after_cap,
+                    ring_starts,
+                    ring_ends,
+                    ring_nums,
+                    next_ring_head,
+                    next_ring_count,
+                    next_after,
+                    next_line_start,
+                    next_line_num,
+                    writer,
+                    out_buf,
+                    state
+                ),
             false -> {}
         }
     }
@@ -3212,14 +3548,40 @@ machine search_worker_buffer<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8
             finalize_file(path, shared, writer, out_buf, @empty_state, local);
         },
         false -> {
-            match shared.can_prefilter {
-                true -> search_buffer_prefiltered::<Simd,
-                NEEDS_AVX2>(content, path, shared, local, writer, out_buf, false, 0u64), false -> {
-                    match is_binary(content, @shared.config) {
-                        true -> {},
-                        false -> search_buffer_lines(content, path, shared, local, writer, out_buf)
+            let has_context: bool8 = shared.config.context_before > 0u64 || shared.config.context_after > 0u64;
+            match has_context {
+                true -> {
+                    let maybe_matches: bool8 = !shared.can_prefilter || buffer_has_prefilter_hit::<Simd, NEEDS_AVX2>(content, shared);
+                    match maybe_matches {
+                        false -> {},
+                        true -> {
+                            let is_bin: bool8 = match NEEDS_AVX2 {
+                                true -> is_binary_avx2(content, @shared.config),
+                                false -> is_binary(content, @shared.config)
+                            };
+                            match is_bin {
+                                true -> {},
+                                false -> search_buffer_context::<Simd,
+                                NEEDS_AVX2>(content, path, shared, local, writer, out_buf)
+                            }
+                        }
                     }
-                }
+                },
+                false ->
+                    match shared.can_prefilter {
+                        true -> search_buffer_prefiltered::<Simd,
+                        NEEDS_AVX2>(content, path, shared, local, writer, out_buf, false, 0u64), false -> {
+                            let is_bin: bool8 = match NEEDS_AVX2 {
+                                true -> is_binary_avx2(content, @shared.config),
+                                false -> is_binary(content, @shared.config)
+                            };
+                            match is_bin {
+                                true -> {},
+                                false -> search_buffer_lines::<Simd,
+                                NEEDS_AVX2>(content, path, shared, local, writer, out_buf)
+                            }
+                        }
+                    }
             }
         }
     };
@@ -3325,6 +3687,10 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
 {
     local.dir_top = dir_storage.length;
     |walker|::truncate_to(@mutable local.rules, local.root_rule_count);
+    local.rules.git_repo_depth = match shared.root_in_git_repo {
+        true -> 1u64,
+        false -> 0u64
+    };
     local.shared_rule_scope = 0u64;
     local.shared_rule_count = local.root_rule_count;
     let rules_ready: bool8 = match start_rule_scope > 0u64 {
@@ -3365,7 +3731,8 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                     shared.worker_count > 1u64 -> publish_shared_rule_scope(shared, local),
                     _ -> 0u64
                 };
-                let can_share: bool8 = shared.worker_count > 1u64 && (local.rules.rule_count == local.root_rule_count || scope_to_use != 0u64);
+                let same_git_state: bool8 = shared.root_in_git_repo || local.rules.git_repo_depth == 0u64;
+                let can_share: bool8 = shared.worker_count > 1u64 && same_git_state && (local.rules.rule_count == local.root_rule_count || scope_to_use != 0u64);
                 match {
                     can_share && try_push_shared_dir(shared, path, depth, scope_to_use, local.slot_shift) -> {},
                     top > dir_storage.length || top < path.length || top - path.length < 8u64 || depth > 65535u64 || local.rules.rule_count > 256u64 || path.length > 4096u64 || scope_to_use > RULE_SCOPE_CAP -> {
@@ -3416,9 +3783,16 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                     true -> {
                         local.dir_top = offset +| path_len;
                         _ = |slices|::copy_bytes_range(dir_storage, @mutable private_dir_buf[..], offset, 0u64, path_len);
+                        match local.rules.git_repo_depth > 1u64 && local.rules.git_repo_depth > depth +| 1u64 {
+                            true -> {
+                                local.rules.git_repo_depth = 0u64;
+                            },
+                            false -> {}
+                        };
+                        let same_git_state: bool8 = shared.root_in_git_repo || local.rules.git_repo_depth == 0u64;
                         // :SharedDirQueue: spill excess private-stack directories back to the
                         // shared queue whenever slots open up so no worker hoards subtrees.
-                        let spilled: bool8 = shared.worker_count > 1u64 && local.dir_top < dir_storage.length && (saved_rules == local.root_rule_count
+                        let spilled: bool8 = shared.worker_count > 1u64 && same_git_state && local.dir_top < dir_storage.length && (saved_rules == local.root_rule_count
                             || saved_scope != 0u64) && shared.occupied_slots.load(NoOrdering) != 18446744073709551615u64 && try_push_shared_dir(
                             shared,
                             @private_dir_buf[0u64..path_len],
@@ -3560,7 +3934,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
     ) -> bool8
         blocks?
         terminates?
-        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
     {
         let rules_loaded: bool8 = match has_more || !local.rel_open.initialized {
             true -> {
@@ -3570,7 +3944,20 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
             false -> {
                 // Save positions plus one so record offset zero is representable.
                 mutable positions: [u64; 4];
-                find_rules(buffer, 0u64, filled, no_ignore_vcs, @mutable positions);
+                mutable found_git: bool8 = false;
+                find_rules(buffer, 0u64, filled, no_ignore_vcs, @mutable positions, @mutable found_git);
+                match found_git && !no_ignore_vcs && local.rules.git_repo_depth == 0u64 {
+                    true -> {
+                        local.rules.git_repo_depth = depth +| 1u64;
+                    },
+                    false -> {}
+                };
+                match no_ignore_vcs || local.rules.git_repo_depth == 0u64 {
+                    true -> {
+                        positions[1u64] = 0u64;
+                    },
+                    false -> {}
+                };
                 blocks? load_in_order(handle, buffer, filled, @positions, 1u64, depth, local, read_buf)
             }
         };
@@ -3581,18 +3968,30 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
             offset: u64,
             filled: u64,
             no_ignore_vcs: bool8,
-            positions: @mutable [u64; 4]
+            positions: @mutable [u64; 4],
+            found_git: @mutable bool8
         )
             terminates?
             reaches none
         {
             let raw: |fast_io|::FastBatchRawEntry = |fast_io|::inspect_batch_entry(buffer, offset, filled);
-            match raw.valid && (raw.is_file || raw.is_symlink || raw.needs_stat) && raw.first_unit == 46u16 {
+            match raw.valid && raw.first_unit == 46u16 {
                 true -> {
-                    let rank: u64 = |fast_io|::batch_ignore_name(buffer, raw);
-                    match rank > 0u64 && rank < 4u64 && (rank != 1u64 || !no_ignore_vcs) {
+                    match !no_ignore_vcs && |fast_io|::batch_is_git_marker(buffer, raw) {
                         true -> {
-                            positions[rank] = offset +| 1u64;
+                            $found_git = true;
+                        },
+                        false -> {}
+                    };
+                    match raw.is_file || raw.is_symlink || raw.needs_stat {
+                        true -> {
+                            let rank: u64 = |fast_io|::batch_ignore_name(buffer, raw);
+                            match rank > 0u64 && rank < 4u64 && (rank != 1u64 || !no_ignore_vcs) {
+                                true -> {
+                                    positions[rank] = offset +| 1u64;
+                                },
+                                false -> {}
+                            };
                         },
                         false -> {}
                     };
@@ -3600,7 +3999,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                 false -> {}
             };
             transition raw.next_offset > offset && raw.next_offset < filled {
-                true -> find_rules(buffer, raw.next_offset, filled, no_ignore_vcs, positions),
+                true -> find_rules(buffer, raw.next_offset, filled, no_ignore_vcs, positions, found_git),
                 false -> {}
             }
         }
@@ -4571,7 +4970,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                                             out_buf
                                         ),
                                     count >= read_buf.length -> blocks? search_worker_file::<Simd,
-                                    NEEDS_AVX2>(@path_scratch.child_path[0u64..length], shared, local, read_buf, writer, out_buf), can_prefilter ->
+                                    NEEDS_AVX2>(@path_scratch.child_path[0u64..length], shared, local, read_buf, writer, out_buf), can_prefilter && shared.config.context_before == 0u64 && shared.config.context_after == 0u64 ->
                                         search_buffer_prefiltered::<Simd,
                                     NEEDS_AVX2>(@read_buf[0u64..count], @path_scratch.child_path[0u64..length], shared, local, writer, out_buf, true, offset), _ ->
                                         search_worker_buffer::<Simd,
@@ -5311,28 +5710,27 @@ public machine run_parallel_directory(
     terminates?
     reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
-    let outcome: ParallelOutcome = match config.follow_symlinks || config.sort_paths || config.context_before > 0u64 || config.context_after > 0u64
-            || pattern.length > 256u64 || literal_bytes.length > 64u64 || root.length > 4096u64 {
+    let has_context: bool8 = config.context_before > 0u64 || config.context_after > 0u64;
+    let unsupported_context: bool8 = has_context && (config.context_before > 64u64 || config.invert_match || config.quiet || config.has_max_matches
+        || !(config.output_mode in |types|::OutputMode::Lines));
+    let outcome: ParallelOutcome = match config.follow_symlinks || config.sort_paths || unsupported_context || pattern.length > 256u64 || literal_bytes.length > 64u64
+            || root.length > 4096u64 {
         true -> ParallelOutcome { had_match: false, had_error: false, seeded: false },
         false -> {
             // Load once before dispatch. A root .gitignore should not force
             // the entire tree onto one worker while the others spin.
             mutable root_rules: |walker|::IgnoreSet;
             let skip_ignore: bool8 = config.no_ignore || (config.has_max_depth && config.max_depth == 0u64);
-            let global_loaded: |types|::SearchError = match skip_ignore {
+            let loaded: |types|::SearchError = match skip_ignore {
                 true -> |types|::SearchError::None,
-                false -> blocks? |walker|::load_global_gitignore(@mutable root_rules, config.no_ignore_vcs)
-            };
-            let loaded: |types|::SearchError = match {
-                !(global_loaded in |types|::SearchError::None) -> global_loaded,
-                skip_ignore -> |types|::SearchError::None,
-                _ -> blocks? |walker|::load_root_rules(root, @mutable root_rules, config.no_ignore_vcs)
+                false -> blocks? |walker|::load_root_rules(root, @mutable root_rules, config.no_ignore_vcs)
             };
             mutable shared: ParallelShared;
             shared.root_rules = match root_rules.rule_count > 0u64 {
                 true -> RootIgnoreRules::Loaded { rules: @root_rules },
                 false -> RootIgnoreRules::Empty
             };
+            shared.root_in_git_repo = root_rules.git_repo_depth > 0u64;
             shared.config = $config;
             let has_glob_or_type_filters: bool8 = glob_filters.rule_count != 0u64 || type_filters.include_count != 0u64 || type_filters.exclude_count != 0u64;
             shared.has_glob_or_type_filters = has_glob_or_type_filters;
@@ -5368,7 +5766,8 @@ public machine run_parallel_directory(
                 && !(config.output_mode in |types|::OutputMode::ListNonMatchingFiles);
             shared.can_prefilter = can_prefilter;
             let needle_has_delim: bool8 = |literal|::find_byte(@shared.literal_bytes[0u64..min_u64(shared.literal_len, 256u64)], delim, 0u64) in |types|::FindOffsetResult::Found;
-            shared.can_stream_large_base = can_prefilter && !config.multiline && !(config.output_mode in |types|::OutputMode::CountMatches) && !needle_has_delim;
+            shared.can_stream_large_base = can_prefilter && !has_context && !config.multiline && !(config.output_mode in |types|::OutputMode::CountMatches)
+                && !needle_has_delim;
             shared.need_span = use_color || (config.output_mode in |types|::OutputMode::OnlyMatches) || (config.output_mode in |types|::OutputMode::CountMatches);
             copy_regex_program(@mutable shared.program, program);
             shared.show_filename = show_filename;
