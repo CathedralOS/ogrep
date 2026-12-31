@@ -107,7 +107,7 @@ const NUMBERED_FLUSH_BYTES: u64 = 0x0001_0000u64; // Scratch format window borro
 const CHUNK_SLICE_TARGET: u64 = 0x0080_0000u64; // 8 MiB target slice size (up to 64 slices total).
 const NUMBERED_HEADER_BYTES: u64 = 0x10u64; // Binary header (relative_line, length); color adds 16 B highlight span.
 const CHUNK_BINARY_CHECK_BYTES: u64 = 0x2000u64;
-const CHUNK_ALIGN_PROBE_BYTES: u64 = 0x1000u64;
+const CHUNK_ALIGN_PROBE_BYTES: u64 = 0x0001_0000u64; // 64 KiB alignment probe (matches probe_buf).
 const OUTPUT_BLOCK_BYTES: u64 = 0x1000u64; // One OS page per OutputBlock (512 AtomicU64 words).
 const OUTPUT_BLOCK_WORDS: u64 = 0x0200u64;
 const MAX_OUTPUT_BLOCKS: u64 = 0x4000u64; // 64 MiB hard ceiling (large-file pool allocates at most 16 MiB).
@@ -1514,9 +1514,14 @@ machine run_chunk_worker(
                                                     state
                                                 ),
                                             _ -> {
-                                                let content: @[u8] = @read_buf[begin..filled];
-                                                let cut: u64 = match |literal|::find_byte_reverse_avx2(content, delim, content.length) {
-                                                    |types|::FindOffsetResult::Found { offset } -> begin +| offset +| 1u64,
+                                                // Bytes in read_buf[begin..read_start] were carried over with no delimiter.
+                                                let scan_start: u64 = match read_start >= begin && read_start <= filled {
+                                                    true -> read_start,
+                                                    false -> begin
+                                                };
+                                                let fresh: @[u8] = @read_buf[scan_start..filled];
+                                                let cut: u64 = match |literal|::find_byte_reverse_avx2(fresh, delim, fresh.length) {
+                                                    |types|::FindOffsetResult::Found { offset } -> scan_start +| offset +| 1u64,
                                                     |types|::FindOffsetResult::NotFound -> begin
                                                 };
                                                 match begin <= cut && cut <= filled {

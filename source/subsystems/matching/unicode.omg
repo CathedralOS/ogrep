@@ -506,6 +506,221 @@ machine equal_utf8_fold(
     }
 }
 
+// Encode a valid Unicode scalar value into `out_buf[offset..]`, returning bytes written (1..=4, or 0 on overflow).
+public machine encode_utf8(
+    codepoint: u32,
+    out_buf: @mutable [u8],
+    offset: u64
+) -> u64
+    requires offset <= out_buf.length
+    ensures result <= 4u64
+    reaches none
+{
+    let remaining: u64 = out_buf.length - offset;
+    let written: u64 = match {
+        codepoint < 0x80u32 && remaining >= 1u64 -> {
+            out_buf[offset] = codepoint as u8;
+            1u64
+        },
+        codepoint >= 0x80u32 && codepoint < 0x0800u32 && remaining >= 2u64 -> {
+            out_buf[offset] = (0xC0u32 | (codepoint >> 6u32)) as u8;
+            out_buf[offset + 1u64] = (0x80u32 | (codepoint & 0x3Fu32)) as u8;
+            2u64
+        },
+        codepoint >= 0x0800u32 && codepoint < 0x0001_0000u32 && remaining >= 3u64 -> {
+            out_buf[offset] = (0xE0u32 | (codepoint >> 12u32)) as u8;
+            out_buf[offset + 1u64] = (0x80u32 | ((codepoint >> 6u32) & 0x3Fu32)) as u8;
+            out_buf[offset + 2u64] = (0x80u32 | (codepoint & 0x3Fu32)) as u8;
+            3u64
+        },
+        codepoint >= 0x0001_0000u32 && codepoint <= 0x0010_FFFFu32 && remaining >= 4u64 -> {
+            out_buf[offset] = (0xF0u32 | (codepoint >> 18u32)) as u8;
+            out_buf[offset + 1u64] = (0x80u32 | ((codepoint >> 12u32) & 0x3Fu32)) as u8;
+            out_buf[offset + 2u64] = (0x80u32 | ((codepoint >> 6u32) & 0x3Fu32)) as u8;
+            out_buf[offset + 3u64] = (0x80u32 | (codepoint & 0x3Fu32)) as u8;
+            4u64
+        },
+        _ -> 0u64
+    };
+    written
+}
+
+// Return all simple-case-fold equivalent codepoints for `codepoint` into `out_cps` (1..=4 entries).
+// Exact inverse of `unicode_fold_simple`: every codepoint `c` with `unicode_fold_simple(c) == unicode_fold_simple(codepoint)`
+// is emitted so prefilters built from this equivalence class never produce false negatives.
+public machine unicode_fold_equivalents(
+    codepoint: u32,
+    out_cps: @mutable [u32; 4]
+) -> u64
+    ensures result >= 1u64 && result <= 4u64
+    reaches none
+{
+    let folded: u32 = unicode_fold_simple(codepoint);
+    out_cps[0u64] = folded;
+    mutable count: u64 = 1u64;
+
+    match {
+        // ASCII a..z (handle k/K/Kelvin and s/S/long-s multi-way folds explicitly).
+        folded == 107u32 -> {
+            out_cps[1u64] = 75u32;
+            out_cps[2u64] = 0x212Au32;
+            count = 3u64;
+        },
+        folded == 115u32 -> {
+            out_cps[1u64] = 83u32;
+            out_cps[2u64] = 0x017Fu32;
+            count = 3u64;
+        },
+        folded >= 97u32 && folded <= 122u32 -> {
+            out_cps[1u64] = folded - 32u32;
+            count = 2u64;
+        },
+        // Latin-1 Supplement (0x00E0..0x00FE) + special folds.
+        folded == 0x00DFu32 -> {
+            out_cps[1u64] = 0x1E9Eu32;
+            count = 2u64;
+        },
+        folded == 0x00E5u32 -> {
+            out_cps[1u64] = 0x00C5u32;
+            out_cps[2u64] = 0x212Bu32;
+            count = 3u64;
+        },
+        folded == 0x00FFu32 -> {
+            out_cps[1u64] = 0x0178u32;
+            count = 2u64;
+        },
+        (folded >= 0x00E0u32 && folded <= 0x00F6u32) || (folded >= 0x00F8u32 && folded <= 0x00FEu32) -> {
+            out_cps[1u64] = folded - 32u32;
+            count = 2u64;
+        },
+        // Latin Extended-A (0x0100..0x017F) alternating pairs.
+        (folded >= 0x0101u32 && folded <= 0x0130u32 && (folded & 1u32) == 1u32) || (folded >= 0x0133u32 && folded <= 0x0138u32 && (folded & 1u32) == 1u32) || (folded >= 0x013Au32 && folded <= 0x0149u32 && (folded & 1u32) == 0u32) || (folded >= 0x014Bu32 && folded <= 0x0178u32 && (folded & 1u32) == 1u32) || (folded >= 0x017Au32 && folded <= 0x017Fu32 && (folded & 1u32) == 0u32) -> {
+            out_cps[1u64] = folded - 1u32;
+            count = 2u64;
+        },
+        // Cyrillic basic + extended (0x0400..0x052F).
+        folded >= 0x0430u32 && folded <= 0x044Fu32 -> {
+            out_cps[1u64] = folded - 32u32;
+            count = 2u64;
+        },
+        folded >= 0x0450u32 && folded <= 0x045Fu32 -> {
+            out_cps[1u64] = folded - 80u32;
+            count = 2u64;
+        },
+        folded == 0x04CFu32 -> {
+            out_cps[1u64] = 0x04C0u32;
+            count = 2u64;
+        },
+        (folded >= 0x0461u32 && folded <= 0x0482u32 && (folded & 1u32) == 1u32) || (folded >= 0x048Bu32 && folded <= 0x04C0u32 && (folded & 1u32) == 1u32) || (folded >= 0x04C2u32 && folded <= 0x04CFu32 && (folded & 1u32) == 0u32) || (folded >= 0x04D1u32 && folded <= 0x0530u32 && (folded & 1u32) == 1u32) -> {
+            out_cps[1u64] = folded - 1u32;
+            count = 2u64;
+        },
+        // Greek (0x0370..0x03FF) including multi-way folds (beta, epsilon, theta, kappa, mu, pi, rho, sigma, phi, omega).
+        folded == 0x03B2u32 -> {
+            out_cps[1u64] = 0x0392u32;
+            out_cps[2u64] = 0x03D0u32;
+            count = 3u64;
+        },
+        folded == 0x03B5u32 -> {
+            out_cps[1u64] = 0x0395u32;
+            out_cps[2u64] = 0x03F5u32;
+            count = 3u64;
+        },
+        folded == 0x03B8u32 -> {
+            out_cps[1u64] = 0x0398u32;
+            out_cps[2u64] = 0x03D1u32;
+            out_cps[3u64] = 0x03F4u32;
+            count = 4u64;
+        },
+        folded == 0x03BAu32 -> {
+            out_cps[1u64] = 0x039Au32;
+            out_cps[2u64] = 0x03F0u32;
+            count = 3u64;
+        },
+        folded == 0x03BCu32 -> {
+            out_cps[1u64] = 0x039Cu32;
+            out_cps[2u64] = 0x00B5u32;
+            count = 3u64;
+        },
+        folded == 0x03C0u32 -> {
+            out_cps[1u64] = 0x03A0u32;
+            out_cps[2u64] = 0x03D6u32;
+            count = 3u64;
+        },
+        folded == 0x03C1u32 -> {
+            out_cps[1u64] = 0x03A1u32;
+            out_cps[2u64] = 0x03F1u32;
+            count = 3u64;
+        },
+        folded == 0x03C3u32 -> {
+            out_cps[1u64] = 0x03A3u32;
+            out_cps[2u64] = 0x03C2u32;
+            count = 3u64;
+        },
+        folded == 0x03C6u32 -> {
+            out_cps[1u64] = 0x03A6u32;
+            out_cps[2u64] = 0x03D5u32;
+            count = 3u64;
+        },
+        folded == 0x03C9u32 -> {
+            out_cps[1u64] = 0x03A9u32;
+            out_cps[2u64] = 0x2126u32;
+            count = 3u64;
+        },
+        (folded >= 0x03B1u32 && folded <= 0x03C1u32) || (folded >= 0x03C4u32 && folded <= 0x03CBu32) -> {
+            out_cps[1u64] = folded - 32u32;
+            count = 2u64;
+        },
+        folded == 0x03ACu32 -> {
+            out_cps[1u64] = 0x0386u32;
+            count = 2u64;
+        },
+        folded >= 0x03ADu32 && folded <= 0x03AFu32 -> {
+            out_cps[1u64] = folded - 37u32;
+            count = 2u64;
+        },
+        folded == 0x03CCu32 -> {
+            out_cps[1u64] = 0x038Cu32;
+            count = 2u64;
+        },
+        folded >= 0x03CDu32 && folded <= 0x03CEu32 -> {
+            out_cps[1u64] = folded - 63u32;
+            count = 2u64;
+        },
+        folded == 0x03F2u32 -> {
+            out_cps[1u64] = 0x03F9u32;
+            count = 2u64;
+        },
+        folded == 0x03F3u32 -> {
+            out_cps[1u64] = 0x037Fu32;
+            count = 2u64;
+        },
+        folded == 0x03D7u32 -> {
+            out_cps[1u64] = 0x03CFu32;
+            count = 2u64;
+        },
+        folded >= 0x037Bu32 && folded <= 0x037Du32 -> {
+            out_cps[1u64] = folded + 130u32;
+            count = 2u64;
+        },
+        (folded >= 0x0371u32 && folded <= 0x0374u32 && (folded & 1u32) == 1u32) || folded == 0x0377u32 || (folded >= 0x03D9u32 && folded <= 0x03F0u32 && (folded & 1u32) == 1u32) || folded == 0x03F8u32 || folded == 0x03FBu32 -> {
+            out_cps[1u64] = folded - 1u32;
+            count = 2u64;
+        },
+        // Armenian (0x0561..0x0586) & Fullwidth Latin (0xFF41..0xFF5A).
+        folded >= 0x0561u32 && folded <= 0x0586u32 -> {
+            out_cps[1u64] = folded - 48u32;
+            count = 2u64;
+        },
+        folded >= 0xFF41u32 && folded <= 0xFF5Au32 -> {
+            out_cps[1u64] = folded - 32u32;
+            count = 2u64;
+        },
+        _ -> {}
+    };
+    count
+}
+
 public machine bytes_equal_unicode_fold(
     left: @[u8],
     right: @[u8]

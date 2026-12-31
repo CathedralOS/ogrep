@@ -359,12 +359,18 @@ machine find_separator(
     }
 }
 
+public data IgnoreDecision [copy] {
+    case None;
+    case Ignored;
+    case Whitelisted;
+}
+
 public data IgnoreRule [copy] {
     // Pattern slice inside `IgnoreSet.patterns`.
     offset: u64; // Start byte in `IgnoreSet.patterns`.
     length: u64; // Pattern byte length; `offset + length <= 32768`.
 
-    // Packed 1-byte rule flags and literal pre-filters (all 7 bytes pack into one 8-byte word).
+    // Packed 1-byte rule flags and literal pre-filters (all 8 bytes pack into one 8-byte word).
     negated: bool8; // Leading `!`: reverses match polarity when hit during backward scan.
     dir_only: bool8; // Trailing `/`: matches directories only.
     anchored: bool8; // Leading `/` or internal `/`: matches scoped relative path instead of `basename`.
@@ -372,6 +378,7 @@ public data IgnoreRule [copy] {
     first_literal: u8; // Leading literal byte for unanchored rules (0 if wildcard/anchored); filters `vmlinux*` / `.*`.
     has_unindexed_file_rule: bool8; // Cumulative over `[0..=slot]`: true once any positive file rule has both literals == 0.
     has_anchored_rule: bool8; // Cumulative over `[0..=slot]`: true once any active rule is anchored.
+    has_negated_rule: bool8; // Cumulative over `[0..=slot]`: true once any active rule is a `!` whitelist negation.
 
     // Directory scope and cumulative bitset summaries (restored in O(1) on `truncate_to`).
     depth: u64; // DFS directory depth that owns this rule; strips `depth` path components from `rel_path`.
@@ -476,6 +483,15 @@ public machine has_anchored_rules(
     count > 0 && (count > 256 || rules.rules[count - 1].has_anchored_rule)
 }
 
+public machine has_negated_rules(
+    rules: @IgnoreSet
+) -> bool8
+    reaches none
+{
+    let count: u64 = rules.rule_count;
+    count > 0 && (count > 256 || rules.rules[count - 1].has_negated_rule)
+}
+
 // Save rule_count on descent. Popping also releases the suffix of the arena.
 public machine truncate_to(
     rules: @mutable IgnoreSet,
@@ -527,6 +543,10 @@ public machine push_rule(
                 true -> false,
                 false -> rules.rules[slot - 1].has_anchored_rule
             };
+            let inherited_negated: bool8 = match slot == 0 {
+                true -> false,
+                false -> rules.rules[slot - 1].has_negated_rule
+            };
             let last_literal: u8 = last_literal_byte(pattern);
             let first_literal: u8 = first_literal_byte(pattern, anchored);
             let endings: u64 = match dir_only || negated || last_literal == 0 {
@@ -539,6 +559,7 @@ public machine push_rule(
             };
             let has_unindexed: bool8 = inherited_unindexed || (!dir_only && !negated && last_literal == 0 && first_literal == 0);
             let has_anchored: bool8 = inherited_anchored || anchored;
+            let has_negated: bool8 = inherited_negated || negated;
             _ = |slices|::copy_bytes_range(pattern, @mutable rules.patterns[..], 0, offset, pattern.length);
             rules.rules[slot] = IgnoreRule {
                 offset: offset,
@@ -551,6 +572,7 @@ public machine push_rule(
                 first_literal: first_literal,
                 has_unindexed_file_rule: has_unindexed,
                 has_anchored_rule: has_anchored,
+                has_negated_rule: has_negated,
                 ancestor_length: 0,
                 file_endings: endings,
                 wildcard_firsts: wildcard_firsts
@@ -931,6 +953,30 @@ machine scoped_start(
 
 // The DFS stack supplies ancestry, depth removes the rule's directory prefix.
 // Scan backwards so the first hit implements last-match-wins, including '!'.
+public machine evaluate_ignore_rules(
+    rules: @IgnoreSet,
+    rel_path: @[u8],
+    basename: @[u8],
+    is_dir: bool8
+) -> IgnoreDecision
+    terminates?
+    reaches none
+{
+    let first_byte: u8 = match basename.length > 0 {
+        true -> basename[0],
+        false -> 0
+    };
+    let last_byte: u8 = match basename.length > 0 {
+        true -> basename[basename.length - 1],
+        false -> 0
+    };
+    let check_needed: bool8 = is_dir || may_ignore_file_ends(rules, first_byte, last_byte) || (has_negated_rules(rules) && is_hidden_name(basename));
+    transition check_needed {
+        true -> check_rules_decision(rules, rel_path, basename, is_dir, first_byte, last_byte, rules.rule_count),
+        false -> IgnoreDecision::None
+    }
+}
+
 public machine is_ignored_by_rules(
     rules: @IgnoreSet,
     rel_path: @[u8],
@@ -940,25 +986,21 @@ public machine is_ignored_by_rules(
     terminates?
     reaches none
 {
-    let first_byte: u8 = match basename.length > 0 {
-        true -> basename[0],
-        false -> 0
-    };
-    let last_byte: u8 = match basename.length > 0 {
-        true -> basename[basename.length - 1],
-        false -> 0
-    };
-    (is_dir || may_ignore_file_ends(rules, first_byte, last_byte)) && check_rules(rules, rel_path, basename, is_dir, first_byte, last_byte, rules.rule_count)
+    let decision: IgnoreDecision = evaluate_ignore_rules(rules, rel_path, basename, is_dir);
+    transition decision {
+        IgnoreDecision::Ignored -> true,
+        _ -> false
+    }
 }
 
 // Fast path when `!has_anchored_rules(rules)`: every active rule in the DFS
 // stack is unanchored and scoped at or above the current directory, so only
 // `basename` participates and callers avoid constructing `rel_path`.
-public machine is_ignored_unanchored(
+public machine evaluate_unanchored_ignore_rules(
     rules: @IgnoreSet,
     basename: @[u8],
     is_dir: bool8
-) -> bool8
+) -> IgnoreDecision
     terminates?
     reaches none
 {
@@ -970,17 +1012,36 @@ public machine is_ignored_unanchored(
         true -> basename[basename.length - 1],
         false -> 0
     };
-    (is_dir || may_ignore_file_ends(rules, first_byte, last_byte)) && check_unanchored_rules(rules, basename, is_dir, first_byte, last_byte, rules.rule_count)
+    let check_needed: bool8 = is_dir || may_ignore_file_ends(rules, first_byte, last_byte) || (has_negated_rules(rules) && is_hidden_name(basename));
+    transition check_needed {
+        true -> check_unanchored_rules_decision(rules, basename, is_dir, first_byte, last_byte, rules.rule_count),
+        false -> IgnoreDecision::None
+    }
 }
 
-machine check_unanchored_rules(
+public machine is_ignored_unanchored(
+    rules: @IgnoreSet,
+    basename: @[u8],
+    is_dir: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let decision: IgnoreDecision = evaluate_unanchored_ignore_rules(rules, basename, is_dir);
+    transition decision {
+        IgnoreDecision::Ignored -> true,
+        _ -> false
+    }
+}
+
+machine check_unanchored_rules_decision(
     rules: @IgnoreSet,
     basename: @[u8],
     is_dir: bool8,
     first_byte: u8,
     last_byte: u8,
     count: u64
-) -> bool8
+) -> IgnoreDecision
     terminates?
     reaches none
 {
@@ -1002,13 +1063,14 @@ machine check_unanchored_rules(
         false -> false
     };
     transition {
-        count == 0 || count > 256 -> false,
-        hit -> !rule_negated,
-        _ -> check_unanchored_rules(rules, basename, is_dir, first_byte, last_byte, count - 1)
+        count == 0 || count > 256 -> IgnoreDecision::None,
+        hit && rule_negated -> IgnoreDecision::Whitelisted,
+        hit -> IgnoreDecision::Ignored,
+        _ -> check_unanchored_rules_decision(rules, basename, is_dir, first_byte, last_byte, count - 1)
     }
 }
 
-machine check_rules(
+machine check_rules_decision(
     rules: @IgnoreSet,
     rel_path: @[u8],
     basename: @[u8],
@@ -1016,7 +1078,7 @@ machine check_rules(
     first_byte: u8,
     last_byte: u8,
     count: u64
-) -> bool8
+) -> IgnoreDecision
     terminates?
     reaches none
 {
@@ -1052,9 +1114,10 @@ machine check_rules(
         false -> false
     };
     transition {
-        count == 0 || count > 256 -> false,
-        hit -> !rule_negated,
-        _ -> check_rules(rules, rel_path, basename, is_dir, first_byte, last_byte, count - 1)
+        count == 0 || count > 256 -> IgnoreDecision::None,
+        hit && rule_negated -> IgnoreDecision::Whitelisted,
+        hit -> IgnoreDecision::Ignored,
+        _ -> check_rules_decision(rules, rel_path, basename, is_dir, first_byte, last_byte, count - 1)
     }
 }
 
@@ -1090,7 +1153,16 @@ public machine is_ignored_path(
     terminates?
     reaches none
 {
-    should_skip_entry(basename, is_dir, hidden, no_ignore) || (!no_ignore && is_ignored_by_rules(rules, rel_path, basename, is_dir))
+    let skip_as_hidden: bool8 = !hidden && is_hidden_name(basename);
+    is_dot_or_dotdot(basename) || match no_ignore {
+        true -> skip_as_hidden,
+        false ->
+            match evaluate_ignore_rules(rules, rel_path, basename, is_dir) {
+                IgnoreDecision::Ignored -> true,
+                IgnoreDecision::Whitelisted -> false,
+                IgnoreDecision::None -> skip_as_hidden
+            }
+    }
 }
 
 // Portable I/O boundary. `Filesystem::open` and `open_dir` carry the portable
@@ -2405,15 +2477,28 @@ public machine filtered_path_allowed(
     let hidden: bool8 = !include_hidden && is_hidden_name(basename);
     let result_value: bool8 = match {
         is_dot_or_dotdot(basename) -> false,
-        is_dir ->
-            match hidden || is_ignored_by_rules(rules, relative_path, basename, true) {
+        is_dir -> {
+            let dir_decision: IgnoreDecision = evaluate_ignore_rules(rules, relative_path, basename, true);
+            let dir_excluded: bool8 = match dir_decision {
+                IgnoreDecision::Ignored -> true,
+                IgnoreDecision::Whitelisted -> false,
+                IgnoreDecision::None -> hidden
+            };
+            match dir_excluded {
                 true -> |glob|::glob_set_includes_directory(glob_filters, path, basename),
                 false -> |glob|::glob_set_allows_directory(glob_filters, path, basename)
-            },
+            }
+        },
         !|glob|::glob_set_allows_file(glob_filters, path, basename) || !|glob|::type_set_allows_file(type_filters, basename) -> false,
         glob_filters.has_positive_rule -> true,
-        hidden && !type_filters.has_include_types -> false,
-        _ -> !is_ignored_by_rules(rules, relative_path, basename, false)
+        _ -> {
+            let file_decision: IgnoreDecision = evaluate_ignore_rules(rules, relative_path, basename, false);
+            match file_decision {
+                IgnoreDecision::Ignored -> false,
+                IgnoreDecision::Whitelisted -> true,
+                IgnoreDecision::None -> !hidden || type_filters.has_include_types
+            }
+        }
     };
     result_value
 }
@@ -2702,7 +2787,8 @@ machine follow_entry(
     mutable path: [u8; 4096];
     let length: u64 = join_path(parent, name, @mutable path[..]);
     let result_value: |types|::SearchError = match {
-        !state.has_filters && should_skip_entry(name, false, config.include_hidden, config.no_ignore) -> |types|::SearchError::None,
+        !state.has_filters && (config.no_ignore || !has_negated_rules(@state.rules)) && should_skip_entry(name, false, config.include_hidden, config.no_ignore) ->
+            |types|::SearchError::None,
         length == 0 || length > 4096 -> |types|::SearchError::CapacityExceeded,
         _ ->
             match blocks? resolve_link(@path[0..length]) {
@@ -3264,6 +3350,17 @@ machine test_filters()
     verify(!filtered_path_allowed(@globs, @types, @rules, "ignored", "other/ignored", "ignored", true, false));
     verify(filtered_path_allowed(@globs, @types, @rules, "ignored", "src/ignored", "ignored", true, false));
     verify(!filtered_path_allowed(@globs, @types, @rules, "..", "src/..", "..", true, true));
+
+    mutable hidden_rules: IgnoreSet;
+    verify(!has_negated_rules(@hidden_rules));
+    verify(parse_gitignore_buffer("!.github\n!.env\n", 0, @mutable hidden_rules));
+    verify(has_negated_rules(@hidden_rules));
+    verify(!is_ignored_path(@hidden_rules, ".github", ".github", true, false, false));
+    verify(!is_ignored_path(@hidden_rules, ".env", ".env", false, false, false));
+    verify(is_ignored_path(@hidden_rules, ".secret", ".secret", false, false, false));
+    verify(is_ignored_path(@hidden_rules, ".git", ".git", true, false, false));
+    // With --no-ignore, negated ignore rules do not un-hide hidden entries.
+    verify(is_ignored_path(@hidden_rules, ".github", ".github", true, false, true));
 }
 
 machine test_sort()

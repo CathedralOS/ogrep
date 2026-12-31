@@ -72,6 +72,7 @@ use source/subsystems/execution/scan_dispatcher.omg;
 use source/application/output.omg;
 use source/subsystems/matching/regex.omg;
 use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/encoding.omg;
 use source/subsystems/matching/teddy.omg;
 use source/foundation/types.omg;
 use source/subsystems/matching/unicode.omg;
@@ -87,6 +88,7 @@ use {omega}/language/core/hardware/cache_memory.omg as cache_hints;
 use {omega}/language/core/hardware/x86_64.omg as x86;
 use {omega}/language/core/memory/layout.omg as atomic_layout;
 use {omega}/language/core/numeric/integer.omg;
+use {strings}/encodings/domains.omg as strings_domains;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/virtual_memory/pages.omg;
@@ -105,7 +107,7 @@ const TAIL_IDLE_ROUNDS: u64 = 0x8000u64;
 const WORKER_READ_CAP: u64 = 0x0004_0000u64; // 256 KiB reusable per-worker read buffer; files >= this stream.
 const WORKER_OUT_CAP: u64 = 0x0001_0000u64; // 64 KiB private stdout staging buffer per worker.
 const WORKER_FLUSH_THRESHOLD: u64 = 0xC000u64; // Try non-blocking flush at 48 KiB; 16 KiB headroom avoids blocking.
-const WORKER_PATH_STORAGE_CAP: u64 = 0x0001_0000u64; // 64 KiB per-worker LIFO private directory stack.
+const WORKER_PATH_STORAGE_CAP: u64 = 0x0040_0000u64; // 4 MiB demand-paged per-worker LIFO private directory stack.
 const BINARY_CHECK_BYTES: u64 = 0x2000u64; // Matches ripgrep's 8 KiB NUL-byte binary heuristic.
 const BIG_FILE_MIN_BYTES: u64 = 0x0200_0000u64; // 32 MiB threshold to defer giant files inside dir walks to parallel_file.
 const BIG_FILE_CAP: u64 = 16u64; // Up to 16 giant files deferred per directory walk.
@@ -3830,7 +3832,60 @@ machine search_buffer_context<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool
     }
 }
 
+machine has_auto_utf16_bom(
+    content: @[u8],
+    config: @|types|::SearchConfig
+) -> bool8
+    reaches none
+{
+    content.length >= 2u64 && content[0u64] >= 0xFEu8 && (config.input_encoding in |types|::InputEncoding::Auto) && |encoding|::has_transcodable_bom(content)
+}
+
 machine search_worker_buffer<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    path: @[u8],
+    shared: @ParallelShared,
+    local: @mutable WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+{
+    match has_auto_utf16_bom(content, @shared.config) {
+        true -> {
+            let cap: u64 = |encoding|::utf8_output_capacity_bound(content.length);
+            match |pages|::allocate_bytes(cap) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> {
+                    local.local_error = true;
+                },
+                |pages|::ZeroedAllocation::<u8>::Ready { storage as decoded_page } -> {
+                    mutable decoded_buf: |pages|::PageBuffer<u8> = move decoded_page;
+                    let decoded_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable decoded_buf);
+                    match |encoding|::decode_to_utf8(shared.config.input_encoding, |strings_domains|::TranscodeMode::Lossy, content, decoded_slice) {
+                        |encoding|::DecodeToUtf8Outcome::Transcoded { written_length, had_replacements as _ } -> {
+                            let used: u64 = min_u64(written_length, decoded_slice.length);
+                            search_worker_buffer_utf8::<Simd, NEEDS_AVX2>(@decoded_slice[0u64..used], path, shared, local, writer, out_buf);
+                        },
+                        |encoding|::DecodeToUtf8Outcome::Passthrough { offset } -> {
+                            let start: u64 = min_u64(offset, content.length);
+                            search_worker_buffer_utf8::<Simd, NEEDS_AVX2>(@content[start..content.length], path, shared, local, writer, out_buf);
+                        },
+                        _ -> {
+                            local.local_error = true;
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move decoded_buf);
+                }
+            };
+        },
+        false -> search_worker_buffer_utf8::<Simd,
+        NEEDS_AVX2>(content, path, shared, local, writer, out_buf)
+    };
+}
+
+machine search_worker_buffer_utf8<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
     content: @[u8],
     path: @[u8],
     shared: @ParallelShared,
@@ -4565,7 +4620,8 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                 let raw: |fast_io|::FastBatchRawEntry = |fast_io|::inspect_batch_entry(dir_io_buf, offset, filled);
                 match raw.valid && raw.is_dir {
                     true -> {
-                        let skip_hidden: bool8 = !shared.has_glob_or_type_filters && !shared.config.include_hidden && raw.first_unit == 46u16;
+                        let may_whitelist_hidden: bool8 = !shared.config.no_ignore && |walker|::has_negated_rules(@local.rules);
+                        let skip_hidden: bool8 = !shared.has_glob_or_type_filters && !shared.config.include_hidden && !may_whitelist_hidden && raw.first_unit == 46u16;
                         match !skip_hidden {
                             true -> {
                                 match dir_io_buf.is_posix && raw.name_bytes > 0u64 && raw.name_offset <= 65536u64 && raw.name_bytes <= 65536u64 - raw.name_offset {
@@ -4859,7 +4915,8 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                     raw.valid && raw.is_file -> {
                         match shared.allow_relative_reads {
                             true -> {
-                                let skip_hidden: bool8 = !shared.config.include_hidden && raw.first_unit == 46u16;
+                                let may_whitelist_hidden: bool8 = !shared.config.no_ignore && |walker|::has_negated_rules(@local.rules);
+                                let skip_hidden: bool8 = !shared.config.include_hidden && !may_whitelist_hidden && raw.first_unit == 46u16;
                                 match !skip_hidden {
                                     true -> {
                                         let check_status: u8 = match needs_rule_check(@local.rules, dir_io_buf, raw) {
@@ -5111,7 +5168,8 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                         match raw.is_file && shared.allow_relative_reads {
                             true -> {
                                 // Retain relative openat / NtOpenFile even when rule checks run.
-                                let skip_hidden: bool8 = !shared.config.include_hidden && raw.first_unit == 46u16;
+                                let may_whitelist_hidden: bool8 = !shared.config.no_ignore && |walker|::has_negated_rules(@local.rules);
+                                let skip_hidden: bool8 = !shared.config.include_hidden && !may_whitelist_hidden && raw.first_unit == 46u16;
                                 match !skip_hidden {
                                     true -> {
                                         let check_status: u8 = match needs_rule_check(@local.rules, dir_io_buf, raw) {
@@ -5244,7 +5302,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
         terminates?
         reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
     {
-        let defer_hidden_check: bool8 = shared.has_glob_or_type_filters || shared.config.include_hidden;
+        let defer_hidden_check: bool8 = shared.has_glob_or_type_filters || shared.config.include_hidden || (!shared.config.no_ignore && |walker|::has_negated_rules(@local.rules));
         match |walker|::should_skip_entry(entry_name, false, defer_hidden_check, shared.config.no_ignore) {
             true -> {},
             false -> {
@@ -5316,6 +5374,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
         let end: u64 = raw.name_offset +| raw.name_bytes;
         let check_needed: bool8 = match {
             rules.rule_count == 0u64 -> false,
+            raw.first_unit == 46u16 && |walker|::has_negated_rules(rules) -> true,
             raw.first_unit >= 128u16 -> true,
             buffer.is_posix -> {
                 match end >= 1u64 && end <= 65536u64 {
@@ -5373,16 +5432,23 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
         {
             let ignore_status: u8 = match {
                 |walker|::is_dot_or_dotdot(name) -> 1u8,
-                !|walker|::has_anchored_rules(rules) ->
-                    match |walker|::is_ignored_unanchored(rules, name, false) {
-                        true -> 1u8,
-                        false -> 0u8
-                    },
+                !|walker|::has_anchored_rules(rules) -> {
+                    let skip_as_hidden: bool8 = !shared.config.include_hidden && |walker|::is_hidden_name(name);
+                    match |walker|::evaluate_unanchored_ignore_rules(rules, name, false) {
+                        |walker|::IgnoreDecision::Ignored -> 1u8,
+                        |walker|::IgnoreDecision::Whitelisted -> 0u8,
+                        |walker|::IgnoreDecision::None ->
+                            match skip_as_hidden {
+                                true -> 1u8,
+                                false -> 0u8
+                            }
+                    }
+                },
                 _ -> {
                     let root_end: u64 = shared.root_len;
                     match root_end >= parent.length {
                         true ->
-                            match |walker|::is_ignored_by_rules(rules, name, name, false) {
+                            match |walker|::is_ignored_path(rules, name, name, false, shared.config.include_hidden, shared.config.no_ignore) {
                                 true -> 1u8,
                                 false -> 0u8
                             },
@@ -5393,7 +5459,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                             };
                             match rel_start >= parent.length {
                                 true ->
-                                    match |walker|::is_ignored_by_rules(rules, name, name, false) {
+                                    match |walker|::is_ignored_path(rules, name, name, false, shared.config.include_hidden, shared.config.no_ignore) {
                                         true -> 1u8,
                                         false -> 0u8
                                     },
@@ -5401,7 +5467,14 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                                     let rel_len: u64 = |walker|::join_path(@parent[rel_start..parent.length], name, @mutable rel_buf[..]);
                                     match rel_len > 0u64 && rel_len <= 4096u64 {
                                         true ->
-                                            match |walker|::is_ignored_by_rules(rules, @rel_buf[0u64..rel_len], name, false) {
+                                            match |walker|::is_ignored_path(
+                                                    rules,
+                                                    @rel_buf[0u64..rel_len],
+                                                    name,
+                                                    false,
+                                                    shared.config.include_hidden,
+                                                    shared.config.no_ignore
+                                                ) {
                                                 true -> 1u8,
                                                 false -> 0u8
                                             },
@@ -5561,10 +5634,14 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                         local.local_error = true;
                     },
                     |fs|::IoResult::Ok { count } -> {
+                        let utf16_bom: bool8 = match count <= read_buf.length {
+                            true -> has_auto_utf16_bom(@read_buf[0u64..count], @shared.config),
+                            false -> false
+                        };
                         // Ignore a stale size hint if the file grew after enumeration.
-                        let first: |types|::FindOffsetResult = match can_prefilter && count < read_buf.length {
-                            false -> |types|::FindOffsetResult::Found { offset: 0u64 },
-                            true -> {
+                        let first: |types|::FindOffsetResult = match utf16_bom || !can_prefilter || count >= read_buf.length {
+                            true -> |types|::FindOffsetResult::Found { offset: 0u64 },
+                            false -> {
                                 let content: @[u8] = @read_buf[0u64..count];
                                 match shared.is_teddy {
                                     true -> {
@@ -5590,7 +5667,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                                     length == 0u64 || length > 4096u64 -> {
                                         local.local_error = true;
                                     },
-                                    count >= read_buf.length && can_stream_large ->
+                                    count >= read_buf.length && can_stream_large && !utf16_bom ->
                                         blocks? stream_large_relative_file(
                                             directory,
                                             buffer,
@@ -5603,7 +5680,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                                             out_buf
                                         ),
                                     count >= read_buf.length -> blocks? search_worker_file::<Simd,
-                                    NEEDS_AVX2>(@path_scratch.child_path[0u64..length], shared, local, read_buf, writer, out_buf), can_prefilter && shared.config.context_before == 0u64 && shared.config.context_after == 0u64 ->
+                                    NEEDS_AVX2>(@path_scratch.child_path[0u64..length], shared, local, read_buf, writer, out_buf), !utf16_bom && can_prefilter && shared.config.context_before == 0u64 && shared.config.context_after == 0u64 ->
                                         search_buffer_prefiltered::<Simd,
                                     NEEDS_AVX2>(@read_buf[0u64..count], @path_scratch.child_path[0u64..length], shared, local, writer, out_buf, true, offset), _ ->
                                         search_worker_buffer::<Simd,
@@ -5867,9 +5944,9 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
         terminates?
         reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
     {
-        // An explicit positive glob can select a hidden or ignored file.
-        // Only "." and ".." are unconditionally skipped for filtered walks.
-        let defer_hidden_check: bool8 = shared.has_glob_or_type_filters || shared.config.include_hidden;
+        // An explicit positive glob or negated ignore rule can select a hidden or ignored file.
+        // Only "." and ".." are unconditionally skipped when those rules are active.
+        let defer_hidden_check: bool8 = shared.has_glob_or_type_filters || shared.config.include_hidden || (!shared.config.no_ignore && |walker|::has_negated_rules(@local.rules));
         match |walker|::should_skip_entry(name, is_directory, defer_hidden_check, shared.config.no_ignore) {
             true -> {},
             false -> {
@@ -5899,7 +5976,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
     {
         let root_end: u64 = shared.root_len;
         let allowed: bool8 = match {
-            rules.rule_count == 0u64 && !shared.has_glob_or_type_filters -> true,
+            rules.rule_count == 0u64 && !shared.has_glob_or_type_filters -> shared.config.include_hidden || !|walker|::is_hidden_name(name),
             root_end >= path.length -> false,
             _ -> {
                 let start: u64 = match |walker|::normalize_separator(path[root_end]) == 47u8 {
@@ -5908,7 +5985,8 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                 };
                 let relative_path: @[u8] = @path[start..path.length];
                 match shared.filters {
-                    FilterReferences::Unfiltered -> !|walker|::is_ignored_by_rules(rules, relative_path, name, is_directory),
+                    FilterReferences::Unfiltered ->
+                        !|walker|::is_ignored_path(rules, relative_path, name, is_directory, shared.config.include_hidden, shared.config.no_ignore),
                     FilterReferences::Filtered { glob_filters, type_filters } -> {
                         let glob_start: u64 = shared.glob_path_start;
                         glob_start < path.length && |walker|::filtered_path_allowed(

@@ -60,8 +60,9 @@ use {hardware}/simd/u8x32.omg;
 use {omega}/language/core/hardware/x86_64.omg as x86;
 use {omega}/language/core/numeric/integer.omg;
 
-public const TEDDY_MAX_PATTERNS: u64 = 64u64;
-public const TEDDY_PATTERN_BYTES_CAP: u64 = 4096u64;
+public const TEDDY_MAX_PATTERNS: u64 = 256u64;
+public const TEDDY_PATTERN_BYTES_CAP: u64 = 0x4000u64; // 16 KiB packed pattern storage.
+const TEDDY_BUCKET_CAP: u64 = 32u64; // 8 buckets * 32 patterns = 256 max patterns.
 
 public data TeddyHit [copy] {
     found: bool8; // False iff no pattern matched at or after start_offset (other fields are 0).
@@ -72,12 +73,12 @@ public data TeddyHit [copy] {
 
 public data TeddySearcher [copy] {
     // Mode and selected fingerprint plan.
-    valid: bool8; // False if prepare_teddy rejected the input (count outside 2..=64, empty pattern, or > 4 KiB).
+    valid: bool8; // False if prepare_teddy rejected the input (count outside 2..=256, empty pattern, or > 16 KiB).
     case_insensitive: bool8; // ASCII A..Z <-> a..z folding enabled in both nibble tables and verification.
     line_anchored: bool8; // True when matches are restricted to offset == 0 or preceded by delimiter.
     delimiter: u8; // Record delimiter byte for line_anchored mode (typically '\n' or '\0').
     use_full_3stream: bool8; // True when fingerprint_len == 3 and (pattern_count > 8 || pair_score >= 900_000).
-    pattern_count: u64; // Number of packed patterns (2..=64 when valid).
+    pattern_count: u64; // Number of packed patterns (2..=256 when valid).
     min_len: u64; // Shortest pattern length (>= 1 when valid); caps the candidate scan limit.
     fingerprint_len: u64; // Active fingerprint streams: min(min_len, 3), so 1, 2, or 3.
     gap0: u64; // Rarest column offset (< min_len); always scanned in stream 0.
@@ -85,11 +86,11 @@ public data TeddySearcher [copy] {
     gap2: u64; // Third rarest column offset (< min_len); distinct from gap0/gap1 when fingerprint_len == 3.
 
     // Packed pattern bytes and 8-bucket verification tables.
-    pattern_bytes: [u8; 4096]; // Contiguous packed pattern storage indexed by pattern_starts[i]..+pattern_lengths[i].
-    pattern_starts: [u64; 64]; // Start offset of pattern i inside pattern_bytes.
-    pattern_lengths: [u64; 64]; // Non-zero byte length of pattern i.
-    bucket_counts: [u64; 8]; // Number of patterns assigned to bucket b (0..=8).
-    bucket_patterns: [u8; 64]; // Flat 8x8 table: bucket b owns slots [b*8 .. b*8 + bucket_counts[b]) in ascending pattern_index order.
+    pattern_bytes: [u8; 16384]; // Contiguous packed pattern storage indexed by pattern_starts[i]..+pattern_lengths[i].
+    pattern_starts: [u64; 256]; // Start offset of pattern i inside pattern_bytes.
+    pattern_lengths: [u64; 256]; // Non-zero byte length of pattern i.
+    bucket_counts: [u64; 8]; // Number of patterns assigned to bucket b (0..=32).
+    bucket_patterns: [u8; 256]; // Flat 8x32 table: bucket b owns slots [b*32 .. b*32 + bucket_counts[b]) in ascending pattern_index order.
 
     // 32-byte nibble lookup tables for columns gap0, gap1, gap2 (16-byte table duplicated in low/high halves).
     lo_mask: [|simd|::Lanes<u8, 32>; 3];
@@ -99,13 +100,13 @@ public data TeddySearcher [copy] {
     delim_vec: |simd|::Lanes<u8, 32>;
 }
 
-// @Volatile: Keep in sync with BYTE_RANK in source/subsystems/matching/literal.omg.
+// @Volatile: Keep in sync with BYTE_RANK in source/subsystems/matching/kernels/types.omg.
 // Approximate English/source frequency by byte value (16 bytes per row).
 // Lower ranks are rarer. Fold letters before ranking for case-insensitive searches.
 const BYTE_RANK: [u8; 256] = [
     32u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 209u8, 246u8, 8u8, 8u8, 158u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
-    8u8, 8u8, 255u8, 172u8, 218u8, 168u8, 162u8, 170u8, 171u8, 165u8, 232u8, 231u8, 205u8, 173u8, 229u8, 208u8, 233u8, 217u8, 228u8, 227u8, 226u8, 225u8, 224u8,
-    223u8, 222u8, 221u8, 220u8, 219u8, 216u8, 215u8, 159u8, 230u8, 204u8, 167u8, 166u8, 203u8, 186u8, 197u8, 193u8, 202u8, 189u8, 185u8, 191u8, 199u8, 180u8,
+    8u8, 8u8, 255u8, 172u8, 228u8, 168u8, 162u8, 170u8, 171u8, 165u8, 232u8, 231u8, 205u8, 173u8, 229u8, 208u8, 233u8, 217u8, 222u8, 214u8, 208u8, 206u8, 204u8,
+    202u8, 201u8, 200u8, 199u8, 198u8, 226u8, 215u8, 159u8, 230u8, 204u8, 167u8, 166u8, 203u8, 186u8, 197u8, 193u8, 202u8, 189u8, 185u8, 191u8, 199u8, 180u8,
     184u8, 194u8, 190u8, 195u8, 196u8, 192u8, 174u8, 198u8, 201u8, 200u8, 187u8, 181u8, 183u8, 179u8, 182u8, 175u8, 207u8, 164u8, 206u8, 163u8, 239u8, 160u8,
     252u8, 234u8, 241u8, 243u8, 254u8, 238u8, 236u8, 244u8, 250u8, 177u8, 210u8, 245u8, 240u8, 249u8, 251u8, 237u8, 178u8, 247u8, 248u8, 253u8, 242u8, 214u8,
     211u8, 188u8, 235u8, 176u8, 213u8, 169u8, 212u8, 161u8, 8u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
@@ -391,7 +392,7 @@ machine teddy_miss(
 machine copy_pattern_bytes(
     source_bytes: @[u8],
     source_start: u64,
-    destination: @mutable [u8; 4096],
+    destination: @mutable [u8; 16384],
     destination_start: u64,
     byte_count: u64,
     byte_index: u64
@@ -493,9 +494,9 @@ machine pack_patterns(
 
                     let bucket_index: u64 = pattern_index & 7u64;
                     let slot_index: u64 = searcher.bucket_counts[bucket_index];
-                    match slot_index < 8u64 {
+                    match slot_index < TEDDY_BUCKET_CAP {
                         true -> {
-                            searcher.bucket_patterns[bucket_index * 8u64 + slot_index] = pattern_index as u8;
+                            searcher.bucket_patterns[bucket_index * TEDDY_BUCKET_CAP + slot_index] = pattern_index as u8;
                             searcher.bucket_counts[bucket_index] = slot_index + 1u64;
                             true
                         },
@@ -1722,12 +1723,12 @@ machine verify_bucket_slots(
     slot_index: u64,
     best_pattern_index: u64
 ) -> u64
-    requires bucket_index < 8u64 && slot_count <= 8u64 && slot_index <= slot_count
+    requires bucket_index < 8u64 && slot_count <= TEDDY_BUCKET_CAP && slot_index <= slot_count
     reaches none
     terminates by slot_count - slot_index
 {
     let pattern_index: u64 = match slot_index < slot_count {
-        true -> searcher.bucket_patterns[bucket_index * 8u64 + slot_index] as u64,
+        true -> searcher.bucket_patterns[bucket_index * TEDDY_BUCKET_CAP + slot_index] as u64,
         false -> best_pattern_index
     };
     let matched: bool8 = match slot_index < slot_count && pattern_index < best_pattern_index {
@@ -1765,9 +1766,9 @@ machine verify_buckets(
     let updated_best: u64 = match remaining_buckets != 0u32 && bucket_index < 8u64 && bucket_index < best_pattern_index {
         true -> {
             let raw_count: u64 = searcher.bucket_counts[bucket_index];
-            let slot_count: u64 = match raw_count <= 8u64 {
+            let slot_count: u64 = match raw_count <= TEDDY_BUCKET_CAP {
                 true -> raw_count,
-                false -> 8u64
+                false -> TEDDY_BUCKET_CAP
             };
             verify_bucket_slots(haystack, searcher, offset, bucket_index, slot_count, 0u64, best_pattern_index)
         },
@@ -2886,16 +2887,8 @@ machine test_validation_and_bounds()
     let empty_lengths: [u64; 2] = [5u64, 0u64];
     let bad_range_starts: [u64; 2] = [0u64, 8u64];
     let bad_range_lengths: [u64; 2] = [5u64, 5u64];
-    let too_many_starts: [u64; 65] = [
-        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64
-    ];
-    let too_many_lengths: [u64; 65] = [
-        1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64,
-        1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64,
-        1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64
-    ];
+    mutable too_many_starts: [u64; 257];
+    mutable too_many_lengths: [u64; 257];
 
     let zero_count: TeddySearcher = prepare_teddy(sample_bytes, @one_start[..], @one_length[..], 0u64, false);
     expect_true(!zero_count.valid);
@@ -2904,7 +2897,7 @@ machine test_validation_and_bounds()
     let single_pattern: TeddySearcher = prepare_teddy(sample_bytes, @one_start[..], @one_length[..], 1u64, false);
     expect_true(!single_pattern.valid);
 
-    let over_limit: TeddySearcher = prepare_teddy(sample_bytes, @too_many_starts[..], @too_many_lengths[..], 65u64, false);
+    let over_limit: TeddySearcher = prepare_teddy(sample_bytes, @too_many_starts[..], @too_many_lengths[..], 257u64, false);
     expect_true(!over_limit.valid);
 
     let has_empty: TeddySearcher = prepare_teddy(sample_bytes, @empty_starts[..], @empty_lengths[..], 2u64, false);
@@ -2913,10 +2906,10 @@ machine test_validation_and_bounds()
     let bad_slice: TeddySearcher = prepare_teddy(sample_bytes, @bad_range_starts[..], @bad_range_lengths[..], 2u64, false);
     expect_true(!bad_slice.valid);
 
-    mutable oversized_bytes: [u8; 4100];
+    mutable oversized_bytes: [u8; 16400];
     fill_buffer(@mutable oversized_bytes[..], 97u8, 0u64);
-    let oversized_starts: [u64; 2] = [0u64, 2050u64];
-    let oversized_lengths: [u64; 2] = [2050u64, 2050u64];
+    let oversized_starts: [u64; 2] = [0u64, 8200u64];
+    let oversized_lengths: [u64; 2] = [8200u64, 8200u64];
     let over_cap: TeddySearcher = prepare_teddy(@oversized_bytes[..], @oversized_starts[..], @oversized_lengths[..], 2u64, false);
     expect_true(!over_cap.valid);
 }

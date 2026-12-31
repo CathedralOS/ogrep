@@ -322,9 +322,9 @@ Directory filters apply to discovered entries. Explicit file arguments are searc
 
 - **No single-letter short flags by design:** Full-word `--kebab-case` flags only.
 - **Linear-time regex engine only:** No PCRE2 backtracking lookarounds or backreferences (`(?<=...)`, `\1`).
-- **Pattern & buffer capacities:** Combined pattern input is limited to 1 MiB and 256 entries (Slim Teddy accelerates `2`–`64` literal alternatives up to 4 KiB combined); compiled regexes fit within 512 instructions; chunk-parallel single-file search caps individual records at `2 MiB` (`parallel.omg` grows dynamically for multi-file directory walks); `--multiline` / `--dot-matches-newline` buffer up to `64 MiB`; stdin buffers up to `16 MiB`.
-- **Unicode scope:** Supports 1-to-1 simple Unicode case-folding, UTF-8 `\w`/`\b`/`\s`/`\d`, and whole-codepoint `.`; does not currently implement multi-byte case expansions (`ß` ↔ `SS`), `\p{...}` Unicode property escapes, or non-ASCII codepoint ranges inside `[...]`.
-- **Encodings & archives:** Does not currently auto-transcode UTF-16 BOM files or decompress `.gz`/`.zst` archives (`-z`).
+- **Pattern & buffer capacities:** Combined pattern input is limited to 1 MiB and 256 entries (Slim Teddy accelerates `2`–`256` literal alternatives up to 16 KiB combined, and `--literal` multi-pattern sets compile directly to Slim Teddy bypassing the regex NFA cap); compiled regexes fit within 512 instructions; chunk-parallel single-file search caps individual records at `2 MiB` (`parallel_directory.omg` grows dynamically for multi-file directory walks); `--multiline` / `--dot-matches-newline` buffer up to `64 MiB`; stdin buffers up to `16 MiB`.
+- **Unicode scope:** Supports 1-to-1 simple Unicode case-folding (accelerated via folded UTF-8 Slim Teddy prefilters for non-ASCII case-insensitive literals), UTF-8 `\w`/`\b`/`\s`/`\d`, and whole-codepoint `.`; does not currently implement multi-byte case expansions (`ß` ↔ `SS`), `\p{...}` Unicode property escapes, or non-ASCII codepoint ranges inside `[...]`.
+- **Encodings & archives:** Auto-transcodes UTF-16LE/BE BOM files via `CathedralOS/Strings` in both single-file and parallel directory walks (and supports explicit `--encoding`); does not currently decompress `.gz`/`.zst` archives (`-z`).
 
 ## Cross-platform builds
 
