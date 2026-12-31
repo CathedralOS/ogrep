@@ -1,0 +1,813 @@
+// Lock-free work-stealing queues, deferred giant-file queue, shared nested
+// ignore-rule scope arena, and stdout serialization for `parallel_directory/`.
+
+use source/application/output.omg;
+use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
+use source/subsystems/traversal/walker/ignore.omg as wignore;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/numeric/integer.omg;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/hardware/cache_memory.omg as cache_hints;
+use {omega}/language/core/memory/layout.omg as atomic_layout;
+
+public machine pick_rotated_slot(
+    mask: u64,
+    shift: u64
+) -> u64
+    reaches none
+{
+    let selected_slot: u64 = match mask == 0u64 {
+        true -> 64u64,
+        false -> {
+            let rotation: u64 = shift & 63u64;
+            let upper: u64 = mask >> rotation;
+            match upper != 0u64 {
+                true -> (|integer|::trailing_zeros_u64(upper) +| rotation) & 63u64,
+                false -> |integer|::trailing_zeros_u64(mask)
+            }
+        }
+    };
+    selected_slot
+}
+
+// :SharedDirQueue: producers reserve a free slot, then publish it after writing
+// its payload. Retries immediately on a slot-claim race using the returned bitmask
+// so concurrent producers claim disjoint slots without spilling prematurely.
+public machine try_push_shared_slot(
+    shared: @|pdtypes|::ParallelShared,
+    payload: @[u8],
+    meta_high: u64,
+    slot_shift: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let initial_available: u64 = shared.occupied_slots.load(NoOrdering) ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+    transition payload.length == 0u64 || payload.length > 4096u64 {
+        true -> false,
+        false -> try_reserve(shared, payload, meta_high, slot_shift, initial_available)
+    }
+
+    machine try_reserve(
+        shared: @|pdtypes|::ParallelShared,
+        payload: @[u8],
+        meta_high: u64,
+        slot_shift: u64,
+        available: u64
+    ) -> bool8
+        requires payload.length <= 4096u64
+        terminates?
+        reaches none
+    {
+        let slot: u64 = pick_rotated_slot(available, slot_shift);
+        mutable should_continue: bool8 = false;
+        mutable next_available: u64 = available;
+        mutable pushed: bool8 = false;
+        match available == 0u64 || slot >= 64u64 {
+            true -> {},
+            false -> {
+                let bit: u64 = 1u64 << slot;
+                let previous: u64 = shared.occupied_slots.fetch_or(bit, Receive);
+                match (previous & bit) != 0u64 {
+                    true -> {
+                        next_available = previous ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+                        should_continue = true;
+                    },
+                    false -> {
+                        store_words(shared, payload, slot << 9u64, 0u64, payload.length);
+                        shared.shared_dir_meta[slot].store(payload.length | meta_high, NoOrdering);
+                        _ = shared.pending_dirs.fetch_add(1u64, Publish);
+                        _ = shared.ready_slots.fetch_or(bit, Publish);
+                        pushed = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> try_reserve(shared, payload, meta_high, slot_shift, next_available),
+            false -> pushed
+        }
+    }
+
+    machine store_words(
+        shared: @|pdtypes|::ParallelShared,
+        payload: @[u8],
+        word_base: u64,
+        byte_offset: u64,
+        payload_len: u64
+    )
+        terminates?
+        reaches none
+    {
+        let word_index: u64 = word_base +| (byte_offset >> 3u64);
+        let should_continue: bool8 = byte_offset < payload_len && word_index < |pdtypes|::DIR_QUEUE_WORDS_CAP;
+        match byte_offset < payload_len && word_index < |pdtypes|::DIR_QUEUE_WORDS_CAP {
+            false -> {},
+            true -> {
+                let word: u64 = match byte_offset <= payload.length && payload.length - byte_offset >= 8u64 {
+                    true -> |byte_obs|::load_u64_le(payload, byte_offset),
+                    false -> pack_u64_partial(payload, byte_offset, payload_len)
+                };
+                shared.shared_dir_words[word_index].store(word, NoOrdering);
+            }
+        };
+        transition should_continue {
+            true -> store_words(shared, payload, word_base, byte_offset +| 8u64, payload_len),
+            false -> {}
+        }
+    }
+
+    machine pack_u64_partial(
+        payload: @[u8],
+        base: u64,
+        payload_len: u64
+    ) -> u64
+        reaches none
+    {
+        let byte_0: u64 = byte_or_zero(payload, base, payload_len);
+        let byte_1: u64 = byte_or_zero(payload, base +| 1u64, payload_len);
+        let byte_2: u64 = byte_or_zero(payload, base +| 2u64, payload_len);
+        let byte_3: u64 = byte_or_zero(payload, base +| 3u64, payload_len);
+        let byte_4: u64 = byte_or_zero(payload, base +| 4u64, payload_len);
+        let byte_5: u64 = byte_or_zero(payload, base +| 5u64, payload_len);
+        let byte_6: u64 = byte_or_zero(payload, base +| 6u64, payload_len);
+        let byte_7: u64 = byte_or_zero(payload, base +| 7u64, payload_len);
+        byte_0 | (byte_1 << 8u64) | (byte_2 << 16u64) | (byte_3 << 24u64) | (byte_4 << 32u64) | (byte_5 << 40u64) | (byte_6 << 48u64) | (byte_7 << 56u64)
+    }
+
+    machine byte_or_zero(
+        payload: @[u8],
+        index: u64,
+        payload_len: u64
+    ) -> u64
+        reaches none
+        ensures result <= 255u64
+    {
+        transition index < payload_len && index < payload.length {
+            true -> payload[index] as u64,
+            false -> 0u64
+        }
+    }
+}
+
+public machine try_push_shared_dir(
+    shared: @|pdtypes|::ParallelShared,
+    path: @[u8],
+    depth: u64,
+    rule_scope: u64,
+    slot_shift: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let meta_high: u64 = ((depth & 65535u64) << 16u64) | ((rule_scope & 65535u64) << 32u64);
+    transition path.length == 0u64 || path.length > 4096u64 || depth > 65535u64 || rule_scope > |pdtypes|::RULE_SCOPE_CAP {
+        true -> false,
+        false -> try_push_shared_slot(shared, path, meta_high, slot_shift)
+    }
+}
+
+public machine try_push_shared_file_batch(
+    shared: @|pdtypes|::ParallelShared,
+    payload: @[u8],
+    is_posix: bool8,
+    slot_shift: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let posix_bit: u64 = match is_posix {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let meta_high: u64 = (posix_bit << 16u64) | |pdtypes|::SLOT_FLAG_FILE_BATCH;
+    transition payload.length < 4u64 || payload.length > 4096u64 {
+        true -> false,
+        false -> try_push_shared_slot(shared, payload, meta_high, slot_shift)
+    }
+}
+
+// Defer giant files (>= 4 MiB) discovered inside a directory walk so the
+// launcher can run parallel_file across all cores after the tree walk joins.
+public machine try_defer_big_file(
+    shared: @|pdtypes|::ParallelShared,
+    path: @[u8]
+) -> bool8
+    terminates?
+    reaches none
+{
+    let deferred: bool8 = match path.length == 0u64 || path.length > 4096u64 || shared.big_file_count
+            .load(NoOrdering) >= |pdtypes|::BIG_FILE_CAP {
+        true -> false,
+        false -> {
+            let slot: u64 = shared.big_file_count.fetch_add(1u64, NoOrdering);
+            match slot >= |pdtypes|::BIG_FILE_CAP {
+                true -> false,
+                false -> {
+                    store_big_words(shared, path, slot << 9u64, 0u64, path.length);
+                    shared.big_file_lens[slot].store(path.length, Publish);
+                    true
+                }
+            }
+        }
+    };
+    deferred
+
+    machine store_big_words(
+        shared: @|pdtypes|::ParallelShared,
+        path: @[u8],
+        word_base: u64,
+        byte_offset: u64,
+        path_len: u64
+    )
+        terminates?
+        reaches none
+    {
+        let word_index: u64 = word_base +| (byte_offset >> 3u64);
+        let should_continue: bool8 = byte_offset < path_len && word_index < |pdtypes|::BIG_FILE_WORDS_CAP;
+        match byte_offset < path_len && word_index < |pdtypes|::BIG_FILE_WORDS_CAP {
+            false -> {},
+            true -> {
+                let word: u64 = match byte_offset <= path.length && path.length - byte_offset >= 8u64 {
+                    true -> |byte_obs|::load_u64_le(path, byte_offset),
+                    false -> pack_big_partial(path, byte_offset, path_len)
+                };
+                shared.big_file_words[word_index].store(word, NoOrdering);
+            }
+        };
+        transition should_continue {
+            true -> store_big_words(shared, path, word_base, byte_offset +| 8u64, path_len),
+            false -> {}
+        }
+    }
+
+    machine pack_big_partial(
+        path: @[u8],
+        base: u64,
+        path_len: u64
+    ) -> u64
+        reaches none
+    {
+        let byte_0: u64 = big_byte_or_zero(path, base, path_len);
+        let byte_1: u64 = big_byte_or_zero(path, base +| 1u64, path_len);
+        let byte_2: u64 = big_byte_or_zero(path, base +| 2u64, path_len);
+        let byte_3: u64 = big_byte_or_zero(path, base +| 3u64, path_len);
+        let byte_4: u64 = big_byte_or_zero(path, base +| 4u64, path_len);
+        let byte_5: u64 = big_byte_or_zero(path, base +| 5u64, path_len);
+        let byte_6: u64 = big_byte_or_zero(path, base +| 6u64, path_len);
+        let byte_7: u64 = big_byte_or_zero(path, base +| 7u64, path_len);
+        byte_0 | (byte_1 << 8u64) | (byte_2 << 16u64) | (byte_3 << 24u64) | (byte_4 << 32u64) | (byte_5 << 40u64) | (byte_6 << 48u64) | (byte_7 << 56u64)
+    }
+
+    machine big_byte_or_zero(
+        path: @[u8],
+        index: u64,
+        path_len: u64
+    ) -> u64
+        reaches none
+        ensures result <= 255u64
+    {
+        transition index < path_len && index < path.length {
+            true -> path[index] as u64,
+            false -> 0u64
+        }
+    }
+}
+
+// :DeltaScopePool: publish delta ignore rules [root_rule_count .. rule_count)
+// into the lock-free bump arena so child directories under nested .gitignore
+// scopes can still be stolen by every worker. Returns a 1-based scope ID, or 0
+// when the pool or word arena overflows.
+public machine publish_shared_rule_scope(
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal
+) -> u64
+    terminates?
+    reaches none
+{
+    let start_rule: u64 = local.root_rule_count;
+    let end_rule: u64 = local.rules.rule_count;
+    let published_scope: u64 = match end_rule <= start_rule || end_rule > 256u64 {
+        true -> 0u64,
+        false -> {
+            let delta_count: u64 = end_rule - start_rule;
+            let words_needed: u64 = count_delta_words(@local.rules, start_rule, end_rule, 0u64);
+            match words_needed == 0u64 || words_needed > |pdtypes|::RULE_ARENA_WORDS_CAP {
+                true -> 0u64,
+                false -> {
+                    let scope_index: u64 = shared.next_rule_scope.fetch_add(1u64, NoOrdering);
+                    match scope_index >= |pdtypes|::RULE_SCOPE_CAP {
+                        true -> 0u64,
+                        false -> {
+                            let word_offset: u64 = shared.next_rule_word.fetch_add(words_needed, NoOrdering);
+                            match word_offset > |pdtypes|::RULE_ARENA_WORDS_CAP || words_needed > |pdtypes|::RULE_ARENA_WORDS_CAP - word_offset {
+                                true -> 0u64,
+                                false -> {
+                                    write_delta_rules(shared, @local.rules, start_rule, end_rule, word_offset);
+                                    let meta: u64 = 0x8000_0000_0000_0000u64 | word_offset | (delta_count << 24u64) | (words_needed << 40u64);
+                                    shared.shared_rule_meta[scope_index].store(meta, Publish);
+                                    let scope_id: u64 = scope_index + 1u64;
+                                    local.shared_rule_scope = scope_id;
+                                    local.shared_rule_count = end_rule;
+                                    scope_id
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    published_scope
+
+    machine count_delta_words(
+        rules: @|wignore|::IgnoreSet,
+        index: u64,
+        end_rule: u64,
+        total: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        let should_continue: bool8 = index < end_rule && index < 256u64;
+        mutable next_index: u64 = index;
+        mutable next_total: u64 = total;
+        match index < end_rule && index < 256u64 {
+            false -> {},
+            true -> {
+                let rule: |wignore|::IgnoreRule = rules.rules[index];
+                let pattern_words: u64 = (rule.length +| 7u64) >> 3u64;
+                next_index = index + 1u64;
+                next_total = total +| 1u64 +| pattern_words;
+            }
+        };
+        transition should_continue {
+            true -> count_delta_words(rules, next_index, end_rule, next_total),
+            false -> total
+        }
+    }
+
+    machine write_delta_rules(
+        shared: @|pdtypes|::ParallelShared,
+        rules: @|wignore|::IgnoreSet,
+        index: u64,
+        end_rule: u64,
+        word_cursor: u64
+    )
+        terminates?
+        reaches none
+    {
+        let should_continue: bool8 = index < end_rule && index < 256u64 && word_cursor < |pdtypes|::RULE_ARENA_WORDS_CAP;
+        mutable next_index: u64 = index;
+        mutable next_word_cursor: u64 = word_cursor;
+        match index < end_rule && index < 256u64 && word_cursor < |pdtypes|::RULE_ARENA_WORDS_CAP {
+            false -> {},
+            true -> {
+                let rule: |wignore|::IgnoreRule = rules.rules[index];
+                let negated_bit: u64 = match rule.negated {
+                    true -> 1u64,
+                    false -> 0u64
+                };
+                let dir_only_bit: u64 = match rule.dir_only {
+                    true -> 1u64,
+                    false -> 0u64
+                };
+                let anchored_bit: u64 = match rule.anchored {
+                    true -> 1u64,
+                    false -> 0u64
+                };
+                // @Volatile: Bit layout must stay in sync with read_delta_rules below.
+                let header: u64 = (rule.length & 65535u64) | ((rule.depth & 65535u64) << 16u64) | (negated_bit << 32u64) | (dir_only_bit << 33u64) | (anchored_bit << 34u64);
+                shared.shared_rule_words[word_cursor].store(header, NoOrdering);
+                let pattern_words: u64 = (rule.length +| 7u64) >> 3u64;
+                match rule.offset <= 32768u64 && rule.length <= 32768u64 - rule.offset {
+                    true -> write_pattern_words(shared, @rules.patterns[rule.offset..rule.offset + rule.length], word_cursor + 1u64, 0u64, rule.length),
+                    false -> {}
+                };
+                next_index = index + 1u64;
+                next_word_cursor = word_cursor +| 1u64 +| pattern_words;
+            }
+        };
+        transition should_continue {
+            true -> write_delta_rules(shared, rules, next_index, end_rule, next_word_cursor),
+            false -> {}
+        }
+    }
+
+    machine write_pattern_words(
+        shared: @|pdtypes|::ParallelShared,
+        pattern: @[u8],
+        word_base: u64,
+        byte_offset: u64,
+        pattern_len: u64
+    )
+        terminates?
+        reaches none
+    {
+        let word_index: u64 = word_base +| (byte_offset >> 3u64);
+        let should_continue: bool8 = byte_offset < pattern_len && word_index < |pdtypes|::RULE_ARENA_WORDS_CAP;
+        match byte_offset < pattern_len && word_index < |pdtypes|::RULE_ARENA_WORDS_CAP {
+            false -> {},
+            true -> {
+                let word: u64 = match byte_offset <= pattern.length && pattern.length - byte_offset >= 8u64 {
+                    true -> |byte_obs|::load_u64_le(pattern, byte_offset),
+                    false -> pack_pattern_partial(pattern, byte_offset, pattern_len)
+                };
+                shared.shared_rule_words[word_index].store(word, NoOrdering);
+            }
+        };
+        transition should_continue {
+            true -> write_pattern_words(shared, pattern, word_base, byte_offset +| 8u64, pattern_len),
+            false -> {}
+        }
+    }
+
+    machine pack_pattern_partial(
+        pattern: @[u8],
+        base: u64,
+        pattern_len: u64
+    ) -> u64
+        reaches none
+    {
+        let byte_0: u64 = pattern_byte_or_zero(pattern, base, pattern_len);
+        let byte_1: u64 = pattern_byte_or_zero(pattern, base +| 1u64, pattern_len);
+        let byte_2: u64 = pattern_byte_or_zero(pattern, base +| 2u64, pattern_len);
+        let byte_3: u64 = pattern_byte_or_zero(pattern, base +| 3u64, pattern_len);
+        let byte_4: u64 = pattern_byte_or_zero(pattern, base +| 4u64, pattern_len);
+        let byte_5: u64 = pattern_byte_or_zero(pattern, base +| 5u64, pattern_len);
+        let byte_6: u64 = pattern_byte_or_zero(pattern, base +| 6u64, pattern_len);
+        let byte_7: u64 = pattern_byte_or_zero(pattern, base +| 7u64, pattern_len);
+        byte_0 | (byte_1 << 8u64) | (byte_2 << 16u64) | (byte_3 << 24u64) | (byte_4 << 32u64) | (byte_5 << 40u64) | (byte_6 << 48u64) | (byte_7 << 56u64)
+    }
+
+    machine pattern_byte_or_zero(
+        pattern: @[u8],
+        index: u64,
+        pattern_len: u64
+    ) -> u64
+        reaches none
+        ensures result <= 255u64
+    {
+        transition index < pattern_len && index < pattern.length {
+            true -> pattern[index] as u64,
+            false -> 0u64
+        }
+    }
+}
+
+// :DeltaScopePool: replay a published scope delta onto local.rules after truncating to root_rule_count.
+public machine load_shared_rule_scope(
+    shared: @|pdtypes|::ParallelShared,
+    rule_scope: u64,
+    local: @mutable |pdtypes|::WorkerLocal,
+    pattern_buf: @mutable [u8; 4096]
+) -> bool8
+    terminates?
+    reaches none
+{
+    let loaded: bool8 = match rule_scope == 0u64 || rule_scope > |pdtypes|::RULE_SCOPE_CAP {
+        true -> false,
+        false -> {
+            let meta: u64 = shared.shared_rule_meta[rule_scope - 1u64].load(Receive);
+            let ready: bool8 = (meta & 0x8000_0000_0000_0000u64) != 0u64;
+            let word_offset: u64 = meta & 0x00FF_FFFFu64;
+            let delta_count: u64 = (meta >> 24u64) & 0xFFFFu64;
+            let word_len: u64 = (meta >> 40u64) & 0x007F_FFFFu64;
+            match !ready || word_offset > |pdtypes|::RULE_ARENA_WORDS_CAP || word_len > |pdtypes|::RULE_ARENA_WORDS_CAP - word_offset {
+                true -> false,
+                false -> {
+                    let ok: bool8 = read_delta_rules(shared, word_offset, word_offset + word_len, delta_count, @mutable local.rules, pattern_buf);
+                    match ok {
+                        true -> {
+                            local.shared_rule_scope = rule_scope;
+                            local.shared_rule_count = local.rules.rule_count;
+                            true
+                        },
+                        false -> false
+                    }
+                }
+            }
+        }
+    };
+    loaded
+
+    machine read_delta_rules(
+        shared: @|pdtypes|::ParallelShared,
+        word_cursor: u64,
+        word_limit: u64,
+        remaining: u64,
+        rules: @mutable |wignore|::IgnoreSet,
+        pattern_buf: @mutable [u8; 4096]
+    ) -> bool8
+        terminates?
+        reaches none
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = word_cursor;
+        mutable next_remaining: u64 = remaining;
+        mutable result_ok: bool8 = false;
+        match {
+            remaining == 0u64 -> {
+                result_ok = true;
+            },
+            word_cursor >= word_limit || word_cursor >= |pdtypes|::RULE_ARENA_WORDS_CAP -> {
+                result_ok = false;
+            },
+            _ -> {
+                let header: u64 = shared.shared_rule_words[word_cursor].load(NoOrdering);
+                let pattern_len: u64 = header & 65535u64;
+                let depth: u64 = (header >> 16u64) & 65535u64;
+                let negated: bool8 = ((header >> 32u64) & 1u64) != 0u64;
+                let dir_only: bool8 = ((header >> 33u64) & 1u64) != 0u64;
+                let anchored: bool8 = ((header >> 34u64) & 1u64) != 0u64;
+                let pattern_words: u64 = (pattern_len +| 7u64) >> 3u64;
+                let candidate_cursor: u64 = word_cursor +| 1u64 +| pattern_words;
+                match pattern_len > 4096u64 || candidate_cursor > word_limit || candidate_cursor > |pdtypes|::RULE_ARENA_WORDS_CAP {
+                    true -> {
+                        result_ok = false;
+                    },
+                    false -> {
+                        load_pattern_words(shared, word_cursor + 1u64, 0u64, pattern_len, pattern_buf);
+                        match |wignore|::push_rule(rules, @pattern_buf[0u64..pattern_len], depth, negated, dir_only, anchored) {
+                            true -> {
+                                next_cursor = candidate_cursor;
+                                next_remaining = remaining - 1u64;
+                                should_continue = true;
+                            },
+                            false -> {
+                                result_ok = false;
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> read_delta_rules(shared, next_cursor, word_limit, next_remaining, rules, pattern_buf),
+            false -> result_ok
+        }
+    }
+
+    machine load_pattern_words(
+        shared: @|pdtypes|::ParallelShared,
+        word_base: u64,
+        byte_offset: u64,
+        pattern_len: u64,
+        out_pattern: @mutable [u8; 4096]
+    )
+        terminates?
+        reaches none
+    {
+        let word_index: u64 = word_base +| (byte_offset >> 3u64);
+        let should_continue: bool8 = byte_offset < pattern_len && word_index < |pdtypes|::RULE_ARENA_WORDS_CAP;
+        match byte_offset < pattern_len && word_index < |pdtypes|::RULE_ARENA_WORDS_CAP {
+            false -> {},
+            true -> {
+                let word: u64 = shared.shared_rule_words[word_index].load(NoOrdering);
+                match byte_offset <= 4088u64 && pattern_len - byte_offset >= 8u64 {
+                    true -> {
+                        |byte_obs|::store_u64_le(@mutable out_pattern[..], byte_offset, word);
+                    },
+                    false -> {
+                        store_pattern_byte_if(out_pattern, byte_offset, pattern_len, (word & 255u64) as u8);
+                        store_pattern_byte_if(out_pattern, byte_offset +| 1u64, pattern_len, ((word >> 8u64) & 255u64) as u8);
+                        store_pattern_byte_if(out_pattern, byte_offset +| 2u64, pattern_len, ((word >> 16u64) & 255u64) as u8);
+                        store_pattern_byte_if(out_pattern, byte_offset +| 3u64, pattern_len, ((word >> 24u64) & 255u64) as u8);
+                        store_pattern_byte_if(out_pattern, byte_offset +| 4u64, pattern_len, ((word >> 32u64) & 255u64) as u8);
+                        store_pattern_byte_if(out_pattern, byte_offset +| 5u64, pattern_len, ((word >> 40u64) & 255u64) as u8);
+                        store_pattern_byte_if(out_pattern, byte_offset +| 6u64, pattern_len, ((word >> 48u64) & 255u64) as u8);
+                        store_pattern_byte_if(out_pattern, byte_offset +| 7u64, pattern_len, ((word >> 56u64) & 255u64) as u8);
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> load_pattern_words(shared, word_base, byte_offset +| 8u64, pattern_len, out_pattern),
+            false -> {}
+        }
+    }
+
+    machine store_pattern_byte_if(
+        out_pattern: @mutable [u8; 4096],
+        index: u64,
+        limit: u64,
+        value: u8
+    )
+        reaches none
+    {
+        match index < limit && index < 4096u64 {
+            true -> {
+                out_pattern[index] = value;
+            },
+            false -> {}
+        };
+    }
+}
+
+public data PopDirResult [copy] {
+    case Got(len: u64, depth: u64, rule_scope: u64);
+    case GotFileBatch(len: u64, is_posix: bool8);
+    case Empty;
+    case Done;
+}
+
+// :SharedDirQueue: claim one published directory or file-batch slot and release its occupancy bit after copying.
+public machine pop_shared_dir(
+    shared: @|pdtypes|::ParallelShared,
+    slot_shift: u64,
+    out_path: @mutable [u8; 4096]
+) -> PopDirResult
+    terminates?
+    reaches none
+{
+    try_claim(shared, slot_shift, shared.ready_slots.load(Receive), out_path)
+
+    machine try_claim(
+        shared: @|pdtypes|::ParallelShared,
+        slot_shift: u64,
+        ready: u64,
+        out_path: @mutable [u8; 4096]
+    ) -> PopDirResult
+        terminates?
+        reaches none
+    {
+        let slot: u64 = pick_rotated_slot(ready, slot_shift);
+        mutable should_continue: bool8 = false;
+        mutable next_ready: u64 = ready;
+        mutable result_dir: PopDirResult = PopDirResult::Empty;
+        match {
+            ready == 0u64 || slot >= 64u64 -> {
+                result_dir = match shared.pending_dirs.load(Receive) == 0u64 {
+                    true -> PopDirResult::Done,
+                    false -> PopDirResult::Empty
+                };
+            },
+            _ -> {
+                let bit: u64 = 1u64 << slot;
+                let keep: u64 = bit ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+                let previous: u64 = shared.ready_slots.fetch_and(keep, Receive);
+                match (previous & bit) == 0u64 {
+                    true -> {
+                        next_ready = previous;
+                        should_continue = true;
+                    },
+                    false -> {
+                        let meta: u64 = shared.shared_dir_meta[slot].load(NoOrdering);
+                        let length: u64 = meta & 65535u64;
+                        let depth: u64 = (meta >> 16u64) & 65535u64;
+                        let rule_scope: u64 = (meta >> 32u64) & 65535u64;
+                        let is_file_batch: bool8 = (meta & |pdtypes|::SLOT_FLAG_FILE_BATCH) != 0u64;
+                        load_words(shared, slot << 9u64, 0u64, length, out_path);
+                        _ = shared.occupied_slots.fetch_and(keep, Publish);
+                        result_dir = match is_file_batch {
+                            true -> PopDirResult::GotFileBatch { len: length, is_posix: depth != 0u64 },
+                            false -> PopDirResult::Got { len: length, depth: depth, rule_scope: rule_scope }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> try_claim(shared, slot_shift, next_ready, out_path),
+            false -> result_dir
+        }
+    }
+
+    machine load_words(
+        shared: @|pdtypes|::ParallelShared,
+        word_base: u64,
+        byte_offset: u64,
+        byte_len: u64,
+        out_path: @mutable [u8; 4096]
+    )
+        terminates?
+        reaches none
+    {
+        let word_index: u64 = word_base +| (byte_offset >> 3u64);
+        let should_continue: bool8 = byte_offset < byte_len && word_index < |pdtypes|::DIR_QUEUE_WORDS_CAP;
+        match byte_offset < byte_len && word_index < |pdtypes|::DIR_QUEUE_WORDS_CAP {
+            false -> {},
+            true -> {
+                let word: u64 = shared.shared_dir_words[word_index].load(NoOrdering);
+                match byte_offset <= 4088u64 && byte_len - byte_offset >= 8u64 {
+                    true -> {
+                        |byte_obs|::store_u64_le(@mutable out_path[..], byte_offset, word);
+                    },
+                    false -> {
+                        store_byte_if(out_path, byte_offset, byte_len, (word & 255u64) as u8);
+                        store_byte_if(out_path, byte_offset +| 1u64, byte_len, ((word >> 8u64) & 255u64) as u8);
+                        store_byte_if(out_path, byte_offset +| 2u64, byte_len, ((word >> 16u64) & 255u64) as u8);
+                        store_byte_if(out_path, byte_offset +| 3u64, byte_len, ((word >> 24u64) & 255u64) as u8);
+                        store_byte_if(out_path, byte_offset +| 4u64, byte_len, ((word >> 32u64) & 255u64) as u8);
+                        store_byte_if(out_path, byte_offset +| 5u64, byte_len, ((word >> 40u64) & 255u64) as u8);
+                        store_byte_if(out_path, byte_offset +| 6u64, byte_len, ((word >> 48u64) & 255u64) as u8);
+                        store_byte_if(out_path, byte_offset +| 7u64, byte_len, ((word >> 56u64) & 255u64) as u8);
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> load_words(shared, word_base, byte_offset +| 8u64, byte_len, out_path),
+            false -> {}
+        }
+    }
+
+    machine store_byte_if(
+        out_path: @mutable [u8; 4096],
+        index: u64,
+        limit: u64,
+        value: u8
+    )
+        reaches none
+    {
+        match index < limit && index < 4096u64 {
+            true -> {
+                out_path[index] = value;
+            },
+            false -> {}
+        };
+    }
+}
+
+public machine try_stdout_lock(
+    shared: @|pdtypes|::ParallelShared
+) -> bool8
+    reaches none
+{
+    let acquired: bool8 = match shared.stdout_lock.compare_exchange(0u64, 1u64, Receive, NoOrdering) {
+        |atomic_layout|::AtomicCompareExchangeOutcome::Exchanged -> true,
+        |atomic_layout|::AtomicCompareExchangeOutcome::Mismatched { observed as _ } -> false
+    };
+    acquired
+}
+
+// A mandatory flush must own the writer even if a pipe blocks for a long
+// time. Poll the cached word before retrying a read-modify-write.
+public machine acquire_stdout_lock(
+    shared: @|pdtypes|::ParallelShared
+)
+    terminates?
+    reaches none
+{
+    let acquired: bool8 = shared.stdout_lock.load(NoOrdering) == 0u64 && try_stdout_lock(shared);
+    match acquired {
+        true -> {},
+        false -> {
+            |cache_hints|::cpu_pause();
+        }
+    };
+    transition !acquired {
+        true -> acquire_stdout_lock(shared),
+        false -> {}
+    }
+}
+
+public machine release_stdout_lock(
+    shared: @|pdtypes|::ParallelShared
+)
+    reaches none
+{
+    shared.stdout_lock.store(0u64, Publish);
+}
+
+public machine flush_stdout_locked(
+    shared: @|pdtypes|::ParallelShared,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    match writer.buffer_pos == 0u64 {
+        true -> {},
+        false -> {
+            acquire_stdout_lock(shared);
+            _ = |output|::flush_buffer(@mutable writer.buffer_pos, out_buf);
+            release_stdout_lock(shared);
+        }
+    };
+}
+
+public machine maybe_flush_stdout(
+    shared: @|pdtypes|::ParallelShared,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    match {
+        writer.buffer_pos < |pdtypes|::WORKER_FLUSH_THRESHOLD -> {},
+        writer.buffer_pos >= |pdtypes|::WORKER_OUT_CAP - 8192u64 -> flush_stdout_locked(shared, writer, out_buf),
+        // Keep searching if another worker is writing and there is still
+        // headroom for a full path, a short record and formatting.
+        try_stdout_lock(shared) -> {
+            _ = |output|::flush_buffer(@mutable writer.buffer_pos, out_buf);
+            release_stdout_lock(shared);
+        },
+        _ -> {}
+    };
+}
+
+// A record that can span writes must hold the output lock through its
+// terminator. Allow space for the longest path, line number and ANSI escapes.

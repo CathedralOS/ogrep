@@ -1,0 +1,1042 @@
+// Pattern collection, prefilter selection, Unicode-folded Teddy expansion, and
+// matcher compilation for `source/application/`.
+
+use source/application/cli.omg;
+use source/foundation/types.omg;
+use source/subsystems/matching/kernels/motif_filter.omg as motif;
+use source/subsystems/matching/kernels/types.omg as ktypes;
+use source/subsystems/matching/literal.omg;
+use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/teddy/teddy.omg;
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use source/subsystems/matching/unicode.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/slice.omg as slices;
+use {system}/filesystem/filesystem.omg as fs;
+use source/subsystems/traversal/walker/paths.omg as wpaths;
+
+public const PATTERN_BYTES_CAP: u64 = 0x0010_0000u64; // 1 MiB
+
+public const MAX_ARGV_COUNT: u64 = 256u64;
+public const ARGV_BYTES_CAP: u64 = 0x0001_0000u64; // 64 KiB
+public const PATH_STORAGE_CAP: u64 = 0x0400_0000u64; // 64 MiB
+public const FILE_LIST_CAP: u64 = 0x0008_0000u64; // 512K entries
+public const MULTILINE_CAP: u64 = 0x0400_0000u64; // 64 MiB
+public const READ_BUFFER_CAP: u64 = 0x0080_0000u64; // 8 MiB
+public const STDIN_BUFFER_CAP: u64 = 0x0100_0000u64; // 16 MiB
+public const STDOUT_BUFFER_CAP: u64 = 0x0004_0000u64; // 256 KiB
+public const TRANSCODE_RAW_CHUNK_CAP: u64 = 0x0001_0000u64; // 64 KiB
+public const TRANSCODE_UTF8_CHUNK_CAP: u64 = 0x0004_0000u64; // 256 KiB
+public const TRANSCODE_SLICE_BUFFER_CAP: u64 = 0x0010_0000u64; // 1 MiB
+public const BINARY_CHECK_BYTES: u64 = 0x2000u64; // 8 KiB
+
+public data ArgvTable {
+    count: u64; // Populated entries in spans; invariant: count <= MAX_ARGV_COUNT (256).
+    used: u64; // Next free byte offset in argv_bytes; invariant: used <= ARGV_BYTES_CAP.
+    spans: [|types|::MatchSpan; 256]; // Half-open [start, end) byte ranges into argv_bytes, indexed by argv slot.
+}
+
+public machine argv_slice<'view>(
+    argv_bytes: @'view [u8],
+    table: @ArgvTable,
+    argument_index: u64
+) -> @'view [u8]
+    reaches none
+{
+    let result_slice: @'view [u8] = match argument_index < table.count && argument_index < MAX_ARGV_COUNT {
+        false -> @argv_bytes[0u64..0u64],
+        true -> {
+            let span: |types|::MatchSpan = table.spans[argument_index];
+            match span.start <= span.end && span.end <= argv_bytes.length {
+                true -> @argv_bytes[span.start..span.end],
+                false -> @argv_bytes[0u64..0u64]
+            }
+        }
+    };
+    result_slice
+}
+
+public data PatternSet {
+    starts: [u64; 256]; // Start byte offset of each collected pattern inside the packed storage buffer.
+    lengths: [u64; 256]; // Byte length of each pattern (trailing CR stripped on --pattern-file lines).
+    count: u64; // Active pattern entries; invariant: count <= 256.
+    used: u64; // Total bytes written into pattern storage; invariant: used <= PATTERN_BYTES_CAP.
+}
+
+public data MatcherKind [copy] {
+    case PureLiteral;
+    case RegexPrefiltered;
+    case RegexDirect;
+    case TeddyPureMulti;
+    case TeddyPrefiltered;
+}
+
+public data CompiledMatcher {
+    // Active engine tier & case mode (decided once in init_matcher / configure_regex_matcher)
+    kind: MatcherKind; // Selects which prefilter and verifier fields below are live.
+    case_insensitive: bool8; // Effective case fold after resolving CaseMode::Smart against pattern bytes.
+
+    // Literal & multi-literal prefilters (live per kind; literal_bytes stores <= 64B hint prefix)
+    literal_searcher: |ktypes|::LiteralSearcher;
+    teddy_searcher: |ttypes|::TeddySearcher;
+    literal_bytes: [u8; 64]; // Extracted regex prefix or leading 64B of a fixed literal; full literal stays in `pattern`.
+    literal_len: u64; // Valid prefix bytes in literal_bytes; invariant: literal_len <= 64.
+
+    // Regex engine state (live for RegexPrefiltered, RegexDirect, TeddyPrefiltered, multiline, and Unicode literals)
+    program: |rtypes|::RegexProgram; // Compiled Thompson VM / anchored-suffix bytecode.
+    scratch: |rtypes|::RegexScratch; // Per-searcher lazy DFA cache and VM thread lists; never shared across threads.
+    dfa_ok: bool8; // True when lazy DFA preparation succeeded; false falls back to Thompson VM.
+    range_exact_line: bool8; // True when an AsciiRangeRun prefilter hit is exact for boolean line match.
+    motif_plan: |motif|::MotifFilterPlan; // Tier 3 two-stage SIMD motif filter plan for RegexDirect patterns.
+    motif_candidates: [|motif|::CandidateSpan; 128]; // Reusable Stage 1 -> Stage 2 candidate batch buffer.
+}
+
+public machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    reaches none
+    ensures result <= left && result <= right
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+public machine max_u64(
+    left: u64,
+    right: u64
+) -> u64
+    reaches none
+    ensures result >= left && result >= right
+{
+    transition left >= right {
+        true -> left,
+        false -> right
+    }
+}
+
+public machine delimiter_byte(
+    null_data: bool8
+) -> u8
+    reaches none
+{
+    transition null_data {
+        true -> 0u8,
+        false -> 10u8
+    }
+}
+
+public machine strip_trailing_cr(
+    line: @[u8],
+    null_data: bool8
+) -> @[u8]
+    reaches none
+{
+    transition !null_data && line.length > 0u64 && line[line.length - 1u64] == 13u8 {
+        true -> @line[0u64..(line.length - 1u64)],
+        false -> line
+    }
+}
+
+public machine check_word_boundary_mode(
+    line: @[u8],
+    start: u64,
+    end: u64,
+    use_unicode: bool8
+) -> bool8
+    reaches none
+{
+    let result_value: bool8 = match start <= end && end <= line.length {
+        false -> false,
+        true -> {
+            let before_non_ascii: bool8 = use_unicode && start > 0u64 && line[start - 1u64] >= 128u8;
+            let after_non_ascii: bool8 = use_unicode && end < line.length && line[end] >= 128u8;
+            match !before_non_ascii && !after_non_ascii {
+                true -> |literal|::check_word_boundary(line, start, end),
+                false -> {
+                    let before_ok: bool8 = match start == 0u64 {
+                        true -> true,
+                        false -> {
+                            let previous_codepoint: |unicode|::DecodedCodepoint = |unicode|::decode_utf8_prev(line, start);
+                            !previous_codepoint.valid || !|unicode|::unicode_is_word(previous_codepoint.codepoint)
+                        }
+                    };
+                    let after_ok: bool8 = match end >= line.length {
+                        true -> true,
+                        false -> {
+                            let next: |unicode|::DecodedCodepoint = |unicode|::decode_utf8(line, end);
+                            !next.valid || !|unicode|::unicode_is_word(next.codepoint)
+                        }
+                    };
+                    before_ok && after_ok
+                }
+            }
+        }
+    };
+    result_value
+}
+
+public machine is_binary_buffer(
+    content: @[u8],
+    config: @|types|::SearchConfig
+) -> bool8
+    reaches none
+{
+    let result_value: bool8 = match config.binary_as_text || config.binary_detect || config.null_delimited {
+        true -> false,
+        false -> {
+            let check_length: u64 = min_u64(content.length, BINARY_CHECK_BYTES);
+            |literal|::contains_nul_byte(@content[0u64..check_length])
+        }
+    };
+    result_value
+}
+
+public machine pattern_slice<'view>(
+    argv_bytes: @'view [u8],
+    table: @ArgvTable,
+    span: |cli|::PatternSpan
+) -> @'view [u8]
+    reaches none
+{
+    let argument: @'view [u8] = argv_slice(argv_bytes, table, span.argument_index);
+    transition span.start <= span.end && span.end <= argument.length {
+        true -> @argument[span.start..span.end],
+        false -> @argv_bytes[0u64..0u64]
+    }
+}
+
+public machine add_pattern(
+    patterns: @mutable PatternSet,
+    start: u64,
+    length: u64
+) -> bool8
+    reaches none
+{
+    let index: u64 = patterns.count;
+    let added: bool8 = match index < 256u64 {
+        false -> false,
+        true -> {
+            patterns.starts[index] = start;
+            patterns.lengths[index] = length;
+            patterns.count = index + 1u64;
+            true
+        }
+    };
+    added
+}
+
+public machine split_patterns(
+    storage: @[u8],
+    start: u64,
+    patterns: @mutable PatternSet
+) -> bool8
+    terminates?
+    reaches none
+{
+    mutable finished: bool8 = false;
+    mutable finished_value: bool8 = false;
+    mutable next_start: u64 = storage.length;
+    match start >= storage.length {
+        true -> {
+            finished = true;
+            finished_value = true;
+        },
+        false -> {
+            let end: u64 = match |literal|::find_byte(storage, 10u8, start) {
+                |types|::FindOffsetResult::Found { offset } -> offset,
+                |types|::FindOffsetResult::NotFound -> storage.length
+            };
+            match start <= end && end <= storage.length {
+                false -> {
+                    finished = true;
+                    finished_value = false;
+                },
+                true -> {
+                    let line: @[u8] = strip_trailing_cr(@storage[start..end], false);
+                    match add_pattern(patterns, start, line.length) {
+                        false -> {
+                            finished = true;
+                            finished_value = false;
+                        },
+                        true -> {
+                            next_start = end +| 1u64;
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition finished || next_start <= start {
+        true -> finished_value,
+        false -> split_patterns(storage, next_start, patterns)
+    }
+}
+
+// Merge the two argv lists in argument order. This also preserves branch
+// priority for overlapping matches with --only-matches and --count-matches.
+public machine collect_patterns(
+    argv_bytes: @[u8],
+    table: @ArgvTable,
+    parsed: @|cli|::ParseOutcome,
+    pattern_index: u64,
+    file_index: u64,
+    storage: @mutable [u8],
+    patterns: @mutable PatternSet
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let start: u64 = patterns.used;
+    mutable finished: bool8 = false;
+    mutable finished_error: |types|::SearchError = |types|::SearchError::None;
+    mutable next_pattern_index: u64 = pattern_index;
+    mutable next_file_index: u64 = file_index;
+    match {
+        pattern_index >= parsed.pattern_count && file_index >= parsed.pattern_file_count -> {
+            finished = true;
+            finished_error = |types|::SearchError::None;
+        },
+        start >= storage.length || parsed.pattern_count > 64u64 || parsed.pattern_file_count > 16u64 -> {
+            finished = true;
+            finished_error = |types|::SearchError::CapacityExceeded;
+        },
+        _ -> {
+            let span: |cli|::PatternSpan = match pattern_index > 0u64 && pattern_index < 64u64 {
+                true -> parsed.additional_patterns[pattern_index - 1u64],
+                false -> parsed.pattern_span
+            };
+            match file_index < parsed.pattern_file_count && file_index < 16u64 && (pattern_index >= parsed.pattern_count || parsed.pattern_files[file_index].argument_index < span.argument_index) {
+                true -> {
+                    let path: @[u8] = pattern_slice(argv_bytes, table, parsed.pattern_files[file_index]);
+                    match blocks? |wpaths|::read_file(path, @mutable storage[start..storage.length]) {
+                        |fs|::IoResult::Error { kind as _ } -> {
+                            finished = true;
+                            finished_error = |types|::SearchError::IoError;
+                        },
+                        |fs|::IoResult::Ok { count } -> {
+                            let end: u64 = start +| count;
+                            match end < storage.length && split_patterns(@storage[0u64..end], start, patterns) {
+                                false -> {
+                                    finished = true;
+                                    finished_error = |types|::SearchError::CapacityExceeded;
+                                },
+                                true -> {
+                                    patterns.used = end;
+                                    next_file_index = file_index + 1u64;
+                                }
+                            };
+                        }
+                    };
+                },
+                false -> {
+                    let pattern: @[u8] = pattern_slice(argv_bytes, table, span);
+                    let end: u64 = start +| pattern.length;
+                    match end < storage.length && add_pattern(patterns, start, pattern.length) {
+                        false -> {
+                            finished = true;
+                            finished_error = |types|::SearchError::CapacityExceeded;
+                        },
+                        true -> {
+                            _ = |slices|::copy_bytes_range(pattern, storage, 0u64, start, pattern.length);
+                            patterns.used = end;
+                            next_pattern_index = pattern_index +| 1u64;
+                        }
+                    };
+                }
+            };
+        }
+    };
+    let advanced: bool8 = (next_pattern_index > pattern_index && next_file_index >= file_index) || (next_pattern_index >= pattern_index && next_file_index > file_index);
+    transition finished || !advanced || (pattern_index >= parsed.pattern_count && file_index >= parsed.pattern_file_count) {
+        true -> finished_error,
+        false -> blocks? collect_patterns(argv_bytes, table, parsed, next_pattern_index, next_file_index, storage, patterns)
+    }
+}
+
+public machine copy_hint_bytes(
+    destination: @mutable [u8; 64],
+    source: @[u8],
+    length: u64
+) -> u64
+    reaches none
+    ensures result <= 64u64
+{
+    let count: u64 = min_u64(min_u64(length, 64u64), source.length);
+    _ = |slices|::copy_bytes_range(source, @mutable destination[..], 0u64, 0u64, count);
+    count
+}
+
+public machine multi_hint_is_pure_ascii(
+    hint: @|rtypes|::MultiLiteralHint
+) -> bool8
+    terminates?
+    reaches none
+{
+    check_pattern(hint, 0u64)
+
+    machine check_pattern(
+        hint: @|rtypes|::MultiLiteralHint,
+        index: u64
+    ) -> bool8
+        terminates?
+        reaches none
+    {
+        let current_ok: bool8 = match index < hint.pattern_count && index < 64u64 {
+            false -> true,
+            true -> {
+                let start: u64 = hint.pattern_starts[index];
+                let length: u64 = hint.pattern_lengths[index];
+                start <= 4096u64 && length <= 4096u64 - start && |unicode|::is_pure_ascii(@hint.pattern_bytes[start..(start + length)])
+            }
+        };
+        transition {
+            index >= hint.pattern_count || index >= 64u64 -> true,
+            !current_ok -> false,
+            _ -> check_pattern(hint, index + 1u64)
+        }
+    }
+}
+
+public machine multi_hint_contains_byte(
+    hint: @|rtypes|::MultiLiteralHint,
+    target: u8
+) -> bool8
+    terminates?
+    reaches none
+{
+    check_pattern(hint, target, 0u64)
+
+    machine check_pattern(
+        hint: @|rtypes|::MultiLiteralHint,
+        target: u8,
+        index: u64
+    ) -> bool8
+        terminates?
+        reaches none
+    {
+        let current_hit: bool8 = match index < hint.pattern_count && index < 64u64 {
+            false -> false,
+            true -> {
+                let start: u64 = hint.pattern_starts[index];
+                let length: u64 = hint.pattern_lengths[index];
+                match start <= 4096u64 && length <= 4096u64 - start {
+                    false -> true,
+                    true ->
+                        match |literal|::find_byte(@hint.pattern_bytes[start..(start + length)], target, 0u64) {
+                            |types|::FindOffsetResult::Found { offset as _ } -> true,
+                            |types|::FindOffsetResult::NotFound -> false
+                        }
+                }
+            }
+        };
+        transition {
+            index >= hint.pattern_count || index >= 64u64 -> false,
+            current_hit -> true,
+            _ -> check_pattern(hint, target, index + 1u64)
+        }
+    }
+}
+
+public machine fill_hint_byte(
+    destination: @mutable [u8; 64],
+    fill_value: u8,
+    length: u64
+) -> u64
+    reaches none
+{
+    let clamped: u64 = min_u64(length, 64u64);
+    fill_step(destination, fill_value, clamped, 0u64);
+    clamped
+
+    machine fill_step(
+        destination: @mutable [u8; 64],
+        fill_value: u8,
+        limit: u64,
+        index: u64
+    )
+        requires limit <= 64u64 && index <= limit
+        reaches none
+        terminates by limit - index
+    {
+        match index < limit {
+            true -> {
+                destination[index] = fill_value;
+            },
+            false -> {}
+        };
+        transition index < limit {
+            true -> fill_step(destination, fill_value, limit, index + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine configure_regex_matcher(
+    matcher: @mutable CompiledMatcher,
+    config: @|types|::SearchConfig
+)
+    terminates?
+    reaches none
+{
+    matcher.range_exact_line = false;
+    let hint: |rtypes|::LiteralHint = |regex|::literal_hint(@matcher.program);
+    let multi_hint: |rtypes|::MultiLiteralHint = |regex|::multi_literal_hint(@matcher.program);
+    let r_hint: |rtypes|::RangeHint = |regex|::range_hint(@matcher.program);
+    let p_hint: |rtypes|::PrefilterHint = |regex|::prefilter_hint(@matcher.program);
+    let delim: u8 = delimiter_byte(config.null_delimited);
+    let pure_ascii_single: bool8 = !config.unicode || !hint.prefix_case_insensitive || (hint.prefix_len <= 64u64 && |unicode|::is_pure_ascii(@hint.prefix[0u64..hint.prefix_len]));
+    let try_teddy: bool8 = multi_hint.active && (!multi_hint.line_anchored || (!config.multiline && !config.whole_line)) && (!config.unicode || !multi_hint.case_insensitive
+        || multi_hint_is_pure_ascii(@multi_hint)) && !multi_hint_contains_byte(@multi_hint, delim);
+    let teddy: |ttypes|::TeddySearcher = match try_teddy {
+        true ->
+            |teddy|::prepare_teddy_anchored(
+                @multi_hint.pattern_bytes[..],
+                @multi_hint.pattern_starts[..],
+                @multi_hint.pattern_lengths[..],
+                multi_hint.pattern_count,
+                multi_hint.case_insensitive,
+                multi_hint.line_anchored,
+                delim
+            ),
+        false -> {
+            mutable empty_teddy: |ttypes|::TeddySearcher;
+            empty_teddy
+        }
+    };
+    let range_span: u8 = r_hint.range_hi -% r_hint.range_lo;
+    let range_covers_common_lower: bool8 = r_hint.range_lo <= 105u8 && r_hint.range_hi >= 115u8 && range_span >= 12u8;
+    let range_is_selective: bool8 = !range_covers_common_lower && (!r_hint.fold_ascii || range_span <= 11u8);
+    let use_range_prefilter: bool8 = r_hint.active && range_is_selective && (r_hint.min_run >= 2u64 || range_span <= 15u8);
+    let weak_literal_hint: bool8 = !hint.has_literal || (hint.prefix_len == 1u64 && !hint.is_prefix && r_hint.min_run >= 3u64);
+    let p_is_non_ascii: bool8 = (p_hint.kind in |rtypes|::PrefilterKind::NonAscii) && (!hint.has_literal || !pure_ascii_single || hint.prefix_len <= 1u64);
+    let p_is_line_lit: bool8 = !config.multiline && !config.whole_line && (p_hint.kind in |rtypes|::PrefilterKind::LineAnchoredLit) && p_hint.anchors.count >= 1u64;
+    let p_is_line_end: bool8 = !config.multiline && !config.whole_line && (p_hint.kind in |rtypes|::PrefilterKind::LineEndLit) && p_hint.anchors.count >= 1u64
+        && p_hint.anchors.count <= 2u64;
+    let p_is_bw: bool8 = (p_hint.kind in |rtypes|::PrefilterKind::BoundedWindow) && p_hint.anchors.count >= 1u64 && p_hint.min_run >= 2u64 && (!hint.has_literal
+        || hint.prefix_len <= 8u64);
+    let strong_contiguous_lit: bool8 = hint.has_literal && hint.prefix_len >= 3u64 && hint.prefix_len <= 64u64 && pure_ascii_single;
+    let p_is_sparse: bool8 = (p_hint.kind in |rtypes|::PrefilterKind::SparseAnchors) && p_hint.anchors.count >= 2u64 && p_hint.min_run >= 2u64;
+    let p_is_class_pair: bool8 = (p_hint.kind in |rtypes|::PrefilterKind::ClassPair) && p_hint.class_pair.run1 >= 1u64 && p_hint.class_pair.run2 >= 1u64
+        && (!hint.has_literal || hint.prefix_len < 2u64);
+    let p_is_shufti: bool8 = (p_hint.kind in |rtypes|::PrefilterKind::ShuftiRun) && p_hint.min_run >= 2u64 && (!hint.has_literal || (hint.prefix_len == 1u64
+        && !hint.is_prefix && p_hint.min_run >= 3u64));
+    let p_is_line_cls: bool8 = !config.multiline && !config.whole_line && (p_hint.kind in |rtypes|::PrefilterKind::LineAnchoredClass) && (!hint.has_literal
+        || hint.prefix_len < 2u64);
+    let p_is_lit_cls: bool8 = (p_hint.kind in |rtypes|::PrefilterKind::LiteralClassPair) && p_hint.min_run >= 2u64 && (!hint.has_literal || hint.prefix_len < 2u64);
+    match {
+        hint.is_pure_literal && !config.whole_word && !config.whole_line && hint.prefix_len <= 64u64 && pure_ascii_single -> {
+            matcher.kind = MatcherKind::PureLiteral;
+            matcher.case_insensitive = hint.prefix_case_insensitive;
+            let saved_length: u64 = copy_hint_bytes(@mutable matcher.literal_bytes, @hint.prefix[0u64..hint.prefix_len], hint.prefix_len);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_literal_searcher(@matcher.literal_bytes[0u64..saved_length], hint.prefix_case_insensitive);
+        },
+        teddy.valid -> {
+            matcher.teddy_searcher = teddy;
+            matcher.literal_len = 0u64;
+            match multi_hint.is_pure_multi_literal && !config.whole_word && !config.whole_line {
+                true -> {
+                    matcher.kind = MatcherKind::TeddyPureMulti;
+                    matcher.case_insensitive = multi_hint.case_insensitive;
+                    matcher.dfa_ok = false;
+                },
+                false -> {
+                    matcher.kind = MatcherKind::TeddyPrefiltered;
+                    matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+                }
+            };
+        },
+        p_is_non_ascii -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, 128u8, 1u64);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_non_ascii_searcher();
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_line_lit -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, p_hint.anchors.bytes[0u64], p_hint.anchors.count);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_line_anchored_lit_searcher(delim, p_hint.anchors.count, @p_hint.anchors.bytes, @p_hint.anchors.folds);
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_line_end -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, p_hint.anchors.bytes[0u64], p_hint.anchors.count);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_line_end_lit_searcher(delim, p_hint.anchors.count, @p_hint.anchors.bytes, @p_hint.anchors.folds);
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_bw -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, p_hint.bounded_window.lit1_byte, p_hint.min_run);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_bounded_window_searcher(
+                p_hint.min_run,
+                p_hint.bounded_window.lit1_byte,
+                p_hint.bounded_window.lit1_fold,
+                p_hint.bounded_window.lit1_offset,
+                p_hint.bounded_window.lit2_byte,
+                p_hint.bounded_window.lit2_fold,
+                p_hint.bounded_window.min_gap,
+                p_hint.bounded_window.max_gap,
+                p_hint.anchors.count,
+                @p_hint.anchors.offsets,
+                @p_hint.anchors.bytes,
+                @p_hint.anchors.folds,
+                p_hint.bounded_window.lit2_count,
+                p_hint.bounded_window.lit2_best_offset,
+                p_hint.bounded_window.lit2_bytes_packed,
+                p_hint.bounded_window.lit2_folds_packed,
+                p_hint.bounded_window.no_newline_gap
+            );
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line && !config.null_delimited;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        strong_contiguous_lit -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = copy_hint_bytes(@mutable matcher.literal_bytes, @hint.prefix[0u64..hint.prefix_len], hint.prefix_len);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_literal_searcher(@matcher.literal_bytes[0u64..saved_length], hint.prefix_case_insensitive);
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_sparse -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, p_hint.anchors.bytes[0u64], p_hint.min_run);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_sparse_anchors_searcher(
+                p_hint.min_run,
+                p_hint.anchors.count,
+                @p_hint.anchors.offsets,
+                @p_hint.anchors.bytes,
+                @p_hint.anchors.folds,
+                p_hint.anchors.class_offset,
+                p_hint.class_mask.bits0,
+                p_hint.class_mask.bits1
+            );
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_line_cls && (!use_range_prefilter || r_hint.min_run < 3u64) -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, 48u8, 1u64);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_line_anchored_class_searcher(delim, p_hint.class_mask.bits0, p_hint.class_mask.bits1);
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_class_pair && (p_hint.is_exact_line || !use_range_prefilter || r_hint.min_run < 4u64) -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, 65u8, p_hint.min_run);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_class_pair_searcher(
+                p_hint.class_pair.class1_bits0,
+                p_hint.class_pair.class1_bits1,
+                p_hint.class_pair.run1,
+                p_hint.class_pair.class2_bits0,
+                p_hint.class_pair.class2_bits1,
+                p_hint.class_pair.run2
+            );
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        use_range_prefilter && weak_literal_hint -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, r_hint.range_lo, r_hint.min_run);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_range_searcher(r_hint.range_lo, r_hint.range_hi, r_hint.min_run, r_hint.fold_ascii);
+            matcher.range_exact_line = r_hint.is_pure_range_run && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_shufti -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, 48u8, p_hint.min_run);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_shufti_searcher(p_hint.class_mask.bits0, p_hint.class_mask.bits1, p_hint.min_run);
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_class_pair -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, 65u8, p_hint.min_run);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_class_pair_searcher(
+                p_hint.class_pair.class1_bits0,
+                p_hint.class_pair.class1_bits1,
+                p_hint.class_pair.run1,
+                p_hint.class_pair.class2_bits0,
+                p_hint.class_pair.class2_bits1,
+                p_hint.class_pair.run2
+            );
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_line_cls -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, 48u8, 1u64);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_line_anchored_class_searcher(delim, p_hint.class_mask.bits0, p_hint.class_mask.bits1);
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line;
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        p_is_lit_cls -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = fill_hint_byte(@mutable matcher.literal_bytes, p_hint.lit_class.lit_byte, p_hint.min_run);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_literal_class_pair_searcher(
+                p_hint.min_run,
+                p_hint.lit_class.lit_byte,
+                p_hint.lit_class.lit_fold,
+                p_hint.lit_class.lit_offset,
+                p_hint.lit_class.class_offset,
+                p_hint.class_mask.bits0,
+                p_hint.class_mask.bits1,
+                p_hint.anchors.count,
+                @p_hint.anchors.offsets,
+                @p_hint.anchors.bytes,
+                @p_hint.anchors.folds
+            );
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        hint.has_literal && hint.prefix_len > 0u64 && hint.prefix_len <= 64u64 && pure_ascii_single -> {
+            matcher.kind = MatcherKind::RegexPrefiltered;
+            let saved_length: u64 = copy_hint_bytes(@mutable matcher.literal_bytes, @hint.prefix[0u64..hint.prefix_len], hint.prefix_len);
+            matcher.literal_len = saved_length;
+            matcher.literal_searcher = |literal|::prepare_literal_searcher(@matcher.literal_bytes[0u64..saved_length], hint.prefix_case_insensitive);
+            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+        },
+        _ -> {
+            matcher.kind = MatcherKind::RegexDirect;
+            matcher.literal_len = 0u64;
+            let dfa_ok: bool8 = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+            matcher.dfa_ok = dfa_ok;
+            let so_filter: |rtypes|::ShiftOrFilter = match dfa_ok {
+                true -> |regex|::shift_or_filter(@matcher.scratch),
+                false ->
+                    |rtypes|::ShiftOrFilter {
+                        active: false,
+                        min_match_len: 0u64,
+                        has_motif: false,
+                        run_a: 0u64,
+                        min_count: 0u64,
+                        a_bits0: 0u64,
+                        a_bits1: 0u64,
+                        b_bits0: 0u64,
+                        b_bits1: 0u64
+                    }
+            };
+            matcher.motif_plan = match dfa_ok && so_filter.has_motif && !config.invert_match && !config.null_delimited {
+                true ->
+                    |literal|::prepare_motif_filter_plan(
+                        so_filter.run_a,
+                        so_filter.min_count,
+                        so_filter.min_match_len,
+                        so_filter.a_bits0,
+                        so_filter.a_bits1,
+                        so_filter.b_bits0,
+                        so_filter.b_bits1
+                    ),
+                false -> |literal|::empty_motif_filter_plan()
+            };
+        }
+    };
+}
+
+public machine is_plain_regex_literal(
+    pattern: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_meta(pattern, 0u64)
+
+    machine scan_meta(
+        bytes: @[u8],
+        index: u64
+    ) -> bool8
+        requires index <= bytes.length
+        reaches none
+        terminates by bytes.length - index
+    {
+        let done: bool8 = index >= bytes.length;
+        let is_meta: bool8 = match done {
+            true -> false,
+            false -> {
+                let ch: u8 = bytes[index];
+                ch == 92u8 || ch == 46u8 || ch == 94u8 || ch == 36u8 || ch == 42u8 || ch == 43u8 || ch == 63u8 || ch == 40u8 || ch == 41u8 || ch == 91u8
+                    || ch == 93u8 || ch == 123u8 || ch == 125u8 || ch == 124u8
+            }
+        };
+        transition {
+            done -> true,
+            is_meta -> false,
+            _ -> scan_meta(bytes, index + 1u64)
+        }
+    }
+}
+
+// Expand the first 1..=3 UTF-8 codepoints of a case-insensitive non-ASCII literal
+// into exact UTF-8 prefix combinations (2..=32 patterns) and install Slim Teddy
+// (`TeddyPrefiltered`, exact byte mode). Eliminates the 100x+ slowdown when
+// `PrefilterKind::NonAscii` matches every non-ASCII line in multilingual UTF-8 text.
+public machine try_upgrade_unicode_fold_teddy(
+    matcher: @mutable CompiledMatcher,
+    pattern: @[u8]
+)
+    reaches none
+{
+    let is_non_ascii_fallback: bool8 = (matcher.kind in MatcherKind::RegexPrefiltered) && (matcher.literal_searcher.scan_kind in |ktypes|::LiteralScanKind::NonAscii);
+    match is_non_ascii_fallback && pattern.length > 0u64 {
+        false -> {},
+        true -> {
+            mutable cp0_equivs: [u32; 4];
+            mutable cp1_equivs: [u32; 4];
+            mutable cp2_equivs: [u32; 4];
+            let d0: |unicode|::DecodedCodepoint = |unicode|::decode_utf8(pattern, 0u64);
+            match d0.valid && d0.width > 0u64 && d0.width <= pattern.length {
+                false -> {},
+                true -> {
+                    let count0: u64 = |unicode|::unicode_fold_equivalents(d0.codepoint, @mutable cp0_equivs);
+                    let pos1: u64 = d0.width;
+                    let d1: |unicode|::DecodedCodepoint = match pos1 < pattern.length {
+                        true -> |unicode|::decode_utf8(pattern, pos1),
+                        false -> |unicode|::DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false }
+                    };
+                    let has1: bool8 = d1.valid && d1.width > 0u64 && d1.width <= pattern.length - pos1;
+                    let raw_count1: u64 = match has1 {
+                        true -> |unicode|::unicode_fold_equivalents(d1.codepoint, @mutable cp1_equivs),
+                        false -> 1u64
+                    };
+                    let use1: bool8 = has1 && (count0 *| raw_count1) <= 32u64;
+                    let count1: u64 = match use1 {
+                        true -> raw_count1,
+                        false -> 1u64
+                    };
+                    let pos2: u64 = match use1 {
+                        true -> pos1 +| d1.width,
+                        false -> pattern.length
+                    };
+                    let d2: |unicode|::DecodedCodepoint = match use1 && pos2 < pattern.length {
+                        true -> |unicode|::decode_utf8(pattern, pos2),
+                        false -> |unicode|::DecodedCodepoint { codepoint: 0u32, width: 0u64, valid: false }
+                    };
+                    let has2: bool8 = use1 && d2.valid && d2.width > 0u64 && d2.width <= pattern.length - pos2;
+                    let raw_count2: u64 = match has2 {
+                        true -> |unicode|::unicode_fold_equivalents(d2.codepoint, @mutable cp2_equivs),
+                        false -> 1u64
+                    };
+                    let use2: bool8 = has2 && (count0 *| count1 *| raw_count2) <= 32u64;
+                    let count2: u64 = match use2 {
+                        true -> raw_count2,
+                        false -> 1u64
+                    };
+                    let total_combos: u64 = count0 *| count1 *| count2;
+                    match total_combos >= 2u64 && total_combos <= 32u64 {
+                        false -> {},
+                        true -> {
+                            mutable packed: [u8; 512];
+                            mutable starts: [u64; 32];
+                            mutable lengths: [u64; 32];
+                            let built: u64 = build_combos(
+                                @cp0_equivs,
+                                count0,
+                                use1,
+                                @cp1_equivs,
+                                count1,
+                                use2,
+                                @cp2_equivs,
+                                count2,
+                                @mutable packed[..],
+                                @mutable starts,
+                                @mutable lengths,
+                                0u64,
+                                0u64,
+                                0u64
+                            );
+                            match built >= 2u64 && built <= 32u64 {
+                                true -> {
+                                    let teddy: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(@packed[..], @starts[..], @lengths[..], built, false);
+                                    match teddy.valid {
+                                        true -> {
+                                            matcher.kind = MatcherKind::TeddyPrefiltered;
+                                            matcher.teddy_searcher = teddy;
+                                            matcher.literal_len = 0u64;
+                                            matcher.range_exact_line = false;
+                                        },
+                                        false -> {}
+                                    };
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+
+    machine build_combos(
+        cp0: @[u32; 4],
+        c0: u64,
+        use1: bool8,
+        cp1: @[u32; 4],
+        c1: u64,
+        use2: bool8,
+        cp2: @[u32; 4],
+        c2: u64,
+        packed: @mutable [u8],
+        starts: @mutable [u64; 32],
+        lengths: @mutable [u64; 32],
+        combo_index: u64,
+        write_pos: u64,
+        built_count: u64
+    ) -> u64
+        requires c0 >= 1u64 && c0 <= 4u64 && c1 >= 1u64 && c1 <= 4u64 && c2 >= 1u64 && c2 <= 4u64
+        requires combo_index <= 32u64 && built_count <= 32u64 && write_pos <= packed.length
+        ensures result <= 32u64
+        reaches none
+        terminates by 32u64 - combo_index
+    {
+        let total: u64 = c0 *| c1 *| c2;
+        let done: bool8 = combo_index >= total || combo_index >= 32u64 || built_count >= 32u64;
+        mutable next_write: u64 = write_pos;
+        mutable next_built: u64 = built_count;
+        match done {
+            true -> {},
+            false -> {
+                let c12: u64 = c1 *| c2;
+                let idx0: u64 = (combo_index / c12) % c0;
+                let rem0: u64 = combo_index % c12;
+                let idx1: u64 = (rem0 / c2) % c1;
+                let idx2: u64 = rem0 % c2;
+                let start_pos: u64 = write_pos;
+                let w0: u64 = |unicode|::encode_utf8(cp0[idx0], packed, start_pos);
+                let after0: u64 = min_u64(start_pos +| w0, packed.length);
+                let w1: u64 = match use1 && w0 > 0u64 && idx1 < 4u64 {
+                    true -> |unicode|::encode_utf8(cp1[idx1], packed, after0),
+                    false -> 0u64
+                };
+                let after1: u64 = min_u64(after0 +| w1, packed.length);
+                let w2: u64 = match use2 && w0 > 0u64 && (!use1 || w1 > 0u64) && idx2 < 4u64 {
+                    true -> |unicode|::encode_utf8(cp2[idx2], packed, after1),
+                    false -> 0u64
+                };
+                let after2: u64 = min_u64(after1 +| w2, packed.length);
+                let entry_ok: bool8 = w0 > 0u64 && (!use1 || w1 > 0u64) && (!use2 || w2 > 0u64) && after2 > start_pos;
+                match entry_ok {
+                    true -> {
+                        starts[built_count] = start_pos;
+                        lengths[built_count] = after2 - start_pos;
+                        next_write = after2;
+                        next_built = built_count + 1u64;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition {
+            done || next_built > 32u64 || next_write > packed.length -> built_count,
+            _ -> build_combos(cp0, c0, use1, cp1, c1, use2, cp2, c2, packed, starts, lengths, combo_index + 1u64, next_write, next_built)
+        }
+    }
+}
+
+public machine init_matcher(
+    matcher: @mutable CompiledMatcher,
+    config: @|types|::SearchConfig,
+    pattern: @[u8]
+) -> |types|::SearchError
+    terminates?
+    reaches none
+{
+    let case_insensitive: bool8 = |cli|::effective_case_insensitive(config, pattern);
+    matcher.case_insensitive = case_insensitive;
+    matcher.dfa_ok = false;
+    matcher.range_exact_line = false;
+    matcher.motif_plan = |literal|::empty_motif_filter_plan();
+    let result_error: |types|::SearchError = match {
+        config.multiline || config.dot_matches_newline -> {
+            let starts: [u64; 1] = [0u64];
+            let lengths: [u64; 1] = [pattern.length];
+            matcher.kind = MatcherKind::RegexDirect;
+            let compiled: |types|::SearchError = |regex|::compile_multi_pattern_with_unicode(
+                pattern,
+                @starts[..],
+                @lengths[..],
+                1u64,
+                config.literal_pattern,
+                case_insensitive,
+                config.whole_word,
+                config.whole_line,
+                config.dot_matches_newline,
+                true,
+                config.unicode,
+                @mutable matcher.program
+            );
+            matcher.dfa_ok = (compiled in |types|::SearchError::None) && |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+            compiled
+        },
+        config.literal_pattern && config.unicode && case_insensitive && !|unicode|::is_pure_ascii(pattern) -> {
+            let starts: [u64; 1] = [0u64];
+            let lengths: [u64; 1] = [pattern.length];
+            let compiled: |types|::SearchError = |regex|::compile_multi_pattern_with_unicode(
+                pattern,
+                @starts[..],
+                @lengths[..],
+                1u64,
+                true,
+                true,
+                config.whole_word,
+                config.whole_line,
+                false,
+                true,
+                true,
+                @mutable matcher.program
+            );
+            match compiled {
+                |types|::SearchError::None -> {
+                    configure_regex_matcher(matcher, config);
+                    try_upgrade_unicode_fold_teddy(matcher, pattern);
+                    |types|::SearchError::None
+                },
+                _ -> compiled
+            }
+        },
+        config.literal_pattern -> {
+            matcher.kind = MatcherKind::PureLiteral;
+            let hint_length: u64 = copy_hint_bytes(@mutable matcher.literal_bytes, pattern, pattern.length);
+            matcher.literal_len = hint_length;
+            matcher.literal_searcher = |literal|::prepare_literal_searcher(pattern, case_insensitive);
+            |types|::SearchError::None
+        },
+        _ -> {
+            let compile_result: |rtypes|::CompileResult = |regex|::compile_regex_with_unicode(
+                pattern,
+                case_insensitive,
+                config.whole_word,
+                config.whole_line,
+                config.unicode,
+                @mutable matcher.program
+            );
+            match compile_result {
+                |rtypes|::CompileResult::InvalidPattern -> |types|::SearchError::InvalidPattern,
+                |rtypes|::CompileResult::CapacityExceeded -> |types|::SearchError::CapacityExceeded,
+                |rtypes|::CompileResult::Ok -> {
+                    configure_regex_matcher(matcher, config);
+                    match config.unicode && case_insensitive && !|unicode|::is_pure_ascii(pattern) && is_plain_regex_literal(pattern) {
+                        true -> try_upgrade_unicode_fold_teddy(matcher, pattern),
+                        false -> {}
+                    };
+                    |types|::SearchError::None
+                }
+            }
+        }
+    };
+    result_error
+}

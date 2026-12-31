@@ -1,0 +1,2059 @@
+// Work-stealing directory batch scanner, relative-read fast path, ignore/glob
+// admission, and file-batch offloading for `parallel_directory/`.
+
+use source/application/output.omg;
+use source/foundation/types.omg;
+use source/subsystems/execution/parallel_directory/queues.omg as pdqueues;
+use source/subsystems/execution/parallel_directory/search.omg as pdsearch;
+use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use source/subsystems/platform/fast_io.omg;
+use source/subsystems/traversal/walker/ignore.omg as wignore;
+use source/subsystems/traversal/walker/paths.omg as wpaths;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/collections/slice.omg as slices;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use source/subsystems/matching/literal.omg;
+use {system}/virtual_memory/pages.omg;
+
+public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    root_dir: @[u8],
+    start_depth: u64,
+    start_rule_scope: u64,
+    is_file_batch: bool8,
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    private_dir_buf: @mutable [u8; 4096],
+    path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+    dir_storage: @mutable [u8],
+    dir_bufs: @mutable |pdtypes|::WorkerDirBuffers,
+    read_buf: @mutable [u8],
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    match is_file_batch {
+        true -> {
+            blocks? scan_stolen_file_batch(root_dir, start_depth != 0u64, shared, local, path_scratch, dir_bufs, read_buf, writer, out_buf);
+        },
+        false -> {
+            local.dir_top = dir_storage.length;
+            |wignore|::truncate_to(@mutable local.rules, local.root_rule_count);
+            local.rules.git_repo_depth = match shared.root_in_git_repo {
+                true -> 1u64,
+                false -> 0u64
+            };
+            local.shared_rule_scope = 0u64;
+            local.shared_rule_count = local.root_rule_count;
+            let rules_ready: bool8 = match start_rule_scope > 0u64 {
+                true -> |pdqueues|::load_shared_rule_scope(shared, start_rule_scope, local, @mutable path_scratch.rel_path),
+                false -> true
+            };
+            match rules_ready {
+                false -> {
+                    local.local_error = true;
+                },
+                true -> {
+                    blocks? scan_dir(root_dir, start_depth, shared, local, path_scratch, dir_storage, dir_bufs, read_buf, writer, out_buf);
+                    blocks? pop_loop(shared, local, private_dir_buf, path_scratch, dir_storage, dir_bufs, read_buf, writer, out_buf);
+                }
+            };
+        }
+    };
+
+    // :SharedDirQueue + :DeltaScopePool: both directory readers seed the shared
+    // queue as they discover children, publishing any nested .gitignore delta
+    // scope lazily once per directory. If the queue or scope pool is full, the
+    // child pushes onto this worker's private LIFO stack (`dir_storage`).
+    machine schedule_child_directory(
+        shared: @|pdtypes|::ParallelShared,
+        path: @[u8],
+        depth: u64,
+        local: @mutable |pdtypes|::WorkerLocal,
+        dir_storage: @mutable [u8]
+    )
+        terminates?
+        reaches none
+    {
+        let top: u64 = local.dir_top;
+        match shared.config.has_max_depth && depth >= shared.config.max_depth {
+            true -> {},
+            false -> {
+                let scope_to_use: u64 = match {
+                    local.rules.rule_count == local.root_rule_count -> 0u64,
+                    local.shared_rule_scope != 0u64 && local.shared_rule_count == local.rules.rule_count -> local.shared_rule_scope,
+                    shared.worker_count > 1u64 -> |pdqueues|::publish_shared_rule_scope(shared, local),
+                    _ -> 0u64
+                };
+                let same_git_state: bool8 = shared.root_in_git_repo || local.rules.git_repo_depth == 0u64;
+                let can_share: bool8 = shared.worker_count > 1u64 && same_git_state && (local.rules.rule_count == local.root_rule_count || scope_to_use != 0u64);
+                match {
+                    can_share && |pdqueues|::try_push_shared_dir(shared, path, depth, scope_to_use, local.slot_shift) -> {},
+                    top > dir_storage.length || top < path.length || top - path.length < 8u64 || depth > 65535u64 || local.rules.rule_count > 256u64 || path.length > 4096u64 || scope_to_use > |pdtypes|::RULE_SCOPE_CAP -> {
+                        local.local_error = true;
+                    },
+                    _ -> {
+                        // Path length, saved rule count, depth and shared scope each fit in 16 bits.
+                        let start: u64 = top - path.length - 8u64;
+                        let header: u64 = path.length | (local.rules.rule_count << 16u64) | (depth << 32u64) | (scope_to_use << 48u64);
+                        |byte_obs|::store_u64_le(dir_storage, start, header);
+                        _ = |slices|::copy_bytes_range(path, dir_storage, 0u64, start + 8u64, path.length);
+                        local.dir_top = start;
+                    }
+                };
+            }
+        };
+    }
+
+    machine pop_loop(
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        private_dir_buf: @mutable [u8; 4096],
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        dir_storage: @mutable [u8],
+        dir_bufs: @mutable |pdtypes|::WorkerDirBuffers,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let start: u64 = local.dir_top;
+        let stop_early: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+        mutable should_continue: bool8 = false;
+        match local.local_stop || stop_early || start >= dir_storage.length || dir_storage.length < 8u64 || start > dir_storage.length - 8u64 {
+            true -> {},
+            false -> {
+                let header: u64 = |byte_obs|::load_u64_le(dir_storage, start);
+                let saved_scope: u64 = (header >> 48u64) & 65535u64;
+                let depth: u64 = (header >> 32u64) & 65535u64;
+                let saved_rules: u64 = (header >> 16u64) & 65535u64;
+                let path_len: u64 = header & 65535u64;
+                let offset: u64 = start + 8u64;
+                match path_len <= 4096u64 && offset <= dir_storage.length && path_len <= dir_storage.length - offset {
+                    true -> {
+                        local.dir_top = offset +| path_len;
+                        _ = |slices|::copy_bytes_range(dir_storage, @mutable private_dir_buf[..], offset, 0u64, path_len);
+                        match local.rules.git_repo_depth > 1u64 && local.rules.git_repo_depth > depth +| 1u64 {
+                            true -> {
+                                local.rules.git_repo_depth = 0u64;
+                            },
+                            false -> {}
+                        };
+                        let same_git_state: bool8 = shared.root_in_git_repo || local.rules.git_repo_depth == 0u64;
+                        // :SharedDirQueue: spill excess private-stack directories back to the
+                        // shared queue whenever slots open up so no worker hoards subtrees.
+                        let spilled: bool8 = shared.worker_count > 1u64 && same_git_state && local.dir_top < dir_storage.length && (saved_rules == local.root_rule_count
+                            || saved_scope != 0u64) && shared.occupied_slots.load(NoOrdering) != 0xFFFF_FFFF_FFFF_FFFFu64 && |pdqueues|::try_push_shared_dir(
+                            shared,
+                            @private_dir_buf[0u64..path_len],
+                            depth,
+                            saved_scope,
+                            local.slot_shift
+                        );
+                        match spilled {
+                            true -> {},
+                            false -> {
+                                |wignore|::truncate_to(@mutable local.rules, saved_rules);
+                                local.shared_rule_scope = saved_scope;
+                                local.shared_rule_count = match saved_scope != 0u64 {
+                                    true -> saved_rules,
+                                    false -> local.root_rule_count
+                                };
+                                blocks? scan_dir(
+                                    @private_dir_buf[0u64..path_len],
+                                    depth,
+                                    shared,
+                                    local,
+                                    path_scratch,
+                                    dir_storage,
+                                    dir_bufs,
+                                    read_buf,
+                                    writer,
+                                    out_buf
+                                );
+                            }
+                        };
+                    },
+                    false -> {
+                        local.dir_top = dir_storage.length;
+                        local.local_error = true;
+                    }
+                };
+                should_continue = true;
+            }
+        };
+        transition should_continue {
+            true -> blocks? pop_loop(shared, local, private_dir_buf, path_scratch, dir_storage, dir_bufs, read_buf, writer, out_buf),
+            false -> {}
+        }
+    }
+
+    machine scan_dir(
+        dir_path: @[u8],
+        depth: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        dir_storage: @mutable [u8],
+        dir_bufs: @mutable |pdtypes|::WorkerDirBuffers,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let at_limit: bool8 = shared.config.has_max_depth && depth >= shared.config.max_depth;
+        match at_limit {
+            true -> {},
+            false -> {
+                let handle: i64 = blocks? |fast_io|::PlatformFastIo::fast_dir_open_handle(dir_path);
+                let discover_rules: bool8 = !shared.config.no_ignore && depth > 0u64;
+                match handle != 0 && handle != -1 {
+                    true -> {
+                        blocks? scan_batch_loop(
+                            handle,
+                            dir_bufs,
+                            dir_path,
+                            depth,
+                            shared,
+                            local,
+                            path_scratch,
+                            dir_storage,
+                            read_buf,
+                            writer,
+                            out_buf,
+                            discover_rules,
+                            0u8
+                        );
+                        blocks? |fast_io|::PlatformFastIo::fast_dir_close_handle(handle);
+                    },
+                    false -> {
+                        let rule_status: |types|::SearchError = match discover_rules {
+                            true -> blocks? |wignore|::load_rules(dir_path, depth, @mutable local.rules, shared.config.no_ignore_vcs),
+                            false -> |types|::SearchError::None
+                        };
+                        match (rule_status in |types|::SearchError::None) && |byte_obs|::no_nul(dir_path) {
+                            false -> {
+                                local.local_error = true;
+                            },
+                            true -> {
+                                match blocks? |fs|::Filesystem::open_dir(dir_path as + |paths|::Path) {
+                                    |fs|::OpenDirResult::Error { kind as _ } -> {
+                                        local.local_error = true;
+                                    },
+                                    |fs|::OpenDirResult::Ok { directory } -> {
+                                        mutable fs_handle: |fs|::ReadDir = move directory;
+                                        blocks? scan_entries(
+                                            @mutable fs_handle,
+                                            dir_path,
+                                            depth,
+                                            shared,
+                                            local,
+                                            @mutable path_scratch.child_path,
+                                            dir_storage,
+                                            read_buf,
+                                            writer,
+                                            out_buf
+                                        );
+                                        _ = blocks? |fs|::Filesystem::close_dir(move fs_handle);
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+    }
+
+    // Directory queries can return short batches before EOF. Only rely on
+    // the name scan for a single batch, independent of the volume's ordering.
+    machine load_batch_rules(
+        handle: i64,
+        buffer: @|fast_io|::FastDirBuffer,
+        filled: u64,
+        has_more: bool8,
+        parent: @[u8],
+        depth: u64,
+        no_ignore_vcs: bool8,
+        local: @mutable |pdtypes|::WorkerLocal,
+        read_buf: @mutable [u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let rules_loaded: bool8 = match has_more || !local.rel_open.initialized {
+            true -> {
+                let status: |types|::SearchError = blocks? |wignore|::load_rules(parent, depth, @mutable local.rules, no_ignore_vcs);
+                status in |types|::SearchError::None
+            },
+            false -> {
+                // Save positions plus one so record offset zero is representable.
+                mutable positions: [u64; 4];
+                mutable found_git: bool8 = false;
+                find_rules(buffer, 0u64, filled, no_ignore_vcs, @mutable positions, @mutable found_git);
+                match found_git && !no_ignore_vcs && local.rules.git_repo_depth == 0u64 {
+                    true -> {
+                        local.rules.git_repo_depth = depth +| 1u64;
+                    },
+                    false -> {}
+                };
+                match no_ignore_vcs || local.rules.git_repo_depth == 0u64 {
+                    true -> {
+                        positions[1u64] = 0u64;
+                    },
+                    false -> {}
+                };
+                blocks? load_in_order(handle, buffer, filled, @positions, 1u64, depth, local, read_buf)
+            }
+        };
+        rules_loaded
+
+        machine find_rules(
+            buffer: @|fast_io|::FastDirBuffer,
+            offset: u64,
+            filled: u64,
+            no_ignore_vcs: bool8,
+            positions: @mutable [u64; 4],
+            found_git: @mutable bool8
+        )
+            terminates?
+            reaches none
+        {
+            let raw: |fast_io|::FastBatchRawEntry = |fast_io|::inspect_batch_entry(buffer, offset, filled);
+            match raw.valid && raw.first_unit == 46u16 {
+                true -> {
+                    match !no_ignore_vcs && |fast_io|::batch_is_git_marker(buffer, raw) {
+                        true -> {
+                            $found_git = true;
+                        },
+                        false -> {}
+                    };
+                    match raw.is_file || raw.is_symlink || raw.needs_stat {
+                        true -> {
+                            let rank: u64 = |fast_io|::batch_ignore_name(buffer, raw);
+                            match rank > 0u64 && rank < 4u64 && (rank != 1u64 || !no_ignore_vcs) {
+                                true -> {
+                                    positions[rank] = offset +| 1u64;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            transition raw.next_offset > offset && raw.next_offset < filled {
+                true -> find_rules(buffer, raw.next_offset, filled, no_ignore_vcs, positions, found_git),
+                false -> {}
+            }
+        }
+
+        machine load_in_order(
+            handle: i64,
+            buffer: @|fast_io|::FastDirBuffer,
+            filled: u64,
+            positions: @[u64; 4],
+            rank: u64,
+            depth: u64,
+            local: @mutable |pdtypes|::WorkerLocal,
+            read_buf: @mutable [u8]
+        ) -> bool8
+            blocks?
+            terminates?
+            reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+        {
+            mutable should_continue: bool8 = false;
+            mutable next_rank: u64 = rank;
+            mutable result_loaded: bool8 = false;
+            match rank >= 4u64 {
+                true -> {
+                    result_loaded = true;
+                },
+                false -> {
+                    let position: u64 = positions[rank];
+                    let loaded: bool8 = match {
+                        position == 0u64 -> true,
+                        read_buf.length < 32769u64 -> false,
+                        _ -> {
+                            let raw: |fast_io|::FastBatchRawEntry = |fast_io|::inspect_batch_entry(buffer, position - 1u64, filled);
+                            match blocks? |fast_io|::PlatformFastIo::read_file_relative(
+                                    handle,
+                                    buffer,
+                                    raw.name_offset,
+                                    raw.name_bytes,
+                                    raw.file_size,
+                                    @mutable local.rel_open,
+                                    @mutable read_buf[0u64..32769u64]
+                                ) {
+                                |fs|::IoResult::Error { kind } -> kind in |fs|::ErrorKind::NotFound,
+                                |fs|::IoResult::Ok { count } ->
+                                    count <= 32768u64 && |wignore|::parse_gitignore_buffer(@read_buf[0u64..count], depth, @mutable local.rules)
+                            }
+                        }
+                    };
+                    match loaded {
+                        true -> {
+                            next_rank = rank + 1u64;
+                            should_continue = true;
+                        },
+                        false -> {
+                            result_loaded = false;
+                        }
+                    };
+                }
+            };
+            transition should_continue {
+                true -> blocks? load_in_order(handle, buffer, filled, positions, next_rank, depth, local, read_buf),
+                false -> result_loaded
+            }
+        }
+    }
+
+    machine scan_batch_loop(
+        handle: i64,
+        dir_bufs: @mutable |pdtypes|::WorkerDirBuffers,
+        parent: @[u8],
+        depth: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        dir_storage: @mutable [u8],
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        discover_rules: bool8,
+        restart: u8
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_restart: u8 = 0u8;
+        match local.local_stop || shared.stop_early.load(NoOrdering) != 0u64 {
+            true -> {},
+            false -> {
+                let filled: u64 = blocks? |fast_io|::PlatformFastIo::fast_dir_query_batch(handle, @mutable dir_bufs.primary, restart);
+                match {
+                    filled == 0u64 -> {},
+                    filled == |fast_io|::DIR_QUERY_ERROR -> {
+                        local.local_error = true;
+                    },
+                    _ -> {
+                        // :WorkerScratchNoZero: probe EOF into the second FastDirBuffer so
+                        // primary bytes stay untouched with zero memcpy round-trips on single-batch dirs.
+                        dir_bufs.probe.posix_position = dir_bufs.primary.posix_position;
+                        dir_bufs.probe.posix_type_offset = dir_bufs.primary.posix_type_offset;
+                        dir_bufs.probe.posix_name_offset = dir_bufs.primary.posix_name_offset;
+                        dir_bufs.probe.is_posix = dir_bufs.primary.is_posix;
+                        let following: u64 = match discover_rules {
+                            true -> blocks? |fast_io|::PlatformFastIo::fast_dir_query_batch(handle, @mutable dir_bufs.probe, 0u8),
+                            false -> 0u64
+                        };
+                        let complete: bool8 = discover_rules && following == 0u64;
+                        let loaded: bool8 = match discover_rules {
+                            false -> true,
+                            true ->
+                                blocks? load_batch_rules(
+                                    handle,
+                                    @dir_bufs.primary,
+                                    filled,
+                                    !complete,
+                                    parent,
+                                    depth,
+                                    shared.config.no_ignore_vcs,
+                                    local,
+                                    read_buf
+                                )
+                        };
+                        match {
+                            !loaded || following == |fast_io|::DIR_QUERY_ERROR -> {
+                                local.local_error = true;
+                            },
+                            // Named lookups supplied all rules. Replay from the start
+                            // only if the lookahead consumed a second batch.
+                            discover_rules && !complete -> {
+                                next_restart = 1u8;
+                                should_continue = true;
+                            },
+                            _ -> {
+                                // Schedule subdirectories first so deep heavy subtrees launch
+                                // onto idle workers before this worker reads local files.
+                                match shared.worker_count > 1u64 {
+                                    true -> {
+                                        blocks? scan_batch_dirs(
+                                            @dir_bufs.primary,
+                                            0u64,
+                                            filled,
+                                            parent,
+                                            depth,
+                                            shared,
+                                            local,
+                                            path_scratch,
+                                            dir_storage,
+                                            read_buf,
+                                            writer,
+                                            out_buf
+                                        );
+                                        blocks? scan_batch_files(
+                                            handle,
+                                            @dir_bufs.primary,
+                                            @mutable dir_bufs.probe,
+                                            0u64,
+                                            filled,
+                                            0u64,
+                                            parent,
+                                            depth,
+                                            shared,
+                                            local,
+                                            path_scratch,
+                                            dir_storage,
+                                            read_buf,
+                                            writer,
+                                            out_buf
+                                        );
+                                    },
+                                    false -> {
+                                        blocks? scan_batch_records(
+                                            handle,
+                                            @dir_bufs.primary,
+                                            0u64,
+                                            filled,
+                                            parent,
+                                            depth,
+                                            shared,
+                                            local,
+                                            path_scratch,
+                                            dir_storage,
+                                            read_buf,
+                                            writer,
+                                            out_buf
+                                        );
+                                    }
+                                };
+                                match complete {
+                                    true -> {},
+                                    false -> {
+                                        next_restart = 0u8;
+                                        should_continue = true;
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                blocks? scan_batch_loop(
+                    handle,
+                    dir_bufs,
+                    parent,
+                    depth,
+                    shared,
+                    local,
+                    path_scratch,
+                    dir_storage,
+                    read_buf,
+                    writer,
+                    out_buf,
+                    false,
+                    next_restart
+                ),
+            false -> {}
+        }
+    }
+
+    machine scan_batch_dirs(
+        dir_io_buf: @|fast_io|::FastDirBuffer,
+        offset: u64,
+        filled: u64,
+        parent: @[u8],
+        depth: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        dir_storage: @mutable [u8],
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = offset;
+        match local.local_stop || shared.stop_early.load(NoOrdering) != 0u64 || offset >= filled {
+            true -> {},
+            false -> {
+                let raw: |fast_io|::FastBatchRawEntry = |fast_io|::inspect_batch_entry(dir_io_buf, offset, filled);
+                match raw.valid && raw.is_dir {
+                    true -> {
+                        let may_whitelist_hidden: bool8 = !shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules);
+                        let skip_hidden: bool8 = !shared.has_glob_or_type_filters && !shared.config.include_hidden && !may_whitelist_hidden && raw.first_unit == 46u16;
+                        match !skip_hidden {
+                            true -> {
+                                match dir_io_buf.is_posix && raw.name_bytes > 0u64 && raw.name_offset <= 65536u64 && raw.name_bytes <= 65536u64 - raw.name_offset {
+                                    true -> {
+                                        blocks? visit_decoded_entry(
+                                            @dir_io_buf.bytes[raw.name_offset..(raw.name_offset + raw.name_bytes)],
+                                            true,
+                                            parent,
+                                            depth,
+                                            shared,
+                                            local,
+                                            @mutable path_scratch.child_path,
+                                            dir_storage,
+                                            read_buf,
+                                            writer,
+                                            out_buf
+                                        );
+                                    },
+                                    false -> {
+                                        let decoded_len: u64 = |fast_io|::decode_batch_name(
+                                            dir_io_buf,
+                                            raw.name_offset,
+                                            raw.name_bytes,
+                                            @mutable path_scratch.name_buf[..]
+                                        );
+                                        match decoded_len > 0u64 && decoded_len <= 765u64 {
+                                            true -> {
+                                                blocks? visit_decoded_entry(
+                                                    @path_scratch.name_buf[0u64..decoded_len],
+                                                    true,
+                                                    parent,
+                                                    depth,
+                                                    shared,
+                                                    local,
+                                                    @mutable path_scratch.child_path,
+                                                    dir_storage,
+                                                    read_buf,
+                                                    writer,
+                                                    out_buf
+                                                );
+                                            },
+                                            false -> {
+                                                local.local_error = true;
+                                            }
+                                        };
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match raw.next_offset > offset {
+                    true -> {
+                        next_offset = raw.next_offset;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue {
+            true -> blocks? scan_batch_dirs(dir_io_buf, next_offset, filled, parent, depth, shared, local, path_scratch, dir_storage, read_buf, writer, out_buf),
+            false -> {}
+        }
+    }
+
+    machine scan_packed_file_entries(
+        dir_handle: i64,
+        batch_buf: @|fast_io|::FastDirBuffer,
+        parent: @[u8],
+        cursor: u64,
+        limit: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = cursor;
+        match local.local_stop || shared.stop_early.load(NoOrdering) != 0u64 || limit > 4096u64 || cursor >= limit || limit - cursor < 2u64 {
+            true -> {},
+            false -> {
+                let name_len: u64 = (batch_buf.bytes[cursor] as u64) | ((batch_buf.bytes[cursor + 1u64] as u64) << 8u64);
+                let name_start: u64 = cursor + 2u64;
+                let entry_end: u64 = name_start +| name_len;
+                match name_len > 0u64 && name_len <= 520u64 && entry_end <= limit {
+                    false -> {},
+                    true -> {
+                        let raw: |fast_io|::FastBatchRawEntry = |fast_io|::FastBatchRawEntry {
+                            next_offset: entry_end,
+                            name_offset: name_start,
+                            name_bytes: name_len,
+                            file_size: 0u64,
+                            first_unit: 0u16,
+                            is_dir: false,
+                            is_file: true,
+                            is_symlink: false,
+                            needs_stat: false,
+                            file_size_known: false,
+                            valid: true
+                        };
+                        blocks? search_relative_file(dir_handle, batch_buf, raw, parent, shared, local, path_scratch, read_buf, writer, out_buf);
+                        next_cursor = entry_end;
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> blocks? scan_packed_file_entries(dir_handle, batch_buf, parent, next_cursor, limit, shared, local, path_scratch, read_buf, writer, out_buf),
+            false -> {}
+        }
+    }
+
+    machine drain_local_file_batch(
+        dir_handle: i64,
+        probe_buf: @mutable |fast_io|::FastDirBuffer,
+        is_posix: bool8,
+        parent: @[u8],
+        pack_pos: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let start_offset: u64 = 2u64 +| parent.length;
+        match pack_pos > start_offset && pack_pos <= 4096u64 {
+            false -> {},
+            true -> {
+                _ = |slices|::copy_bytes_range(@path_scratch.batch_pack[0u64..pack_pos], @mutable probe_buf.bytes[..], 0u64, 0u64, pack_pos);
+                probe_buf.is_posix = is_posix;
+                blocks? scan_packed_file_entries(dir_handle, probe_buf, parent, start_offset, pack_pos, shared, local, path_scratch, read_buf, writer, out_buf);
+            }
+        };
+    }
+
+    machine scan_stolen_file_batch(
+        payload: @[u8],
+        is_posix: bool8,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        dir_bufs: @mutable |pdtypes|::WorkerDirBuffers,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        match payload.length >= 4u64 && payload.length <= 4096u64 {
+            false -> {},
+            true -> {
+                let parent_len: u64 = (payload[0u64] as u64) | ((payload[1u64] as u64) << 8u64);
+                let entries_start: u64 = 2u64 +| parent_len;
+                match parent_len > 0u64 && parent_len <= 2048u64 && entries_start < payload.length {
+                    false -> {},
+                    true -> {
+                        let parent: @[u8] = @payload[2u64..entries_start];
+                        _ = |slices|::copy_bytes_range(payload, @mutable dir_bufs.primary.bytes[..], 0u64, 0u64, payload.length);
+                        dir_bufs.primary.is_posix = is_posix;
+                        let dir_handle: i64 = blocks? |fast_io|::PlatformFastIo::fast_dir_open_handle(parent);
+                        match dir_handle == 0 || dir_handle == -1 {
+                            true -> {
+                                local.local_error = true;
+                            },
+                            false -> {
+                                blocks? scan_packed_file_entries(
+                                    dir_handle,
+                                    @dir_bufs.primary,
+                                    parent,
+                                    entries_start,
+                                    payload.length,
+                                    shared,
+                                    local,
+                                    path_scratch,
+                                    read_buf,
+                                    writer,
+                                    out_buf
+                                );
+                                blocks? |fast_io|::PlatformFastIo::fast_dir_close_handle(dir_handle);
+                            }
+                        };
+                    }
+                };
+            }
+        };
+    }
+
+    machine write_batch_header(
+        batch_pack: @mutable [u8; 4096],
+        parent: @[u8]
+    ) -> u64
+        reaches none
+    {
+        let result_pos: u64 = match parent.length > 0u64 && parent.length <= 2048u64 {
+            false -> 0u64,
+            true -> {
+                batch_pack[0u64] = (parent.length & 255u64) as u8;
+                batch_pack[1u64] = ((parent.length >> 8u64) & 255u64) as u8;
+                _ = |slices|::copy_bytes_range(parent, @mutable batch_pack[..], 0u64, 2u64, parent.length);
+                2u64 + parent.length
+            }
+        };
+        result_pos
+    }
+
+    machine scan_batch_files(
+        dir_handle: i64,
+        dir_io_buf: @|fast_io|::FastDirBuffer,
+        probe_buf: @mutable |fast_io|::FastDirBuffer,
+        offset: u64,
+        filled: u64,
+        pack_pos: u64,
+        parent: @[u8],
+        depth: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        dir_storage: @mutable [u8],
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let offload_cap: u64 = |pdtypes|::min_u64(shared.worker_count, 24u64) << 1u64;
+        let allow_file_steal: bool8 = shared.worker_count > 1u64 && filled >= 4096u64 && shared.allow_relative_reads && !shared.config.list_files
+            && parent.length > 0u64 && parent.length <= 2048u64;
+        let header_len: u64 = 2u64 +| parent.length;
+        let flush_target: u64 = |pdtypes|::min_u64(header_len +| |pdtypes|::FILE_BATCH_TARGET_BYTES, 3584u64);
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = offset;
+        mutable next_pack_pos: u64 = pack_pos;
+        match local.local_stop || shared.stop_early.load(NoOrdering) != 0u64 || offset >= filled {
+            true -> {
+                match !local.local_stop && shared.stop_early.load(NoOrdering) == 0u64 && next_pack_pos > header_len && next_pack_pos <= 4096u64 {
+                    true -> {
+                        let pushed_tail: bool8 = shared.pending_dirs.load(NoOrdering) < offload_cap && |pdqueues|::try_push_shared_file_batch(
+                            shared,
+                            @path_scratch.batch_pack[0u64..next_pack_pos],
+                            dir_io_buf.is_posix,
+                            local.slot_shift
+                        );
+                        match pushed_tail {
+                            true -> {},
+                            false -> {
+                                blocks? drain_local_file_batch(
+                                    dir_handle,
+                                    probe_buf,
+                                    dir_io_buf.is_posix,
+                                    parent,
+                                    next_pack_pos,
+                                    shared,
+                                    local,
+                                    path_scratch,
+                                    read_buf,
+                                    writer,
+                                    out_buf
+                                );
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {
+                let raw: |fast_io|::FastBatchRawEntry = |fast_io|::inspect_batch_entry(dir_io_buf, offset, filled);
+                match {
+                    raw.valid && raw.is_file -> {
+                        match shared.allow_relative_reads {
+                            true -> {
+                                let may_whitelist_hidden: bool8 = !shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules);
+                                let skip_hidden: bool8 = !shared.config.include_hidden && !may_whitelist_hidden && raw.first_unit == 46u16;
+                                match !skip_hidden {
+                                    true -> {
+                                        let check_status: u8 = match needs_rule_check(@local.rules, dir_io_buf, raw) {
+                                            false -> 0u8,
+                                            true -> check_relative_file_rules(shared, @local.rules, dir_io_buf, raw, parent, path_scratch)
+                                        };
+                                        match check_status {
+                                            0u8 -> {
+                                                let can_pack_entry: bool8 = allow_file_steal && raw.name_bytes > 0u64 && raw.name_bytes <= 520u64
+                                                    && raw.name_offset <= 65536u64 && raw.name_bytes <= 65536u64 - raw.name_offset;
+                                                let want_pack: bool8 = can_pack_entry && (next_pack_pos > 0u64 || shared.pending_dirs
+                                                    .load(NoOrdering) < offload_cap);
+                                                match want_pack {
+                                                    false -> {
+                                                        blocks? search_relative_file(
+                                                            dir_handle,
+                                                            dir_io_buf,
+                                                            raw,
+                                                            parent,
+                                                            shared,
+                                                            local,
+                                                            path_scratch,
+                                                            read_buf,
+                                                            writer,
+                                                            out_buf
+                                                        );
+                                                    },
+                                                    true -> {
+                                                        match next_pack_pos == 0u64 {
+                                                            true -> {
+                                                                next_pack_pos = write_batch_header(@mutable path_scratch.batch_pack, parent);
+                                                            },
+                                                            false -> {}
+                                                        };
+                                                        match next_pack_pos > header_len && next_pack_pos <= 4096u64 && (next_pack_pos +| 2u64 +| raw.name_bytes > 4096u64) {
+                                                            true -> {
+                                                                let pushed_full: bool8 = |pdqueues|::try_push_shared_file_batch(
+                                                                    shared,
+                                                                    @path_scratch.batch_pack[0u64..next_pack_pos],
+                                                                    dir_io_buf.is_posix,
+                                                                    local.slot_shift
+                                                                );
+                                                                match pushed_full {
+                                                                    true -> {},
+                                                                    false -> {
+                                                                        blocks? drain_local_file_batch(
+                                                                            dir_handle,
+                                                                            probe_buf,
+                                                                            dir_io_buf.is_posix,
+                                                                            parent,
+                                                                            next_pack_pos,
+                                                                            shared,
+                                                                            local,
+                                                                            path_scratch,
+                                                                            read_buf,
+                                                                            writer,
+                                                                            out_buf
+                                                                        );
+                                                                    }
+                                                                };
+                                                                next_pack_pos = write_batch_header(@mutable path_scratch.batch_pack, parent);
+                                                            },
+                                                            false -> {}
+                                                        };
+                                                        match next_pack_pos >= header_len && next_pack_pos <= 4094u64 && raw.name_bytes <= 4094u64 - next_pack_pos {
+                                                            true -> {
+                                                                path_scratch.batch_pack[next_pack_pos] = (raw.name_bytes & 255u64) as u8;
+                                                                path_scratch.batch_pack[next_pack_pos + 1u64] = ((raw.name_bytes >> 8u64) & 255u64) as u8;
+                                                                _ = |slices|::copy_bytes_range(
+                                                                    @dir_io_buf.bytes[raw.name_offset..(raw.name_offset + raw.name_bytes)],
+                                                                    @mutable path_scratch.batch_pack[..],
+                                                                    0u64,
+                                                                    next_pack_pos + 2u64,
+                                                                    raw.name_bytes
+                                                                );
+                                                                next_pack_pos = next_pack_pos + 2u64 + raw.name_bytes;
+                                                                match next_pack_pos >= flush_target {
+                                                                    true -> {
+                                                                        let pushed_target: bool8 = |pdqueues|::try_push_shared_file_batch(
+                                                                            shared,
+                                                                            @path_scratch.batch_pack[0u64..next_pack_pos],
+                                                                            dir_io_buf.is_posix,
+                                                                            local.slot_shift
+                                                                        );
+                                                                        match pushed_target {
+                                                                            true -> {},
+                                                                            false -> {
+                                                                                blocks? drain_local_file_batch(
+                                                                                    dir_handle,
+                                                                                    probe_buf,
+                                                                                    dir_io_buf.is_posix,
+                                                                                    parent,
+                                                                                    next_pack_pos,
+                                                                                    shared,
+                                                                                    local,
+                                                                                    path_scratch,
+                                                                                    read_buf,
+                                                                                    writer,
+                                                                                    out_buf
+                                                                                );
+                                                                            }
+                                                                        };
+                                                                        next_pack_pos = 0u64;
+                                                                    },
+                                                                    false -> {}
+                                                                };
+                                                            },
+                                                            false -> {
+                                                                blocks? search_relative_file(
+                                                                    dir_handle,
+                                                                    dir_io_buf,
+                                                                    raw,
+                                                                    parent,
+                                                                    shared,
+                                                                    local,
+                                                                    path_scratch,
+                                                                    read_buf,
+                                                                    writer,
+                                                                    out_buf
+                                                                );
+                                                            }
+                                                        };
+                                                    }
+                                                };
+                                            },
+                                            2u8 -> {
+                                                local.local_error = true;
+                                            },
+                                            _ -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {
+                                let decoded_len: u64 = |fast_io|::decode_batch_name(
+                                    dir_io_buf,
+                                    raw.name_offset,
+                                    raw.name_bytes,
+                                    @mutable path_scratch.name_buf[..]
+                                );
+                                match decoded_len > 0u64 && decoded_len <= 765u64 {
+                                    true -> {
+                                        blocks? visit_decoded_entry(
+                                            @path_scratch.name_buf[0u64..decoded_len],
+                                            false,
+                                            parent,
+                                            depth,
+                                            shared,
+                                            local,
+                                            @mutable path_scratch.child_path,
+                                            dir_storage,
+                                            read_buf,
+                                            writer,
+                                            out_buf
+                                        );
+                                    },
+                                    false -> {
+                                        local.local_error = true;
+                                    }
+                                };
+                            }
+                        };
+                    },
+                    raw.valid && raw.needs_stat -> {
+                        let decoded_len: u64 = |fast_io|::decode_batch_name(dir_io_buf, raw.name_offset, raw.name_bytes, @mutable path_scratch.name_buf[..]);
+                        match decoded_len > 0u64 && decoded_len <= 765u64 {
+                            true -> {
+                                blocks? visit_unknown_entry(
+                                    @path_scratch.name_buf[0u64..decoded_len],
+                                    parent,
+                                    depth,
+                                    shared,
+                                    local,
+                                    @mutable path_scratch.child_path,
+                                    dir_storage,
+                                    read_buf,
+                                    writer,
+                                    out_buf
+                                );
+                            },
+                            false -> {
+                                local.local_error = true;
+                            }
+                        };
+                    },
+                    _ -> {}
+                };
+                match raw.next_offset > offset {
+                    true -> {
+                        next_offset = raw.next_offset;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                blocks? scan_batch_files(
+                    dir_handle,
+                    dir_io_buf,
+                    probe_buf,
+                    next_offset,
+                    filled,
+                    next_pack_pos,
+                    parent,
+                    depth,
+                    shared,
+                    local,
+                    path_scratch,
+                    dir_storage,
+                    read_buf,
+                    writer,
+                    out_buf
+                ),
+            false -> {}
+        }
+    }
+
+    machine scan_batch_records(
+        dir_handle: i64,
+        dir_io_buf: @|fast_io|::FastDirBuffer,
+        offset: u64,
+        filled: u64,
+        parent: @[u8],
+        depth: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        dir_storage: @mutable [u8],
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = offset;
+        match local.local_stop || shared.stop_early.load(NoOrdering) != 0u64 || offset >= filled {
+            true -> {},
+            false -> {
+                let raw: |fast_io|::FastBatchRawEntry = |fast_io|::inspect_batch_entry(dir_io_buf, offset, filled);
+                match {
+                    raw.valid && (raw.is_dir || raw.is_file) -> {
+                        match raw.is_file && shared.allow_relative_reads {
+                            true -> {
+                                // Retain relative openat / NtOpenFile even when rule checks run.
+                                let may_whitelist_hidden: bool8 = !shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules);
+                                let skip_hidden: bool8 = !shared.config.include_hidden && !may_whitelist_hidden && raw.first_unit == 46u16;
+                                match !skip_hidden {
+                                    true -> {
+                                        let check_status: u8 = match needs_rule_check(@local.rules, dir_io_buf, raw) {
+                                            false -> 0u8,
+                                            true -> check_relative_file_rules(shared, @local.rules, dir_io_buf, raw, parent, path_scratch)
+                                        };
+                                        match check_status {
+                                            0u8 -> {
+                                                blocks? search_relative_file(
+                                                    dir_handle,
+                                                    dir_io_buf,
+                                                    raw,
+                                                    parent,
+                                                    shared,
+                                                    local,
+                                                    path_scratch,
+                                                    read_buf,
+                                                    writer,
+                                                    out_buf
+                                                );
+                                            },
+                                            2u8 -> {
+                                                local.local_error = true;
+                                            },
+                                            _ -> {}
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {
+                                let decoded_len: u64 = |fast_io|::decode_batch_name(
+                                    dir_io_buf,
+                                    raw.name_offset,
+                                    raw.name_bytes,
+                                    @mutable path_scratch.name_buf[..]
+                                );
+                                match decoded_len > 0u64 && decoded_len <= 765u64 {
+                                    true -> {
+                                        blocks? visit_decoded_entry(
+                                            @path_scratch.name_buf[0u64..decoded_len],
+                                            raw.is_dir,
+                                            parent,
+                                            depth,
+                                            shared,
+                                            local,
+                                            @mutable path_scratch.child_path,
+                                            dir_storage,
+                                            read_buf,
+                                            writer,
+                                            out_buf
+                                        );
+                                    },
+                                    false -> {
+                                        local.local_error = true;
+                                    }
+                                };
+                            }
+                        };
+                    },
+                    raw.valid && raw.needs_stat -> {
+                        let decoded_len: u64 = |fast_io|::decode_batch_name(dir_io_buf, raw.name_offset, raw.name_bytes, @mutable path_scratch.name_buf[..]);
+                        match decoded_len > 0u64 && decoded_len <= 765u64 {
+                            true -> {
+                                blocks? visit_unknown_entry(
+                                    @path_scratch.name_buf[0u64..decoded_len],
+                                    parent,
+                                    depth,
+                                    shared,
+                                    local,
+                                    @mutable path_scratch.child_path,
+                                    dir_storage,
+                                    read_buf,
+                                    writer,
+                                    out_buf
+                                );
+                            },
+                            false -> {
+                                local.local_error = true;
+                            }
+                        };
+                    },
+                    _ -> {}
+                };
+                match raw.next_offset > offset {
+                    true -> {
+                        next_offset = raw.next_offset;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                blocks? scan_batch_records(
+                    dir_handle,
+                    dir_io_buf,
+                    next_offset,
+                    filled,
+                    parent,
+                    depth,
+                    shared,
+                    local,
+                    path_scratch,
+                    dir_storage,
+                    read_buf,
+                    writer,
+                    out_buf
+                ),
+            false -> {}
+        }
+    }
+
+    // Resolve DT_UNKNOWN entries on filesystems without d_type support without following symlinks.
+    machine visit_unknown_entry(
+        entry_name: @[u8],
+        parent: @[u8],
+        depth: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        child_path: @mutable [u8; 4096],
+        dir_storage: @mutable [u8],
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let defer_hidden_check: bool8 = shared.has_glob_or_type_filters || shared.config.include_hidden || (!shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules));
+        match |wpaths|::should_skip_entry(entry_name, false, defer_hidden_check, shared.config.no_ignore) {
+            true -> {},
+            false -> {
+                let child_length: u64 = |wpaths|::join_path(parent, entry_name, @mutable child_path[..]);
+                match child_length == 0u64 || child_length > 4096u64 {
+                    true -> {
+                        local.local_error = true;
+                    },
+                    false -> {
+                        let child_slice: @[u8] = @child_path[0u64..child_length];
+                        match |byte_obs|::no_nul(child_slice) {
+                            false -> {
+                                local.local_error = true;
+                            },
+                            true ->
+                                match blocks? |fs|::Filesystem::symlink_metadata(child_slice as + |paths|::Path) {
+                                    |fs|::MetadataResult::Error { kind as _ } -> {
+                                        local.local_error = true;
+                                    },
+                                    |fs|::MetadataResult::Ok { meta } ->
+                                        match {
+                                            |fs|::metadata_is_dir(@meta) ->
+                                                blocks? visit_decoded_entry(
+                                                    entry_name,
+                                                    true,
+                                                    parent,
+                                                    depth,
+                                                    shared,
+                                                    local,
+                                                    child_path,
+                                                    dir_storage,
+                                                    read_buf,
+                                                    writer,
+                                                    out_buf
+                                                ),
+                                            |fs|::metadata_is_file(@meta) ->
+                                                blocks? visit_decoded_entry(
+                                                    entry_name,
+                                                    false,
+                                                    parent,
+                                                    depth,
+                                                    shared,
+                                                    local,
+                                                    child_path,
+                                                    dir_storage,
+                                                    read_buf,
+                                                    writer,
+                                                    out_buf
+                                                ),
+                                            _ -> {}
+                                        }
+                                }
+                        };
+                    }
+                };
+            }
+        };
+    }
+
+    // A non-ASCII UTF-16LE suffix needs decoding before testing the UTF-8 rules.
+    // On POSIX, the dirent buffer already stores UTF-8 bytes directly.
+    machine needs_rule_check(
+        rules: @|wignore|::IgnoreSet,
+        buffer: @|fast_io|::FastDirBuffer,
+        raw: |fast_io|::FastBatchRawEntry
+    ) -> bool8
+        reaches none
+    {
+        let end: u64 = raw.name_offset +| raw.name_bytes;
+        let check_needed: bool8 = match {
+            rules.rule_count == 0u64 -> false,
+            raw.first_unit == 46u16 && |wignore|::has_negated_rules(rules) -> true,
+            raw.first_unit >= 128u16 -> true,
+            buffer.is_posix -> {
+                match end >= 1u64 && end <= 65536u64 {
+                    true -> |wignore|::may_ignore_file_ends(rules, raw.first_unit as u8, buffer.bytes[end - 1u64]),
+                    false -> true
+                }
+            },
+            end < 2u64 || end > 65536u64 -> true,
+            buffer.bytes[end - 1u64] != 0u8 || buffer.bytes[end - 2u64] >= 128u8 -> true,
+            _ -> |wignore|::may_ignore_file_ends(rules, raw.first_unit as u8, buffer.bytes[end - 2u64])
+        };
+        check_needed
+    }
+
+    // Returns 0 = allowed, 1 = ignored, 2 = decode/path error.
+    machine check_relative_file_rules(
+        shared: @|pdtypes|::ParallelShared,
+        rules: @|wignore|::IgnoreSet,
+        buffer: @|fast_io|::FastDirBuffer,
+        raw: |fast_io|::FastBatchRawEntry,
+        parent: @[u8],
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch
+    ) -> u8
+        terminates?
+        reaches none
+    {
+        let check_status: u8 = match buffer.is_posix && raw.name_bytes > 0u64 && raw.name_offset <= 65536u64 && raw.name_bytes <= 65536u64 - raw.name_offset {
+            true ->
+                check_file_name_ignored(
+                    shared,
+                    rules,
+                    @buffer.bytes[raw.name_offset..(raw.name_offset + raw.name_bytes)],
+                    parent,
+                    @mutable path_scratch.rel_path
+                ),
+            false -> {
+                let decoded_len: u64 = |fast_io|::decode_batch_name(buffer, raw.name_offset, raw.name_bytes, @mutable path_scratch.name_buf[..]);
+                match decoded_len > 0u64 && decoded_len <= 765u64 {
+                    true -> check_file_name_ignored(shared, rules, @path_scratch.name_buf[0u64..decoded_len], parent, @mutable path_scratch.rel_path),
+                    false -> 2u8
+                }
+            }
+        };
+        check_status
+
+        machine check_file_name_ignored(
+            shared: @|pdtypes|::ParallelShared,
+            rules: @|wignore|::IgnoreSet,
+            name: @[u8],
+            parent: @[u8],
+            rel_buf: @mutable [u8; 4096]
+        ) -> u8
+            terminates?
+            reaches none
+        {
+            let ignore_status: u8 = match {
+                |wpaths|::is_dot_or_dotdot(name) -> 1u8,
+                !|wignore|::has_anchored_rules(rules) -> {
+                    let skip_as_hidden: bool8 = !shared.config.include_hidden && |wpaths|::is_hidden_name(name);
+                    match |wignore|::evaluate_unanchored_ignore_rules(rules, name, false) {
+                        |wignore|::IgnoreDecision::Ignored -> 1u8,
+                        |wignore|::IgnoreDecision::Whitelisted -> 0u8,
+                        |wignore|::IgnoreDecision::None ->
+                            match skip_as_hidden {
+                                true -> 1u8,
+                                false -> 0u8
+                            }
+                    }
+                },
+                _ -> {
+                    let root_end: u64 = shared.root_len;
+                    match root_end >= parent.length {
+                        true ->
+                            match |wignore|::is_ignored_path(rules, name, name, false, shared.config.include_hidden, shared.config.no_ignore) {
+                                true -> 1u8,
+                                false -> 0u8
+                            },
+                        false -> {
+                            let rel_start: u64 = match |wpaths|::normalize_separator(parent[root_end]) == 47u8 {
+                                true -> root_end + 1u64,
+                                false -> root_end
+                            };
+                            match rel_start >= parent.length {
+                                true ->
+                                    match |wignore|::is_ignored_path(rules, name, name, false, shared.config.include_hidden, shared.config.no_ignore) {
+                                        true -> 1u8,
+                                        false -> 0u8
+                                    },
+                                false -> {
+                                    let rel_len: u64 = |wpaths|::join_path(@parent[rel_start..parent.length], name, @mutable rel_buf[..]);
+                                    match rel_len > 0u64 && rel_len <= 4096u64 {
+                                        true ->
+                                            match |wignore|::is_ignored_path(
+                                                    rules,
+                                                    @rel_buf[0u64..rel_len],
+                                                    name,
+                                                    false,
+                                                    shared.config.include_hidden,
+                                                    shared.config.no_ignore
+                                                ) {
+                                                true -> 1u8,
+                                                false -> 0u8
+                                            },
+                                        false -> 2u8
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            ignore_status
+        }
+    }
+
+    machine relative_path(
+        parent: @[u8],
+        buffer: @|fast_io|::FastDirBuffer,
+        raw: |fast_io|::FastBatchRawEntry,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch
+    ) -> u64
+        reaches none
+    {
+        let path_len: u64 = match buffer.is_posix && raw.name_bytes > 0u64 && raw.name_offset <= 65536u64 && raw.name_bytes <= 65536u64 - raw.name_offset {
+            true -> |wpaths|::join_path(parent, @buffer.bytes[raw.name_offset..(raw.name_offset + raw.name_bytes)], @mutable path_scratch.child_path[..]),
+            false -> {
+                let length: u64 = |fast_io|::decode_batch_name(buffer, raw.name_offset, raw.name_bytes, @mutable path_scratch.name_buf[..]);
+                match length > 0u64 && length <= 765u64 {
+                    true -> |wpaths|::join_path(parent, @path_scratch.name_buf[0u64..length], @mutable path_scratch.child_path[..]),
+                    false -> 0u64
+                }
+            }
+        };
+        path_len
+    }
+
+    machine stream_large_relative_file(
+        directory: i64,
+        buffer: @|fast_io|::FastDirBuffer,
+        raw: |fast_io|::FastBatchRawEntry,
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable file: |fast_io|::FastFileHandle = blocks? |fast_io|::PlatformFastIo::open_file_relative(
+            directory,
+            buffer,
+            raw.name_offset,
+            raw.name_bytes,
+            @mutable local.rel_open
+        );
+        match file.valid {
+            false -> {
+                local.local_error = true;
+            },
+            true -> {
+                let deferred: bool8 = match shared.allow_big_file_defer && path.length > 0u64 && path.length <= 4096u64 {
+                    false -> false,
+                    true -> {
+                        let file_size: i64 = blocks? |fast_io|::PlatformFastIo::fast_get_file_size(file);
+                        file_size >= (|pdtypes|::BIG_FILE_MIN_BYTES as i64) && |pdqueues|::try_defer_big_file(shared, path)
+                    }
+                };
+                match deferred {
+                    true -> {
+                        blocks? |fast_io|::PlatformFastIo::fast_close_file(file);
+                    },
+                    false -> {
+                        mutable state: |pdtypes|::FileState;
+                        let resume: u64 = blocks? stream_file(@mutable file, path, shared, local, read_buf, writer, out_buf, @mutable state, 0u64, 1u64, true);
+                        match resume > 0u64 {
+                            true ->
+                                blocks? grow_record(
+                                    @mutable file,
+                                    path,
+                                    shared,
+                                    local,
+                                    writer,
+                                    out_buf,
+                                    @mutable state,
+                                    extend_record(read_buf),
+                                    read_buf.length,
+                                    resume
+                                ),
+                            false -> {}
+                        };
+                        blocks? |fast_io|::PlatformFastIo::fast_close_file(file);
+                        |pdsearch|::finalize_file(path, shared, writer, out_buf, @state, local);
+                    }
+                };
+            }
+        };
+    }
+
+    machine search_relative_file(
+        directory: i64,
+        buffer: @|fast_io|::FastDirBuffer,
+        raw: |fast_io|::FastBatchRawEntry,
+        parent: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let can_prefilter: bool8 = shared.can_prefilter;
+        let can_open: bool8 = local.rel_open.initialized && raw.name_bytes > 0u64 && raw.name_bytes <= 520u64;
+        let can_stream_large: bool8 = can_open && shared.can_stream_large_base;
+        match {
+            raw.file_size_known && raw.file_size == 0u64 && can_prefilter -> {},
+            !can_open || (raw.file_size_known && raw.file_size >= read_buf.length) -> {
+                let length: u64 = relative_path(parent, buffer, raw, path_scratch);
+                match {
+                    length == 0u64 || length > 4096u64 -> {
+                        local.local_error = true;
+                    },
+                    !can_stream_large -> blocks? |pdsearch|::search_worker_file::<Simd,
+                    NEEDS_AVX2>(@path_scratch.child_path[0u64..length], shared, local, read_buf, writer, out_buf), _ ->
+                        blocks? stream_large_relative_file(
+                            directory,
+                            buffer,
+                            raw,
+                            @path_scratch.child_path[0u64..length],
+                            shared,
+                            local,
+                            read_buf,
+                            writer,
+                            out_buf
+                        )
+                };
+            },
+            _ ->
+                match blocks? |fast_io|::PlatformFastIo::read_file_relative(
+                        directory,
+                        buffer,
+                        raw.name_offset,
+                        raw.name_bytes,
+                        raw.file_size,
+                        @mutable local.rel_open,
+                        read_buf
+                    ) {
+                    |fs|::IoResult::Error { kind as _ } -> {
+                        local.local_error = true;
+                    },
+                    |fs|::IoResult::Ok { count } -> {
+                        let utf16_bom: bool8 = match count <= read_buf.length {
+                            true -> |pdsearch|::has_auto_utf16_bom(@read_buf[0u64..count], @shared.config),
+                            false -> false
+                        };
+                        // Ignore a stale size hint if the file grew after enumeration.
+                        let first: |types|::FindOffsetResult = match utf16_bom || !can_prefilter || count >= read_buf.length {
+                            true -> |types|::FindOffsetResult::Found { offset: 0u64 },
+                            false -> {
+                                let content: @[u8] = @read_buf[0u64..count];
+                                match shared.is_teddy {
+                                    true -> {
+                                        let teddy_hit: |ttypes|::TeddyHit = Simd::find_first_teddy(content, @shared.teddy_searcher);
+                                        match teddy_hit.found {
+                                            true -> |types|::FindOffsetResult::Found { offset: teddy_hit.offset },
+                                            false -> |types|::FindOffsetResult::NotFound
+                                        }
+                                    },
+                                    false -> {
+                                        let needle_len: u64 = |pdtypes|::min_u64(shared.literal_len, 256u64);
+                                        let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
+                                        Simd::find_first_literal(content, needle, @shared.literal_searcher)
+                                    }
+                                }
+                            }
+                        };
+                        match first {
+                            |types|::FindOffsetResult::NotFound -> {},
+                            |types|::FindOffsetResult::Found { offset } -> {
+                                let length: u64 = relative_path(parent, buffer, raw, path_scratch);
+                                match {
+                                    length == 0u64 || length > 4096u64 -> {
+                                        local.local_error = true;
+                                    },
+                                    count >= read_buf.length && can_stream_large && !utf16_bom ->
+                                        blocks? stream_large_relative_file(
+                                            directory,
+                                            buffer,
+                                            raw,
+                                            @path_scratch.child_path[0u64..length],
+                                            shared,
+                                            local,
+                                            read_buf,
+                                            writer,
+                                            out_buf
+                                        ),
+                                    count >= read_buf.length -> blocks? |pdsearch|::search_worker_file::<Simd,
+                                    NEEDS_AVX2>(@path_scratch.child_path[0u64..length], shared, local, read_buf, writer, out_buf), !utf16_bom && can_prefilter && shared.config.context_before == 0u64 && shared.config.context_after == 0u64 ->
+                                        |pdsearch|::search_buffer_prefiltered::<Simd,
+                                    NEEDS_AVX2>(@read_buf[0u64..count], @path_scratch.child_path[0u64..length], shared, local, writer, out_buf, true, offset), _ ->
+                                        |pdsearch|::search_worker_buffer::<Simd,
+                                    NEEDS_AVX2>(@read_buf[0u64..count], @path_scratch.child_path[0u64..length], shared, local, writer, out_buf)
+                                };
+                            }
+                        };
+                    }
+                }
+        };
+    }
+
+    // Zero means the scan finished. A positive result is the line number
+    // of a record that filled the window and needs more space.
+    machine stream_file(
+        file: @mutable |fast_io|::FastFileHandle,
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState,
+        carried: u64,
+        first_line: u64,
+        first_read: bool8
+    ) -> u64
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead
+    {
+        let limit: u64 = |pdtypes|::min_u64(read_buf.length, carried +| 0x0010_0000u64);
+        mutable should_continue: bool8 = false;
+        mutable next_carried: u64 = carried;
+        mutable next_first_line: u64 = first_line;
+        mutable result_resume: u64 = 0u64;
+        match carried >= limit {
+            true -> {
+                local.local_error = true;
+            },
+            false ->
+                match blocks? |fast_io|::PlatformFastIo::fast_read_chunk_nt(file, @mutable read_buf[carried..limit]) {
+                    |fs|::IoResult::Error { kind as _ } -> {
+                        local.local_error = true;
+                    },
+                    |fs|::IoResult::Ok { count } -> {
+                        let filled: u64 = carried +| count;
+                        let delimiter: u8 = shared.delim;
+                        match {
+                            filled > limit -> {
+                                local.local_error = true;
+                            },
+                            filled == 0u64 || (first_read && |pdtypes|::is_binary(@read_buf[0u64..filled], @shared.config)) -> {},
+                            filled < limit -> {
+                                Simd::scan_prefiltered_impl(@read_buf[0u64..filled], path, shared, local, writer, out_buf, false, 0u64, true, first_line, state);
+                            },
+                            _ -> {
+                                // All bytes held over from the previous read are delimiter-free.
+                                let end: u64 = match |literal|::find_byte_reverse(@read_buf[carried..limit], delimiter, count) {
+                                    |types|::FindOffsetResult::NotFound -> 0u64,
+                                    |types|::FindOffsetResult::Found { offset } -> carried +| offset +| 1u64
+                                };
+                                match {
+                                    end > limit -> {
+                                        local.local_error = true;
+                                    },
+                                    end == 0u64 && limit == read_buf.length -> {
+                                        result_resume = first_line;
+                                    },
+                                    end == 0u64 -> {
+                                        next_carried = limit;
+                                        next_first_line = first_line;
+                                        should_continue = true;
+                                    },
+                                    _ -> {
+                                        Simd::scan_prefiltered_impl(
+                                            @read_buf[0u64..end],
+                                            path,
+                                            shared,
+                                            local,
+                                            writer,
+                                            out_buf,
+                                            false,
+                                            0u64,
+                                            true,
+                                            first_line,
+                                            state
+                                        );
+                                        let finished: bool8 = (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches)
+                                            || (state.matched_any && (shared.config.quiet || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+                                        match finished || shared.stop_early.load(NoOrdering) != 0u64 {
+                                            true -> {},
+                                            false -> {
+                                                let next_line: u64 = match shared.show_line_number {
+                                                    true -> first_line +| |literal|::count_byte(read_buf, delimiter, 0u64, end),
+                                                    false -> first_line
+                                                };
+                                                carry_suffix(@mutable read_buf[0u64..limit], end, 0u64);
+                                                next_carried = limit - end;
+                                                next_first_line = next_line;
+                                                should_continue = true;
+                                            }
+                                        };
+                                    }
+                                };
+                            }
+                        };
+                    }
+                }
+        };
+        transition should_continue {
+            true -> blocks? stream_file(file, path, shared, local, read_buf, writer, out_buf, state, next_carried, next_first_line, false),
+            false -> result_resume
+        }
+
+        machine carry_suffix(
+            bytes: @mutable [u8],
+            source: u64,
+            target: u64
+        )
+            terminates?
+            reaches none
+        {
+            match source < bytes.length && target < source {
+                true -> {
+                    bytes[target] = bytes[source];
+                },
+                false -> {}
+            };
+            transition source < bytes.length && target < source {
+                true -> carry_suffix(bytes, source + 1u64, target + 1u64),
+                false -> {}
+            }
+        }
+    }
+
+    machine extend_record(
+        record: @[u8]
+    ) -> |pages|::ZeroedAllocation<u8>
+        reaches |vm|::OsPageMemory
+    {
+        let extended_allocation: |pages|::ZeroedAllocation<u8> = match |pages|::allocate_bytes(record.length +| record.length) {
+            |pages|::ZeroedAllocation::<u8>::Failed -> |pages|::ZeroedAllocation::<u8>::Failed,
+            |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                mutable larger: |pages|::PageBuffer<u8> = move storage;
+                let bytes: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable larger);
+                match bytes.length > record.length && |slices|::copy_bytes_range(record, bytes, 0u64, 0u64, record.length) {
+                    true -> |pages|::ZeroedAllocation::<u8>::Ready { storage: move larger },
+                    false -> {
+                        |pages|::release_plain::<u8>(move larger);
+                        |pages|::ZeroedAllocation::<u8>::Failed
+                    }
+                }
+            }
+        };
+        move extended_allocation
+    }
+
+    machine grow_record_failed(
+        local: @mutable |pdtypes|::WorkerLocal
+    ) {
+        local.local_error = true;
+    }
+
+    machine grow_record_continue(
+        file: @mutable |fast_io|::FastFileHandle,
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState,
+        storage: |pages|::PageBuffer<u8>,
+        resume: u64
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        mutable window: |pages|::PageBuffer<u8> = move storage;
+        let bytes: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable window);
+        let length: u64 = bytes.length;
+        let next_window: |pages|::ZeroedAllocation<u8> = extend_record(bytes);
+        |pages|::release_plain::<u8>(move window);
+        transition next_window {
+            |pages|::ZeroedAllocation::<u8>::Failed -> grow_record_failed(local),
+            |pages|::ZeroedAllocation::<u8>::Ready { storage as next_storage } ->
+                blocks? grow_record_ready(file, path, shared, local, writer, out_buf, state, move next_storage, length, resume)
+        }
+    }
+
+    machine grow_record_ready(
+        file: @mutable |fast_io|::FastFileHandle,
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState,
+        storage: |pages|::PageBuffer<u8>,
+        carried: u64,
+        first_line: u64
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        mutable window: |pages|::PageBuffer<u8> = move storage;
+        let bytes: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable window);
+        let resume: u64 = blocks? stream_file(file, path, shared, local, bytes, writer, out_buf, state, carried, first_line, false);
+        transition resume == 0u64 {
+            true -> |pages|::release_plain::<u8>(move window),
+            false -> blocks? grow_record_continue(file, path, shared, local, writer, out_buf, state, move window, resume)
+        }
+    }
+
+    // Keep ownership of an oversized window outside the read loop. Release
+    // it before moving to the next size, even if the read or allocation fails.
+    machine grow_record(
+        file: @mutable |fast_io|::FastFileHandle,
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState,
+        allocation: |pages|::ZeroedAllocation<u8>,
+        carried: u64,
+        first_line: u64
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead
+    {
+        transition allocation {
+            |pages|::ZeroedAllocation::<u8>::Failed -> grow_record_failed(local),
+            |pages|::ZeroedAllocation::<u8>::Ready { storage } ->
+                blocks? grow_record_ready(file, path, shared, local, writer, out_buf, state, move storage, carried, first_line)
+        }
+    }
+
+    machine visit_decoded_entry(
+        name: @[u8],
+        is_directory: bool8,
+        parent: @[u8],
+        depth: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        child_path: @mutable [u8; 4096],
+        dir_storage: @mutable [u8],
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        // An explicit positive glob or negated ignore rule can select a hidden or ignored file.
+        // Only "." and ".." are unconditionally skipped when those rules are active.
+        let defer_hidden_check: bool8 = shared.has_glob_or_type_filters || shared.config.include_hidden || (!shared.config.no_ignore && |wignore|::has_negated_rules(@local.rules));
+        match |wpaths|::should_skip_entry(name, is_directory, defer_hidden_check, shared.config.no_ignore) {
+            true -> {},
+            false -> {
+                let child_len: u64 = |wpaths|::join_path(parent, name, @mutable child_path[..]);
+                match {
+                    child_len == 0u64 || child_len > 4096u64 -> {
+                        local.local_error = true;
+                    },
+                    !path_allowed(shared, @local.rules, @child_path[0u64..child_len], name, is_directory) -> {},
+                    is_directory -> schedule_child_directory(shared, @child_path[0u64..child_len], depth +| 1u64, local, dir_storage),
+                    _ -> blocks? |pdsearch|::search_worker_file::<Simd,
+                    NEEDS_AVX2>(@child_path[0u64..child_len], shared, local, read_buf, writer, out_buf)
+                };
+            }
+        };
+    }
+
+    machine path_allowed(
+        shared: @|pdtypes|::ParallelShared,
+        rules: @|wignore|::IgnoreSet,
+        path: @[u8],
+        name: @[u8],
+        is_directory: bool8
+    ) -> bool8
+        terminates?
+        reaches none
+    {
+        let root_end: u64 = shared.root_len;
+        let allowed: bool8 = match {
+            rules.rule_count == 0u64 && !shared.has_glob_or_type_filters -> shared.config.include_hidden || !|wpaths|::is_hidden_name(name),
+            root_end >= path.length -> false,
+            _ -> {
+                let start: u64 = match |wpaths|::normalize_separator(path[root_end]) == 47u8 {
+                    true -> root_end + 1u64,
+                    false -> root_end
+                };
+                let relative_path: @[u8] = @path[start..path.length];
+                match shared.filters {
+                    |pdtypes|::FilterReferences::Unfiltered ->
+                        !|wignore|::is_ignored_path(rules, relative_path, name, is_directory, shared.config.include_hidden, shared.config.no_ignore),
+                    |pdtypes|::FilterReferences::Filtered { glob_filters, type_filters } -> {
+                        let glob_start: u64 = shared.glob_path_start;
+                        glob_start < path.length && |wignore|::filtered_path_allowed(
+                            glob_filters,
+                            type_filters,
+                            rules,
+                            relative_path,
+                            @path[glob_start..path.length],
+                            name,
+                            is_directory,
+                            shared.config.include_hidden
+                        )
+                    }
+                }
+            }
+        };
+        allowed
+    }
+
+    machine scan_entries(
+        handle: @mutable |fs|::ReadDir,
+        parent: @[u8],
+        depth: u64,
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        child_path: @mutable [u8; 4096],
+        dir_storage: @mutable [u8],
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable should_continue: bool8 = false;
+        match local.local_stop || shared.stop_early.load(NoOrdering) != 0u64 {
+            true -> {},
+            false -> {
+                match blocks? |fs|::Filesystem::read_dir_next(handle) {
+                    |fs|::DirEntryResult::End -> {},
+                    |fs|::DirEntryResult::Error { kind as _ } -> {
+                        local.local_error = true;
+                    },
+                    |fs|::DirEntryResult::Ok { entry } -> {
+                        match {
+                            !entry.is_dir && !entry.is_file -> {},
+                            entry.name_len == 0u64 || entry.name_len > 765u64 -> {
+                                local.local_error = true;
+                            },
+                            _ -> {
+                                blocks? visit_decoded_entry(
+                                    @entry.name[0u64..entry.name_len],
+                                    entry.is_dir,
+                                    parent,
+                                    depth,
+                                    shared,
+                                    local,
+                                    child_path,
+                                    dir_storage,
+                                    read_buf,
+                                    writer,
+                                    out_buf
+                                );
+                            }
+                        };
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> blocks? scan_entries(handle, parent, depth, shared, local, child_path, dir_storage, read_buf, writer, out_buf),
+            false -> {}
+        }
+    }
+}

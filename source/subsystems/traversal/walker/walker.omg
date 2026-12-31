@@ -1,0 +1,651 @@
+// Serial DFS directory traversal, `--follow` symlink cycle detection, and
+// `--sort-paths` ordering for `ogrep`'s `traversal/` subsystem.
+//
+// Module layout under `source/subsystems/traversal/walker/`:
+//   - walker.omg : `walk_directory`, `WalkResult`, DFS traversal, `sort_paths`
+//   - ignore.omg : `IgnoreSet`, `.gitignore`/`.ignore`/`.rgignore`/global rules
+//   - paths.omg  : path helpers, `glob_match`, portable `{system}` file reading
+//   - tests.omg  : unit test suite registered in `source/tests.omg`
+
+use source/foundation/types.omg;
+use source/subsystems/traversal/glob.omg;
+use source/subsystems/traversal/walker/paths.omg as wpaths;
+use source/subsystems/traversal/walker/ignore.omg as wignore;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg as slices;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+
+public data DirectoryIdentity [copy] {
+    volume: u64; // POSIX `st_dev` or Windows `volume_serial_number`.
+    identifier_low: u64; // POSIX `st_ino` or low 64 bits of Windows 128-bit file ID.
+    identifier_high: u64; // Always 0 on POSIX; high 64 bits of NTFS/ReFS 128-bit file ID on Windows.
+}
+
+public data WalkState {
+    // Active ignore rules and caller-buffer watermarks (`used <= top <= storage.length`).
+    rules: |wignore|::IgnoreSet; // Stack of inherited + directory-local ignore rules for current DFS node.
+    file_count: u64; // Populated spans in `files[0..file_count]`.
+    used: u64; // Packed file-path frontier growing upward from `storage[0]`.
+
+    // Walk configuration derived once from root and CLI filters.
+    root_length: u64; // Byte length of search root; strips root prefix to form `rel_path`.
+    glob_start: u64; // Byte offset stripping working-directory prefix for `--glob` rules with `/`.
+    has_filters: bool8; // True when any `--glob`, `--iglob`, `-t`, or `-T` rule is active.
+
+    // Pending DFS directory stack, symlink cycle chain, and non-fatal error status.
+    top: u64; // Pending directory stack frontier growing downward from `storage.length`.
+    ancestors: [DirectoryIdentity; 64]; // Active DFS parent chain `[0..depth)`; enforces the depth-64 `--follow` cap.
+    had_error: bool8; // Set on broken symlinks or detected symlink cycles; walk continues.
+}
+
+public data WalkResult [copy] {
+    case Ok(file_count: u64, had_error: bool8);
+    case Error(code: |types|::SearchError);
+}
+
+// The caller owns packed path bytes and file spans. Only consume the first
+// file_count spans on success. Partition these spans after discovery.
+public machine walk_directory(
+    root: @[u8],
+    config: @|types|::SearchConfig,
+    storage: @mutable [u8],
+    files: @mutable [|types|::MatchSpan],
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet
+) -> WalkResult
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable state: WalkState;
+    state.file_count = 0;
+    state.used = 0;
+    state.root_length = root.length;
+    state.has_filters = glob_filters.rule_count > 0 || type_filters.include_count > 0 || type_filters.exclude_count > 0;
+    state.glob_start = match glob_filters.rule_count > 0 {
+        true -> blocks? |wpaths|::glob_path_start(root),
+        false -> 0
+    };
+    state.top = storage.length;
+    state.had_error = false;
+    |wignore|::truncate_to(@mutable state.rules, 0);
+    state.rules.git_repo_depth = 0;
+    let outcome: |types|::SearchError = blocks? scan_directory(root, 0, config, @mutable state, storage, files, glob_filters, type_filters);
+    let result_value: WalkResult = match outcome {
+        |types|::SearchError::None -> blocks? walk_pending(config, @mutable state, storage, files, glob_filters, type_filters),
+        _ -> WalkResult::Error { code: outcome }
+    };
+    result_value
+}
+
+machine is_ancestor(
+    ancestors: @[DirectoryIdentity],
+    current: DirectoryIdentity,
+    count: u64
+) -> bool8
+    requires count <= ancestors.length
+    terminates by count
+    reaches none
+{
+    let matches_previous: bool8 = count > 0 && current.volume == ancestors[count - 1].volume && current.identifier_low == ancestors[count - 1].identifier_low
+        && current.identifier_high == ancestors[count - 1].identifier_high;
+    transition {
+        count == 0 -> false,
+        matches_previous -> true,
+        _ -> is_ancestor(ancestors, current, count - 1)
+    }
+}
+
+// Native file identities compare resolved objects even when aliases have
+// different spellings, case or separators. Keep all 128 Windows ID bits.
+machine enter_directory(
+    path: @[u8],
+    depth: u64,
+    state: @mutable WalkState
+) -> bool8
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: bool8 = match {
+        depth >= 64 || !|bytes|::no_nul(path) -> false,
+        _ ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                |fs|::MetadataResult::Error { kind as _ } -> false,
+                |fs|::MetadataResult::Ok { meta } ->
+                    match meta.posix {
+                        |fs|::PosixMetadataResult::Ok { details } ->
+                            record_directory(state, depth, DirectoryIdentity { volume: details.dev, identifier_low: details.ino, identifier_high: 0 }),
+                        _ ->
+                            match meta.windows_identity {
+                                |fs|::WindowsIdentityResult::Ok { details } ->
+                                    record_directory(
+                                        state,
+                                        depth,
+                                        DirectoryIdentity {
+                                            volume: details.volume_serial_number,
+                                            identifier_low: details.file_id_low,
+                                            identifier_high: details.file_id_high
+                                        }
+                                    ),
+                                _ -> false
+                            }
+                    }
+            }
+    };
+    result_value
+}
+
+public machine record_directory(
+    state: @mutable WalkState,
+    depth: u64,
+    current: DirectoryIdentity
+) -> bool8
+    reaches none
+{
+    let result_value: bool8 = match {
+        depth >= 64 || is_ancestor(@state.ancestors[..], current, depth) -> false,
+        _ -> {
+            state.ancestors[depth] = current;
+            true
+        }
+    };
+    result_value
+}
+
+machine at_depth_limit(
+    config: @|types|::SearchConfig,
+    depth: u64
+) -> bool8
+    reaches none
+{
+    (config.has_max_depth && depth >= config.max_depth) || (config.follow_symlinks && depth >= 64)
+}
+
+machine scan_directory(
+    path: @[u8],
+    depth: u64,
+    config: @|types|::SearchConfig,
+    state: @mutable WalkState,
+    storage: @mutable [u8],
+    files: @mutable [|types|::MatchSpan],
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: |types|::SearchError = match {
+        at_depth_limit(config, depth) -> |types|::SearchError::None,
+        config.follow_symlinks && !(blocks? enter_directory(path, depth, state)) -> {
+            state.had_error = true;
+            |types|::SearchError::None
+        },
+        _ -> {
+            let loaded: |types|::SearchError = match {
+                config.no_ignore -> |types|::SearchError::None,
+                depth == 0 -> blocks? |wignore|::load_root_rules(path, @mutable state.rules, config.no_ignore_vcs),
+                _ -> blocks? |wignore|::load_rules(path, depth, @mutable state.rules, config.no_ignore_vcs)
+            };
+            match loaded {
+                |types|::SearchError::None -> blocks? enumerate_directory(path, depth, config, state, storage, files, glob_filters, type_filters),
+                _ -> loaded
+            }
+        }
+    };
+    result_value
+}
+
+machine enumerate_directory(
+    path: @[u8],
+    depth: u64,
+    config: @|types|::SearchConfig,
+    state: @mutable WalkState,
+    storage: @mutable [u8],
+    files: @mutable [|types|::MatchSpan],
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: |types|::SearchError = match {
+        !|bytes|::no_nul(path) -> |types|::SearchError::InvalidArgument,
+        _ ->
+            match blocks? |fs|::Filesystem::open_dir(path as + |paths|::Path) {
+                |fs|::OpenDirResult::Error { kind as _ } -> |types|::SearchError::IoError,
+                |fs|::OpenDirResult::Ok { directory } -> {
+                    mutable handle: |fs|::ReadDir = move directory;
+                    let outcome: |types|::SearchError = blocks? scan_entries(
+                        @mutable handle,
+                        path,
+                        depth,
+                        config,
+                        state,
+                        storage,
+                        files,
+                        glob_filters,
+                        type_filters
+                    );
+                    match blocks? |fs|::Filesystem::close_dir(move handle) {
+                        |fs|::UnitResult::Error { kind as _ } -> |types|::SearchError::IoError,
+                        |fs|::UnitResult::Ok -> outcome
+                    }
+                }
+            }
+    };
+    result_value
+}
+
+machine scan_entries(
+    handle: @mutable |fs|::ReadDir,
+    path: @[u8],
+    depth: u64,
+    config: @|types|::SearchConfig,
+    state: @mutable WalkState,
+    storage: @mutable [u8],
+    files: @mutable [|types|::MatchSpan],
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable should_continue: bool8 = false;
+    let step_outcome: |types|::SearchError = match blocks? |fs|::Filesystem::read_dir_next(handle) {
+        |fs|::DirEntryResult::End -> |types|::SearchError::None,
+        |fs|::DirEntryResult::Error { kind as _ } -> |types|::SearchError::IoError,
+        |fs|::DirEntryResult::Ok { entry } -> {
+            let entry_outcome: |types|::SearchError = match {
+                !entry.is_dir && !entry.is_file && !config.follow_symlinks -> |types|::SearchError::None,
+                entry.name_len == 0 || entry.name_len > 765 -> |types|::SearchError::IoError,
+                !entry.is_dir && !entry.is_file ->
+                    blocks? follow_entry(path, @entry.name[0..entry.name_len], depth, config, state, storage, files, glob_filters, type_filters),
+                _ -> visit_entry(path, @entry.name[0..entry.name_len], entry.is_dir, depth, config, state, storage, files, glob_filters, type_filters)
+            };
+            should_continue = entry_outcome in |types|::SearchError::None;
+            entry_outcome
+        }
+    };
+    transition should_continue {
+        true -> blocks? scan_entries(handle, path, depth, config, state, storage, files, glob_filters, type_filters),
+        false -> step_outcome
+    }
+}
+
+// Both adapters enumerate symlinks as neither regular files nor directories.
+// Distinguish them from sockets, devices and FIFOs before following a target.
+machine follow_entry(
+    parent: @[u8],
+    name: @[u8],
+    depth: u64,
+    config: @|types|::SearchConfig,
+    state: @mutable WalkState,
+    storage: @mutable [u8],
+    files: @mutable [|types|::MatchSpan],
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    mutable path: [u8; 4096];
+    let length: u64 = |wpaths|::join_path(parent, name, @mutable path[..]);
+    let result_value: |types|::SearchError = match {
+        !state.has_filters && (config.no_ignore || !|wignore|::has_negated_rules(@state.rules)) && |wpaths|::should_skip_entry(name, false, config.include_hidden, config.no_ignore) ->
+            |types|::SearchError::None,
+        length == 0 || length > 4096 -> |types|::SearchError::CapacityExceeded,
+        _ ->
+            match blocks? resolve_link(@path[0..length]) {
+                |fs|::MetadataResult::Error { kind as _ } -> {
+                    state.had_error = true;
+                    |types|::SearchError::None
+                },
+                |fs|::MetadataResult::Ok { meta } ->
+                    match |fs|::metadata_is_dir(@meta) || |fs|::metadata_is_file(@meta) {
+                        false -> |types|::SearchError::None,
+                        true -> visit_entry(parent, name, |fs|::metadata_is_dir(@meta), depth, config, state, storage, files, glob_filters, type_filters)
+                    }
+            }
+    };
+    result_value
+}
+
+machine resolve_link(
+    path: @[u8]
+) -> |fs|::MetadataResult
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: |fs|::MetadataResult = match |bytes|::no_nul(path) {
+        false -> |fs|::MetadataResult::Error { kind: |fs|::ErrorKind::InvalidInput },
+        true ->
+            match blocks? |fs|::Filesystem::symlink_metadata(path as + |paths|::Path) {
+                |fs|::MetadataResult::Error { kind } -> |fs|::MetadataResult::Error { kind: kind },
+                |fs|::MetadataResult::Ok { meta } ->
+                    match |fs|::metadata_is_symlink(@meta) {
+                        true -> blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path),
+                        false -> |fs|::MetadataResult::Ok { meta: meta }
+                    }
+            }
+    };
+    result_value
+}
+
+public machine visit_entry(
+    parent: @[u8],
+    name: @[u8],
+    is_dir: bool8,
+    depth: u64,
+    config: @|types|::SearchConfig,
+    state: @mutable WalkState,
+    storage: @mutable [u8],
+    files: @mutable [|types|::MatchSpan],
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet
+) -> |types|::SearchError
+    terminates?
+    reaches none
+{
+    mutable path: [u8; 4096];
+    let length: u64 = |wpaths|::join_path(parent, name, @mutable path[..]);
+    let root_end: u64 = state.root_length;
+    let glob_start: u64 = state.glob_start;
+    let start: u64 = match root_end < length && root_end < 4096 && |wpaths|::normalize_separator(path[root_end]) == 47 {
+        true -> root_end + 1,
+        false -> root_end
+    };
+    let result_value: |types|::SearchError = match {
+        length > 4096 || start >= length || glob_start >= length || depth == 0xFFFF_FFFF_FFFF_FFFFu64 -> |types|::SearchError::CapacityExceeded,
+        is_dir && at_depth_limit(config, depth + 1) -> |types|::SearchError::None,
+        !state.has_filters && |wignore|::is_ignored_path(@state.rules, @path[start..length], name, is_dir, config.include_hidden, config.no_ignore) ->
+            |types|::SearchError::None,
+        state.has_filters && !|wignore|::filtered_path_allowed(glob_filters, type_filters, @state.rules, @path[start..length], @path[glob_start..length], name, is_dir, config.include_hidden) ->
+            |types|::SearchError::None,
+        is_dir -> schedule_directory(@path[0..length], depth + 1, state, storage),
+        _ -> save_path(@path[0..length], state, storage, files)
+    };
+    result_value
+}
+
+public machine save_path(
+    path: @[u8],
+    state: @mutable WalkState,
+    storage: @mutable [u8],
+    files: @mutable [|types|::MatchSpan]
+) -> |types|::SearchError
+    reaches none
+{
+    let slot: u64 = state.file_count;
+    let start: u64 = state.used;
+    let result_value: |types|::SearchError = match {
+        slot >= files.length || state.top > storage.length || start > state.top || path.length > state.top - start -> |types|::SearchError::CapacityExceeded,
+        _ -> {
+            _ = |slices|::copy_bytes_range(path, storage, 0, start, path.length);
+            let end: u64 = start + path.length;
+            files[slot] = |types|::MatchSpan { start: start, end: end };
+            state.file_count = slot + 1;
+            state.used = end;
+            |types|::SearchError::None
+        }
+    };
+    result_value
+}
+
+// Grow pending directories down from the end of storage. Each record stores
+// depth, inherited rule count, path length, then path bytes. Popping before
+// enumeration allows children to reuse the record without aliasing the path.
+public machine schedule_directory(
+    path: @[u8],
+    depth: u64,
+    state: @mutable WalkState,
+    storage: @mutable [u8]
+) -> |types|::SearchError
+    reaches none
+{
+    let top: u64 = state.top;
+    let result_value: |types|::SearchError = match {
+        top > storage.length || top < path.length || top - path.length < 24 -> |types|::SearchError::CapacityExceeded,
+        _ -> {
+            let start: u64 = top - path.length - 24;
+            match start < state.used || storage.length < 24 || start > storage.length - 24 {
+                true -> |types|::SearchError::CapacityExceeded,
+                false -> {
+                    |bytes|::store_u64_le(storage, start, depth);
+                    |bytes|::store_u64_le(storage, start + 8, state.rules.rule_count);
+                    |bytes|::store_u64_le(storage, start + 16, path.length);
+                    _ = |slices|::copy_bytes_range(path, storage, 0, start + 24, path.length);
+                    state.top = start;
+                    |types|::SearchError::None
+                }
+            }
+        }
+    };
+    result_value
+}
+
+machine walk_pending(
+    config: @|types|::SearchConfig,
+    state: @mutable WalkState,
+    storage: @mutable [u8],
+    files: @mutable [|types|::MatchSpan],
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet
+) -> WalkResult
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable path: [u8; 4096];
+    mutable should_continue: bool8 = false;
+    let step_result: WalkResult = match pop_directory(state, storage, @mutable path[..]) {
+        Pending::Empty -> WalkResult::Ok { file_count: state.file_count, had_error: state.had_error },
+        Pending::Invalid -> WalkResult::Error { code: |types|::SearchError::CapacityExceeded },
+        Pending::Directory { depth, length } ->
+            match length <= 4096 {
+                false -> WalkResult::Error { code: |types|::SearchError::CapacityExceeded },
+                true -> {
+                    let outcome: |types|::SearchError = blocks? scan_directory(
+                        @path[0..length],
+                        depth,
+                        config,
+                        state,
+                        storage,
+                        files,
+                        glob_filters,
+                        type_filters
+                    );
+                    match outcome {
+                        |types|::SearchError::None -> {
+                            should_continue = true;
+                            WalkResult::Ok { file_count: state.file_count, had_error: state.had_error }
+                        },
+                        _ -> WalkResult::Error { code: outcome }
+                    }
+                }
+            }
+    };
+    transition should_continue {
+        true -> blocks? walk_pending(config, state, storage, files, glob_filters, type_filters),
+        false -> step_result
+    }
+}
+
+public data Pending [copy] {
+    case Empty;
+    case Invalid;
+    case Directory(depth: u64, length: u64);
+}
+
+public machine pop_directory(
+    state: @mutable WalkState,
+    storage: @[u8],
+    path: @mutable [u8]
+) -> Pending
+    reaches none
+{
+    let start: u64 = state.top;
+    let result_value: Pending = match {
+        start == storage.length -> Pending::Empty,
+        storage.length < 24 || start > storage.length - 24 -> Pending::Invalid,
+        _ -> {
+            let depth: u64 = |bytes|::load_u64_le(storage, start);
+            let saved: u64 = |bytes|::load_u64_le(storage, start + 8);
+            let length: u64 = |bytes|::load_u64_le(storage, start + 16);
+            let offset: u64 = start + 24;
+            match length <= path.length && offset <= 0xFFFF_FFFF_FFFF_FFFFu64 - length && offset <= storage.length && length <= storage.length - offset {
+                false -> Pending::Invalid,
+                true -> {
+                    state.top = offset + length;
+                    _ = |slices|::copy_bytes_range(storage, path, offset, 0, length);
+                    |wignore|::truncate_to(@mutable state.rules, saved);
+                    match state.rules.git_repo_depth > 1 && state.rules.git_repo_depth > depth +| 1 {
+                        true -> {
+                            state.rules.git_repo_depth = 0;
+                        },
+                        false -> {}
+                    };
+                    Pending::Directory { depth: depth, length: length }
+                }
+            }
+        }
+    };
+    result_value
+}
+
+// Sort only the populated spans. Path bytes retain their original spelling
+// for output, while slash styles compare identically on all platforms.
+public machine sort_paths(
+    path_storage: @[u8],
+    file_spans: @mutable [|types|::MatchSpan]
+)
+    terminates?
+    reaches none
+{
+    build_heap(path_storage, file_spans, file_spans.length / 2);
+    drain_heap(path_storage, file_spans, file_spans.length);
+}
+
+machine build_heap(
+    paths: @[u8],
+    spans: @mutable [|types|::MatchSpan],
+    parents: u64
+)
+    terminates?
+    reaches none
+{
+    match parents > 0 {
+        true -> {
+            sift_down(paths, spans, parents - 1);
+        },
+        false -> {}
+    };
+    transition parents > 0 {
+        true -> build_heap(paths, spans, parents - 1),
+        false -> {}
+    }
+}
+
+machine drain_heap(
+    paths: @[u8],
+    spans: @mutable [|types|::MatchSpan],
+    count: u64
+)
+    terminates?
+    reaches none
+{
+    match count > 1 && count <= spans.length {
+        true -> {
+            let largest: |types|::MatchSpan = spans[0];
+            spans[0] = spans[count - 1];
+            spans[count - 1] = largest;
+            sift_down(paths, @mutable spans[0..count - 1], 0);
+        },
+        false -> {}
+    };
+    transition count > 1 && count <= spans.length {
+        true -> drain_heap(paths, spans, count - 1),
+        false -> {}
+    }
+}
+
+machine sift_down(
+    paths: @[u8],
+    spans: @mutable [|types|::MatchSpan],
+    parent: u64
+)
+    terminates?
+    reaches none
+{
+    mutable next_parent: u64 = parent;
+    let swapped: bool8 = match parent < spans.length / 2 && parent < spans.length && parent < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        false -> false,
+        true -> {
+            let left: u64 = parent * 2 + 1;
+            let right: u64 = left + 1;
+            let child: u64 = match right < spans.length && left < spans.length && path_follows(paths, spans[right], spans[left]) {
+                true -> right,
+                false -> left
+            };
+            match child < spans.length && path_follows(paths, spans[child], spans[parent]) {
+                false -> false,
+                true -> {
+                    let previous: |types|::MatchSpan = spans[parent];
+                    spans[parent] = spans[child];
+                    spans[child] = previous;
+                    next_parent = child;
+                    true
+                }
+            }
+        }
+    };
+    transition swapped && next_parent > parent {
+        true -> sift_down(paths, spans, next_parent),
+        false -> {}
+    }
+}
+
+machine path_follows(
+    paths: @[u8],
+    left: |types|::MatchSpan,
+    right: |types|::MatchSpan
+) -> bool8
+    terminates?
+    reaches none
+{
+    transition left.start <= left.end && left.end <= paths.length && right.start <= right.end && right.end <= paths.length {
+        false -> false,
+        true -> compare_bytes(@paths[left.start..left.end], @paths[right.start..right.end], 0)
+    }
+
+    machine compare_bytes(
+        left: @[u8],
+        right: @[u8],
+        offset: u64
+    ) -> bool8
+        terminates?
+        reaches none
+    {
+        let left_byte: u8 = match offset < left.length {
+            true -> |wpaths|::normalize_separator(left[offset]),
+            false -> 0
+        };
+        let right_byte: u8 = match offset < right.length {
+            true -> |wpaths|::normalize_separator(right[offset]),
+            false -> 0
+        };
+        transition {
+            offset >= left.length -> false,
+            offset >= right.length -> true,
+            left_byte == right_byte -> compare_bytes(left, right, offset + 1),
+            _ -> left_byte > right_byte
+        }
+    }
+}

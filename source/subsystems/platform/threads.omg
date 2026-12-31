@@ -47,8 +47,10 @@
 // `parallel_directory::ParallelThreadPlatform` and
 // `parallel_file::ChunkThreadPlatform`.
 
-use source/subsystems/execution/parallel_file.omg;
-use source/subsystems/execution/parallel_directory.omg;
+use source/subsystems/execution/parallel_file/parallel_file.omg;
+use source/subsystems/execution/parallel_file/types.omg as pftypes;
+use source/subsystems/execution/parallel_directory/parallel_directory.omg;
+use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
 use {hardware}/simd/bit_manipulation.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
@@ -80,7 +82,7 @@ const WINDOWS_DIR_MAX_WORKERS: u64 = 6u64;
 
 public boundary trait WindowsParallelThreadEntry {
     machine run(
-        shared: @|parallel_directory|::ParallelShared
+        shared: @|pdtypes|::ParallelShared
     ) -> u32
         blocks?
         terminates?
@@ -89,7 +91,7 @@ public boundary trait WindowsParallelThreadEntry {
 
 public boundary trait WindowsChunkThreadEntry {
     machine run(
-        shared: @|parallel_file|::ChunkShared
+        shared: @|pftypes|::ChunkShared
     ) -> u32
         blocks?
         terminates?
@@ -98,7 +100,7 @@ public boundary trait WindowsChunkThreadEntry {
 
 public boundary trait PosixParallelThreadEntry {
     machine run(
-        shared: @|parallel_directory|::ParallelShared
+        shared: @|pdtypes|::ParallelShared
     ) -> u64
         blocks?
         terminates?
@@ -107,7 +109,7 @@ public boundary trait PosixParallelThreadEntry {
 
 public boundary trait PosixChunkThreadEntry {
     machine run(
-        shared: @|parallel_file|::ChunkShared
+        shared: @|pftypes|::ChunkShared
     ) -> u64
         blocks?
         terminates?
@@ -121,7 +123,7 @@ public boundary trait WindowsThreadIo {
         security_attributes: u64,
         stack_size: u64,
         native callback start_address from Entry,
-        parameter: @|parallel_directory|::ParallelShared,
+        parameter: @|pdtypes|::ParallelShared,
         creation_flags: u32,
         thread_id: @mutable u32
     ) -> u64
@@ -131,7 +133,7 @@ public boundary trait WindowsThreadIo {
         security_attributes: u64,
         stack_size: u64,
         native callback start_address from Entry,
-        parameter: @|parallel_file|::ChunkShared,
+        parameter: @|pftypes|::ChunkShared,
         creation_flags: u32,
         thread_id: @mutable u32
     ) -> u64
@@ -199,7 +201,7 @@ public boundary trait PosixThreadIo {
         thread_out: @mutable u64,
         attributes: @[u64; 8],
         native callback start_routine from Entry,
-        argument: @|parallel_directory|::ParallelShared
+        argument: @|pdtypes|::ParallelShared
     ) -> i32
         reaches |core_wait|::WaitWake;
 
@@ -207,7 +209,7 @@ public boundary trait PosixThreadIo {
         thread_out: @mutable u64,
         attributes: u64,
         native callback start_routine from Entry,
-        argument: @|parallel_directory|::ParallelShared
+        argument: @|pdtypes|::ParallelShared
     ) -> i32
         reaches |core_wait|::WaitWake;
 
@@ -215,7 +217,7 @@ public boundary trait PosixThreadIo {
         thread_out: @mutable u64,
         attributes: @[u64; 8],
         native callback start_routine from Entry,
-        argument: @|parallel_file|::ChunkShared
+        argument: @|pftypes|::ChunkShared
     ) -> i32
         reaches |core_wait|::WaitWake;
 
@@ -223,7 +225,7 @@ public boundary trait PosixThreadIo {
         thread_out: @mutable u64,
         attributes: u64,
         native callback start_routine from Entry,
-        argument: @|parallel_file|::ChunkShared
+        argument: @|pftypes|::ChunkShared
     ) -> i32
         reaches |core_wait|::WaitWake;
 
@@ -461,7 +463,7 @@ machine prepare_worker_stack(
 
 public WindowsParallelWorkerEntry satisfies WindowsParallelThreadEntry {
     machine run(
-        shared: @|parallel_directory|::ParallelShared
+        shared: @|pdtypes|::ParallelShared
     ) -> u32
         blocks?
         terminates?
@@ -485,7 +487,7 @@ public WindowsParallelThreadPlatform satisfies |parallel_directory|::ParallelThr
     }
 
     machine spawn_worker(
-        shared: @|parallel_directory|::ParallelShared
+        shared: @|pdtypes|::ParallelShared
     ) -> u64
         reaches |core_wait|::WaitWake
     {
@@ -513,7 +515,7 @@ public WindowsParallelThreadPlatform satisfies |parallel_directory|::ParallelThr
 
 public WindowsChunkWorkerEntry satisfies WindowsChunkThreadEntry {
     machine run(
-        shared: @|parallel_file|::ChunkShared
+        shared: @|pftypes|::ChunkShared
     ) -> u32
         blocks?
         terminates?
@@ -533,7 +535,7 @@ public WindowsChunkThreadPlatform satisfies |parallel_file|::ChunkThreadPlatform
     }
 
     machine spawn_worker(
-        shared: @|parallel_file|::ChunkShared
+        shared: @|pftypes|::ChunkShared
     ) -> u64
         reaches |core_wait|::WaitWake
     {
@@ -561,7 +563,7 @@ public WindowsChunkThreadPlatform satisfies |parallel_file|::ChunkThreadPlatform
 
 public LinuxParallelWorkerEntry satisfies PosixParallelThreadEntry {
     machine run(
-        shared: @|parallel_directory|::ParallelShared
+        shared: @|pdtypes|::ParallelShared
     ) -> u64
         blocks?
         terminates?
@@ -581,7 +583,7 @@ public LinuxParallelThreadPlatform satisfies |parallel_directory|::ParallelThrea
     }
 
     machine spawn_worker(
-        shared: @|parallel_directory|::ParallelShared
+        shared: @|pdtypes|::ParallelShared
     ) -> u64
         reaches |core_wait|::WaitWake
     {
@@ -613,7 +615,7 @@ public LinuxParallelThreadPlatform satisfies |parallel_directory|::ParallelThrea
 
 public LinuxChunkWorkerEntry satisfies PosixChunkThreadEntry {
     machine run(
-        shared: @|parallel_file|::ChunkShared
+        shared: @|pftypes|::ChunkShared
     ) -> u64
         blocks?
         terminates?
@@ -633,7 +635,7 @@ public LinuxChunkThreadPlatform satisfies |parallel_file|::ChunkThreadPlatform {
     }
 
     machine spawn_worker(
-        shared: @|parallel_file|::ChunkShared
+        shared: @|pftypes|::ChunkShared
     ) -> u64
         reaches |core_wait|::WaitWake
     {
@@ -665,7 +667,7 @@ public LinuxChunkThreadPlatform satisfies |parallel_file|::ChunkThreadPlatform {
 
 public DarwinParallelWorkerEntry satisfies PosixParallelThreadEntry {
     machine run(
-        shared: @|parallel_directory|::ParallelShared
+        shared: @|pdtypes|::ParallelShared
     ) -> u64
         blocks?
         terminates?
@@ -687,7 +689,7 @@ public DarwinParallelThreadPlatform satisfies |parallel_directory|::ParallelThre
     }
 
     machine spawn_worker(
-        shared: @|parallel_directory|::ParallelShared
+        shared: @|pdtypes|::ParallelShared
     ) -> u64
         reaches |core_wait|::WaitWake
     {
@@ -719,7 +721,7 @@ public DarwinParallelThreadPlatform satisfies |parallel_directory|::ParallelThre
 
 public DarwinChunkWorkerEntry satisfies PosixChunkThreadEntry {
     machine run(
-        shared: @|parallel_file|::ChunkShared
+        shared: @|pftypes|::ChunkShared
     ) -> u64
         blocks?
         terminates?
@@ -741,7 +743,7 @@ public DarwinChunkThreadPlatform satisfies |parallel_file|::ChunkThreadPlatform 
     }
 
     machine spawn_worker(
-        shared: @|parallel_file|::ChunkShared
+        shared: @|pftypes|::ChunkShared
     ) -> u64
         reaches |core_wait|::WaitWake
     {
