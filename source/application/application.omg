@@ -135,6 +135,8 @@ data CompiledMatcher {
     scratch: |regex|::RegexScratch; // Per-searcher lazy DFA cache and VM thread lists; never shared across threads.
     dfa_ok: bool8; // True when lazy DFA preparation succeeded; false falls back to Thompson VM.
     range_exact_line: bool8; // True when an AsciiRangeRun prefilter hit is exact for boolean line match.
+    motif_plan: |literal|::MotifFilterPlan; // Tier 3 two-stage SIMD motif filter plan for RegexDirect patterns.
+    motif_candidates: [|literal|::CandidateSpan; 128]; // Reusable Stage 1 -> Stage 2 candidate batch buffer.
 }
 
 data RunState [copy] {
@@ -768,8 +770,14 @@ machine configure_regex_matcher(
                 p_hint.anchor_count,
                 @p_hint.anchor_offsets,
                 @p_hint.anchor_bytes,
-                @p_hint.anchor_folds
+                @p_hint.anchor_folds,
+                p_hint.run2,
+                p_hint.class_offset,
+                p_hint.class_bits0,
+                p_hint.class_bits1,
+                p_hint.class2_bits0 != 0u64
             );
+            matcher.range_exact_line = p_hint.is_exact_line && !config.whole_word && !config.whole_line && !config.null_delimited;
             matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
         },
         strong_contiguous_lit -> {
@@ -886,7 +894,36 @@ machine configure_regex_matcher(
         _ -> {
             matcher.kind = MatcherKind::RegexDirect;
             matcher.literal_len = 0u64;
-            matcher.dfa_ok = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+            let dfa_ok: bool8 = |regex|::prepare_dfa(@matcher.program, @mutable matcher.scratch);
+            matcher.dfa_ok = dfa_ok;
+            let so_filter: |regex|::ShiftOrFilter = match dfa_ok {
+                true -> |regex|::shift_or_filter(@matcher.scratch),
+                false ->
+                    |regex|::ShiftOrFilter {
+                        active: false,
+                        min_match_len: 0u64,
+                        has_motif: false,
+                        run_a: 0u64,
+                        min_count: 0u64,
+                        a_bits0: 0u64,
+                        a_bits1: 0u64,
+                        b_bits0: 0u64,
+                        b_bits1: 0u64
+                    }
+            };
+            matcher.motif_plan = match dfa_ok && so_filter.has_motif && !config.invert_match && !config.null_delimited {
+                true ->
+                    |literal|::prepare_motif_filter_plan(
+                        so_filter.run_a,
+                        so_filter.min_count,
+                        so_filter.min_match_len,
+                        so_filter.a_bits0,
+                        so_filter.a_bits1,
+                        so_filter.b_bits0,
+                        so_filter.b_bits1
+                    ),
+                false -> |literal|::empty_motif_filter_plan()
+            };
         }
     };
 }
@@ -903,6 +940,7 @@ machine init_matcher(
     matcher.case_insensitive = case_insensitive;
     matcher.dfa_ok = false;
     matcher.range_exact_line = false;
+    matcher.motif_plan = |literal|::empty_motif_filter_plan();
     let result_error: |types|::SearchError = match {
         config.multiline || config.dot_matches_newline -> {
             let starts: [u64; 1] = [0u64];
@@ -1752,35 +1790,254 @@ machine search_chunk_avx2(
                 },
                 _ -> {
                     let need_span: bool8 = writer.use_color || (config.output_mode in |types|::OutputMode::OnlyMatches) || (config.output_mode in |types|::OutputMode::CountMatches);
-                    let quick_ok: bool8 = (matcher.kind in MatcherKind::RegexPrefiltered) && |literal|::allows_quick_prefix_check(matcher.literal_searcher.scan_kind)
-                        && |regex|::can_quick_check_prefix_hit(@matcher.scratch, delimiter);
-                    let prefix_step: u64 = |regex|::anchored_prefix_step(@matcher.scratch);
-                    scan_hits_avx2(
-                        content,
-                        path,
-                        config,
-                        pattern,
-                        matcher,
-                        needle,
-                        delimiter,
-                        delimiter_vec,
-                        direct_lines,
-                        need_line_numbers,
-                        binary_already_checked,
-                        quick_ok,
-                        prefix_step,
-                        need_span,
-                        0u64,
-                        0u64,
-                        base_line_number,
-                        writer,
-                        output_buffer,
-                        state
-                    )
+                    let is_regex_direct: bool8 = matcher.kind in MatcherKind::RegexDirect;
+                    let motif_eligible: bool8 = is_regex_direct && matcher.dfa_ok && !need_span && matcher.motif_plan.ready && !config.invert_match
+                        && !config.null_delimited && config.context_before == 0u64 && config.context_after == 0u64;
+                    let chunk_is_ascii: bool8 = match motif_eligible && matcher.program.uses_unicode {
+                        true -> |unicode|::is_pure_ascii_avx2(content),
+                        false -> false
+                    };
+                    let use_motif_filter: bool8 = motif_eligible && (!matcher.program.uses_unicode || chunk_is_ascii);
+                    match use_motif_filter {
+                        true -> {
+                            let is_binary: bool8 = match binary_already_checked {
+                                true -> false,
+                                false -> is_binary_buffer_avx2(content, config)
+                            };
+                            match is_binary {
+                                true -> base_line_number,
+                                false -> {
+                                    let plan_copy: |literal|::MotifFilterPlan = matcher.motif_plan;
+                                    scan_motif_batches_avx2(
+                                        content,
+                                        path,
+                                        config,
+                                        @matcher.program,
+                                        @plan_copy,
+                                        @mutable matcher.motif_candidates[..],
+                                        @mutable matcher.scratch,
+                                        matcher.dfa_ok,
+                                        chunk_is_ascii,
+                                        direct_lines,
+                                        need_line_numbers,
+                                        0u64,
+                                        base_line_number,
+                                        writer,
+                                        output_buffer,
+                                        state
+                                    )
+                                }
+                            }
+                        },
+                        false -> {
+                            let quick_ok: bool8 = (matcher.kind in MatcherKind::RegexPrefiltered) && |literal|::allows_quick_prefix_check(matcher.literal_searcher.scan_kind)
+                                && |regex|::can_quick_check_prefix_hit(@matcher.scratch, delimiter);
+                            let prefix_step: u64 = |regex|::anchored_prefix_step(@matcher.scratch);
+                            scan_hits_avx2(
+                                content,
+                                path,
+                                config,
+                                pattern,
+                                matcher,
+                                needle,
+                                delimiter,
+                                delimiter_vec,
+                                direct_lines,
+                                need_line_numbers,
+                                binary_already_checked,
+                                quick_ok,
+                                prefix_step,
+                                need_span,
+                                0u64,
+                                0u64,
+                                base_line_number,
+                                writer,
+                                output_buffer,
+                                state
+                            )
+                        }
+                    }
                 }
             }
     };
     next_line_number
+
+    machine scan_motif_batches_avx2(
+        content: @[u8],
+        path: @[u8],
+        config: @|types|::SearchConfig,
+        program: @|regex|::RegexProgram,
+        plan: @|literal|::MotifFilterPlan,
+        candidates: @mutable [|literal|::CandidateSpan],
+        scratch: @mutable |regex|::RegexScratch,
+        dfa_ok: bool8,
+        chunk_is_ascii: bool8,
+        direct_lines: bool8,
+        need_line_numbers: bool8,
+        offset: u64,
+        line_number: u64,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        state: @mutable FileContextState
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (config.has_max_matches && state.lines_matched >= config.max_matches) || (state.matched_any && (config.quiet || (config.output_mode in |types|::OutputMode::ListMatchingFiles)
+            || (config.output_mode in |types|::OutputMode::ListNonMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = offset;
+        mutable next_line_number: u64 = line_number;
+        mutable result_line_number: u64 = line_number;
+        match stop_early || offset >= content.length {
+            true -> {},
+            false -> {
+                let batch: |literal|::CandidateBatchResult = |literal|::collect_motif_candidates_avx2(content, offset, line_number, plan, candidates);
+                let count: u64 = min_u64(batch.count, candidates.length);
+                verify_motif_candidates_avx2(
+                    content,
+                    path,
+                    config,
+                    program,
+                    candidates,
+                    0u64,
+                    count,
+                    scratch,
+                    dfa_ok,
+                    chunk_is_ascii,
+                    direct_lines,
+                    need_line_numbers,
+                    writer,
+                    output_buffer,
+                    state
+                );
+                let done_now: bool8 = (config.has_max_matches && state.lines_matched >= config.max_matches) || (state.matched_any && (config.quiet
+                    || (config.output_mode in |types|::OutputMode::ListMatchingFiles) || (config.output_mode in |types|::OutputMode::ListNonMatchingFiles)));
+                match !done_now && batch.next_offset > offset && batch.next_offset < content.length {
+                    true -> {
+                        next_offset = batch.next_offset;
+                        next_line_number = batch.next_line_num;
+                        should_continue = true;
+                    },
+                    false -> {
+                        result_line_number = batch.next_line_num;
+                    }
+                };
+            }
+        };
+        transition should_continue && next_offset <= content.length {
+            true ->
+                scan_motif_batches_avx2(
+                    content,
+                    path,
+                    config,
+                    program,
+                    plan,
+                    candidates,
+                    scratch,
+                    dfa_ok,
+                    chunk_is_ascii,
+                    direct_lines,
+                    need_line_numbers,
+                    next_offset,
+                    next_line_number,
+                    writer,
+                    output_buffer,
+                    state
+                ),
+            false -> result_line_number
+        }
+    }
+
+    machine verify_motif_candidates_avx2(
+        content: @[u8],
+        path: @[u8],
+        config: @|types|::SearchConfig,
+        program: @|regex|::RegexProgram,
+        candidates: @[|literal|::CandidateSpan],
+        candidate_index: u64,
+        count: u64,
+        scratch: @mutable |regex|::RegexScratch,
+        dfa_ok: bool8,
+        chunk_is_ascii: bool8,
+        direct_lines: bool8,
+        need_line_numbers: bool8,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        state: @mutable FileContextState
+    )
+        requires candidate_index <= count && count <= candidates.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (config.has_max_matches && state.lines_matched >= config.max_matches) || (state.matched_any && (config.quiet || (config.output_mode in |types|::OutputMode::ListMatchingFiles)
+            || (config.output_mode in |types|::OutputMode::ListNonMatchingFiles)));
+        match stop_early || candidate_index >= count {
+            true -> {},
+            false -> {
+                let cand: |literal|::CandidateSpan = candidates[candidate_index];
+                match cand.start <= cand.end && cand.end <= content.length {
+                    true -> {
+                        let line_slice: @[u8] = strip_trailing_cr(@content[cand.start..cand.end], config.null_delimited);
+                        match |regex|::is_match_line_prepared_ascii(program, scratch, line_slice, dfa_ok, chunk_is_ascii) {
+                            true -> {
+                                match {
+                                    direct_lines && !need_line_numbers -> {
+                                        let span: |types|::MatchSpan = |types|::MatchSpan { start: cand.start, end: cand.end };
+                                        emit_plain_line(content, span, writer, output_buffer, state);
+                                    },
+                                    _ -> {
+                                        state.matched_any = true;
+                                        state.lines_matched = state.lines_matched +| 1u64;
+                                        match !config.quiet && (config.output_mode in |types|::OutputMode::Lines) {
+                                            true -> {
+                                                let no_highlight: |types|::MatchSpan = |types|::MatchSpan { start: 0u64, end: 0u64 };
+                                                _ = |output|::format_match_line(
+                                                    writer,
+                                                    output_buffer,
+                                                    path,
+                                                    cand.line_num,
+                                                    @content[cand.start..cand.end],
+                                                    no_highlight
+                                                );
+                                            },
+                                            false -> {}
+                                        };
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+            }
+        };
+        let next_index: u64 = candidate_index +| 1u64;
+        transition !stop_early && next_index < count {
+            true ->
+                verify_motif_candidates_avx2(
+                    content,
+                    path,
+                    config,
+                    program,
+                    candidates,
+                    next_index,
+                    count,
+                    scratch,
+                    dfa_ok,
+                    chunk_is_ascii,
+                    direct_lines,
+                    need_line_numbers,
+                    writer,
+                    output_buffer,
+                    state
+                ),
+            false -> {}
+        }
+    }
 
     machine count_literal_matches_pair_avx2<const Kernel: |literal|::PairCursorKernel>(
         content: @[u8],
@@ -5636,7 +5893,11 @@ machine search_chunk_avx2(
                                             true -> span.end + 1u64,
                                             false -> content.length
                                         };
-                                        let verify: LineMatchCheck = match quick == |regex|::PREFIX_HIT_YES && !need_span {
+                                        let need_exact_span: bool8 = need_span || writer.use_color || (config.output_mode in |types|::OutputMode::OnlyMatches)
+                                            || (config.output_mode in |types|::OutputMode::CountMatches);
+                                        let exact_direct: bool8 = !need_exact_span && (((matcher.kind in MatcherKind::PureLiteral) && !config.whole_word
+                                            && !config.whole_line) || matcher.range_exact_line);
+                                        let verify: LineMatchCheck = match exact_direct || (quick == |regex|::PREFIX_HIT_YES && !need_exact_span) {
                                             true -> LineMatchCheck {
                                                     matched: true,
                                                     match_start: span.start,
@@ -6874,8 +7135,9 @@ machine search_utf8_buffer(
     reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory
 {
     let is_teddy: bool8 = (matcher.kind in MatcherKind::TeddyPureMulti) || (matcher.kind in MatcherKind::TeddyPrefiltered);
-    let can_prefilter: bool8 = !config.invert_match && config.context_before == 0u64 && config.context_after == 0u64 && (matcher.literal_len > 0u64 || is_teddy)
-        && !(matcher.kind in MatcherKind::RegexDirect) && !(config.output_mode in |types|::OutputMode::ListNonMatchingFiles);
+    let motif_direct: bool8 = (matcher.kind in MatcherKind::RegexDirect) && matcher.motif_plan.ready && !config.null_delimited;
+    let can_prefilter: bool8 = !config.invert_match && config.context_before == 0u64 && config.context_after == 0u64 && (matcher.literal_len > 0u64
+        || is_teddy || motif_direct) && (!(matcher.kind in MatcherKind::RegexDirect) || motif_direct) && !(config.output_mode in |types|::OutputMode::ListNonMatchingFiles);
     match {
         run_state.detailed -> search_records(content, path, config, pattern, template, matcher, writer, output_buffer, run_state),
         content.length == 0u64 -> {

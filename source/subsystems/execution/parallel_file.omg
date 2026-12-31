@@ -1029,6 +1029,8 @@ machine run_chunk_worker(
                                                     match skip_scratch {
                                                         true -> {
                                                             mutable dummy_scratch: |regex|::RegexScratch;
+                                                            let empty_plan: |literal|::MotifFilterPlan = |literal|::empty_motif_filter_plan();
+                                                            mutable dummy_candidates: [|literal|::CandidateSpan; 1];
                                                             blocks? process_slices(
                                                                 @mutable handle,
                                                                 shared,
@@ -1038,6 +1040,8 @@ machine run_chunk_worker(
                                                                 @delimiter_vec,
                                                                 false,
                                                                 @mutable dummy_scratch,
+                                                                @empty_plan,
+                                                                @mutable dummy_candidates[..],
                                                                 @mutable writer,
                                                                 out_slice,
                                                                 @mutable state,
@@ -1060,6 +1064,39 @@ machine run_chunk_worker(
                                                                                 @shared.program,
                                                                                 @mutable scratch_slice[0u64]
                                                                             );
+                                                                            let need_span_worker: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
+                                                                                || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                                                                            let so_filter: |regex|::ShiftOrFilter = match dfa_ok {
+                                                                                true -> |regex|::shift_or_filter(@scratch_slice[0u64]),
+                                                                                false ->
+                                                                                    |regex|::ShiftOrFilter {
+                                                                                        active: false,
+                                                                                        min_match_len: 0u64,
+                                                                                        has_motif: false,
+                                                                                        run_a: 0u64,
+                                                                                        min_count: 0u64,
+                                                                                        a_bits0: 0u64,
+                                                                                        a_bits1: 0u64,
+                                                                                        b_bits0: 0u64,
+                                                                                        b_bits1: 0u64
+                                                                                    }
+                                                                            };
+                                                                            let motif_plan: |literal|::MotifFilterPlan = match dfa_ok && so_filter.has_motif
+                                                                                    && shared.matcher_kind == |parallel_directory|::MATCHER_REGEX_DIRECT
+                                                                                    && !need_span_worker && !shared.config.invert_match && !shared.config.null_delimited {
+                                                                                true ->
+                                                                                    |literal|::prepare_motif_filter_plan(
+                                                                                        so_filter.run_a,
+                                                                                        so_filter.min_count,
+                                                                                        so_filter.min_match_len,
+                                                                                        so_filter.a_bits0,
+                                                                                        so_filter.a_bits1,
+                                                                                        so_filter.b_bits0,
+                                                                                        so_filter.b_bits1
+                                                                                    ),
+                                                                                false -> |literal|::empty_motif_filter_plan()
+                                                                            };
+                                                                            mutable motif_candidates: [|literal|::CandidateSpan; 128];
                                                                             blocks? process_slices(
                                                                                 @mutable handle,
                                                                                 shared,
@@ -1069,6 +1106,8 @@ machine run_chunk_worker(
                                                                                 @delimiter_vec,
                                                                                 dfa_ok,
                                                                                 @mutable scratch_slice[0u64],
+                                                                                @motif_plan,
+                                                                                @mutable motif_candidates[..],
                                                                                 @mutable writer,
                                                                                 out_slice,
                                                                                 @mutable state,
@@ -1131,6 +1170,8 @@ machine run_chunk_worker(
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
         scratch: @mutable |regex|::RegexScratch,
+        motif_plan: @|literal|::MotifFilterPlan,
+        motif_candidates: @mutable [|literal|::CandidateSpan],
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable ChunkFileState,
@@ -1191,6 +1232,8 @@ machine run_chunk_worker(
                                     delimiter_vec,
                                     dfa_ok,
                                     scratch,
+                                    motif_plan,
+                                    motif_candidates,
                                     writer,
                                     out_buf,
                                     state
@@ -1269,6 +1312,8 @@ machine run_chunk_worker(
                     delimiter_vec,
                     dfa_ok,
                     scratch,
+                    motif_plan,
+                    motif_candidates,
                     writer,
                     out_buf,
                     state,
@@ -1399,6 +1444,8 @@ machine run_chunk_worker(
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
         scratch: @mutable |regex|::RegexScratch,
+        motif_plan: @|literal|::MotifFilterPlan,
+        motif_candidates: @mutable [|literal|::CandidateSpan],
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable ChunkFileState
@@ -1456,6 +1503,8 @@ machine run_chunk_worker(
                                                     delimiter_vec,
                                                     dfa_ok,
                                                     scratch,
+                                                    motif_plan,
+                                                    motif_candidates,
                                                     writer,
                                                     out_buf,
                                                     state
@@ -1478,6 +1527,8 @@ machine run_chunk_worker(
                                                                     delimiter_vec,
                                                                     dfa_ok,
                                                                     scratch,
+                                                                    motif_plan,
+                                                                    motif_candidates,
                                                                     writer,
                                                                     out_buf,
                                                                     state
@@ -1527,6 +1578,8 @@ machine run_chunk_worker(
                     delimiter_vec,
                     dfa_ok,
                     scratch,
+                    motif_plan,
+                    motif_candidates,
                     writer,
                     out_buf,
                     state
@@ -1716,6 +1769,8 @@ machine run_chunk_worker(
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
         scratch: @mutable |regex|::RegexScratch,
+        motif_plan: @|literal|::MotifFilterPlan,
+        motif_candidates: @mutable [|literal|::CandidateSpan],
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable ChunkFileState
@@ -1734,7 +1789,7 @@ machine run_chunk_worker(
         };
         let line: u64 = state.line_number;
         let saved: u64 = writer.buffer_pos;
-        let next: u64 = search_chunk(shared, content, delim, delimiter_vec, dfa_ok, scratch, writer, out_buf, state, line);
+        let next: u64 = search_chunk(shared, content, delim, delimiter_vec, dfa_ok, scratch, motif_plan, motif_candidates, writer, out_buf, state, line);
         match {
             !state.streaming && state.deferred -> {
                 // out_buf filled mid-chunk: wait briefly for predecessor handoff
@@ -1757,6 +1812,8 @@ machine run_chunk_worker(
                                     delimiter_vec,
                                     dfa_ok,
                                     scratch,
+                                    motif_plan,
+                                    motif_candidates,
                                     writer,
                                     out_buf,
                                     state,
@@ -1812,6 +1869,8 @@ machine run_chunk_worker(
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
         scratch: @mutable |regex|::RegexScratch,
+        motif_plan: @|literal|::MotifFilterPlan,
+        motif_candidates: @mutable [|literal|::CandidateSpan],
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable ChunkFileState,
@@ -1838,6 +1897,8 @@ machine run_chunk_worker(
                 |literal|::LiteralScanKind::NonAscii -> |regex|::prefilter_hint(@shared.program).is_exact_line,
                 |literal|::LiteralScanKind::AsciiClassPair -> |regex|::prefilter_hint(@shared.program).is_exact_line,
                 |literal|::LiteralScanKind::LineEndLit -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
+                |literal|::LiteralScanKind::BoundedWindowPair ->
+                    !shared.config.multiline && !shared.config.null_delimited && |regex|::prefilter_hint(@shared.program).is_exact_line,
                 _ -> false
             }
         );
@@ -2026,29 +2087,220 @@ machine run_chunk_worker(
                     },
                     _ -> {
                         let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
-                        scan_hits_chunk_avx2(
-                            shared,
-                            content,
-                            needle,
-                            delim,
-                            delimiter_vec,
-                            dfa_ok,
-                            scratch,
-                            quick_ok,
-                            prefix_step,
-                            need_span,
-                            0u64,
-                            0u64,
-                            base_line_num,
-                            writer,
-                            out_buf,
-                            state
-                        )
+                        let is_regex_direct: bool8 = shared.matcher_kind == |parallel_directory|::MATCHER_REGEX_DIRECT;
+                        let chunk_is_ascii: bool8 = match is_regex_direct && dfa_ok && !need_span && motif_plan.ready && shared.program.uses_unicode {
+                            true -> |unicode|::is_pure_ascii_avx2(content),
+                            false -> false
+                        };
+                        let use_motif_filter: bool8 = is_regex_direct && dfa_ok && !need_span && motif_plan.ready && (!shared.program.uses_unicode
+                            || chunk_is_ascii);
+                        match use_motif_filter {
+                            true ->
+                                scan_motif_batches_chunk(
+                                    shared,
+                                    content,
+                                    motif_plan,
+                                    motif_candidates,
+                                    scratch,
+                                    dfa_ok,
+                                    chunk_is_ascii,
+                                    0u64,
+                                    base_line_num,
+                                    writer,
+                                    out_buf,
+                                    state
+                                ),
+                            false ->
+                                scan_hits_chunk_avx2(
+                                    shared,
+                                    content,
+                                    needle,
+                                    delim,
+                                    delimiter_vec,
+                                    dfa_ok,
+                                    scratch,
+                                    quick_ok,
+                                    prefix_step,
+                                    need_span,
+                                    0u64,
+                                    0u64,
+                                    base_line_num,
+                                    writer,
+                                    out_buf,
+                                    state
+                                )
+                        }
                     }
                 }
             }
         };
         updated_line_num
+    }
+
+    machine scan_motif_batches_chunk(
+        shared: @ChunkShared,
+        content: @[u8],
+        plan: @|literal|::MotifFilterPlan,
+        candidates: @mutable [|literal|::CandidateSpan],
+        scratch: @mutable |regex|::RegexScratch,
+        dfa_ok: bool8,
+        chunk_is_ascii: bool8,
+        offset: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable ChunkFileState
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = offset;
+        mutable next_line_num: u64 = line_num;
+        mutable result_line_num: u64 = line_num;
+        match stop || state.deferred || offset >= content.length {
+            true -> {},
+            false -> {
+                let batch: |literal|::CandidateBatchResult = |literal|::collect_motif_candidates_avx2(content, offset, line_num, plan, candidates);
+                let count: u64 = min_u64(batch.count, candidates.length);
+                let deferred_line: u64 = verify_motif_candidates_chunk(
+                    shared,
+                    content,
+                    candidates,
+                    0u64,
+                    count,
+                    scratch,
+                    dfa_ok,
+                    chunk_is_ascii,
+                    writer,
+                    out_buf,
+                    state
+                );
+                match {
+                    state.deferred -> {
+                        result_line_num = deferred_line;
+                    },
+                    shared.stop_early.load(NoOrdering) != 0u64 -> {
+                        result_line_num = batch.next_line_num;
+                    },
+                    batch.next_offset > offset && batch.next_offset < content.length -> {
+                        next_offset = batch.next_offset;
+                        next_line_num = batch.next_line_num;
+                        should_continue = true;
+                    },
+                    _ -> {
+                        result_line_num = batch.next_line_num;
+                    }
+                };
+            }
+        };
+        transition should_continue && next_offset <= content.length {
+            true ->
+                scan_motif_batches_chunk(shared, content, plan, candidates, scratch, dfa_ok, chunk_is_ascii, next_offset, next_line_num, writer, out_buf, state),
+            false -> result_line_num
+        }
+    }
+
+    machine verify_motif_candidates_chunk(
+        shared: @ChunkShared,
+        content: @[u8],
+        candidates: @[|literal|::CandidateSpan],
+        candidate_index: u64,
+        count: u64,
+        scratch: @mutable |regex|::RegexScratch,
+        dfa_ok: bool8,
+        chunk_is_ascii: bool8,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable ChunkFileState
+    ) -> u64
+        requires candidate_index <= count && count <= candidates.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+        mutable should_continue: bool8 = false;
+        mutable deferred_line: u64 = 0u64;
+        match stop || state.deferred || candidate_index >= count {
+            true -> {},
+            false -> {
+                let cand: |literal|::CandidateSpan = candidates[candidate_index];
+                match cand.start <= cand.end && cand.end <= content.length {
+                    true -> {
+                        let line_slice: @[u8] = strip_trailing_cr(@content[cand.start..cand.end], shared.config.null_delimited);
+                        match |regex|::is_match_line_prepared_ascii(@shared.program, scratch, line_slice, dfa_ok, chunk_is_ascii) {
+                            true -> {
+                                state.matched_any = true;
+                                state.lines_matched = state.lines_matched +| 1u64;
+                                match shared.config.quiet {
+                                    true -> {
+                                        shared.stop_early.store(1u64, Publish);
+                                    },
+                                    false -> {
+                                        match shared.config.output_mode {
+                                            |types|::OutputMode::CountLines -> {},
+                                            |types|::OutputMode::ListMatchingFiles -> {
+                                                shared.stop_early.store(1u64, Publish);
+                                            },
+                                            _ -> {
+                                                match shared.plain_lines {
+                                                    true -> {
+                                                        match buffer_plain_line(content, cand.start, cand.end, writer, out_buf) {
+                                                            true -> {},
+                                                            false -> {
+                                                                match state.streaming || out_buf.length -| writer.buffer_pos > cand.end -| cand.start {
+                                                                    true -> append_plain_line_slow(content, cand.start, cand.end, writer, out_buf),
+                                                                    false -> {
+                                                                        state.deferred = true;
+                                                                    }
+                                                                };
+                                                            }
+                                                        };
+                                                    },
+                                                    false -> {
+                                                        let no_highlight: |types|::MatchSpan = |types|::MatchSpan { start: 0u64, end: 0u64 };
+                                                        emit_record(
+                                                            shared,
+                                                            @content[cand.start..cand.end],
+                                                            cand.line_num,
+                                                            no_highlight,
+                                                            writer,
+                                                            out_buf,
+                                                            state,
+                                                            false
+                                                        );
+                                                    }
+                                                };
+                                            }
+                                        };
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match state.deferred {
+                    true -> {
+                        state.resume_offset = state.chunk_start +| cand.start;
+                        deferred_line = cand.line_num;
+                    },
+                    false -> {
+                        should_continue = candidate_index + 1u64 < count && shared.stop_early
+                            .load(NoOrdering) == 0u64;
+                    }
+                };
+            }
+        };
+        let next_index: u64 = candidate_index +| 1u64;
+        transition should_continue && next_index <= count {
+            true -> verify_motif_candidates_chunk(shared, content, candidates, next_index, count, scratch, dfa_ok, chunk_is_ascii, writer, out_buf, state),
+            false -> deferred_line
+        }
     }
 
     machine scan_plain_teddy(
@@ -5823,7 +6075,29 @@ machine run_chunk_worker(
                                     true -> span.end + 1u64,
                                     false -> content.length
                                 };
-                                let verify: ChunkLineHit = match quick == |regex|::PREFIX_HIT_YES && !need_span {
+                                let need_exact_span: bool8 = need_span || shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
+                                    || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                                let exact_prefilter_direct: bool8 = !need_exact_span && !shared.config.whole_word && !shared.config.whole_line
+                                    && (
+                                    shared.matcher_kind == |parallel_directory|::MATCHER_PURE_LITERAL || (
+                                        shared.matcher_kind == |parallel_directory|::MATCHER_REGEX_PREFILTERED && match shared.literal_searcher.scan_kind {
+                                            |literal|::LiteralScanKind::AsciiRangeRun -> |regex|::range_hint(@shared.program).is_pure_range_run,
+                                            |literal|::LiteralScanKind::AsciiShuftiRun -> |regex|::prefilter_hint(@shared.program).is_exact_line,
+                                            |literal|::LiteralScanKind::LineAnchoredLit ->
+                                                !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
+                                            |literal|::LiteralScanKind::LineAnchoredClass ->
+                                                !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
+                                            |literal|::LiteralScanKind::NonAscii -> |regex|::prefilter_hint(@shared.program).is_exact_line,
+                                            |literal|::LiteralScanKind::AsciiClassPair -> |regex|::prefilter_hint(@shared.program).is_exact_line,
+                                            |literal|::LiteralScanKind::LineEndLit ->
+                                                !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
+                                            |literal|::LiteralScanKind::BoundedWindowPair ->
+                                                !shared.config.multiline && !shared.config.null_delimited && |regex|::prefilter_hint(@shared.program).is_exact_line,
+                                            _ -> false
+                                        }
+                                    )
+                                );
+                                let verify: ChunkLineHit = match exact_prefilter_direct || (quick == |regex|::PREFIX_HIT_YES && !need_exact_span) {
                                     true -> ChunkLineHit {
                                             matched: true,
                                             match_start: span.start,

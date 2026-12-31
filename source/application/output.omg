@@ -6,7 +6,6 @@ use source/subsystems/matching/regex.omg;
 use {system}/filesystem/filesystem.omg;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
-use {strings}/operations/integer.omg as strings_integer;
 use {strings}/encodings/unicode/utf8.omg as strings_utf8;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
@@ -190,6 +189,111 @@ public machine append_byte(
     result_value
 }
 
+// Two-digit decimal lookup table ("00".."99") for zero-copy line-number
+// formatting directly into the output buffer (halves divisions vs %10 /10).
+const DECIMAL_DIGIT_PAIRS: [u8; 200] = [
+    48u8, 48u8, 48u8, 49u8, 48u8, 50u8, 48u8, 51u8, 48u8, 52u8, 48u8, 53u8, 48u8, 54u8, 48u8, 55u8, 48u8, 56u8, 48u8, 57u8, 49u8, 48u8, 49u8, 49u8, 49u8, 50u8,
+    49u8, 51u8, 49u8, 52u8, 49u8, 53u8, 49u8, 54u8, 49u8, 55u8, 49u8, 56u8, 49u8, 57u8, 50u8, 48u8, 50u8, 49u8, 50u8, 50u8, 50u8, 51u8, 50u8, 52u8, 50u8, 53u8,
+    50u8, 54u8, 50u8, 55u8, 50u8, 56u8, 50u8, 57u8, 51u8, 48u8, 51u8, 49u8, 51u8, 50u8, 51u8, 51u8, 51u8, 52u8, 51u8, 53u8, 51u8, 54u8, 51u8, 55u8, 51u8, 56u8,
+    51u8, 57u8, 52u8, 48u8, 52u8, 49u8, 52u8, 50u8, 52u8, 51u8, 52u8, 52u8, 52u8, 53u8, 52u8, 54u8, 52u8, 55u8, 52u8, 56u8, 52u8, 57u8, 53u8, 48u8, 53u8, 49u8,
+    53u8, 50u8, 53u8, 51u8, 53u8, 52u8, 53u8, 53u8, 53u8, 54u8, 53u8, 55u8, 53u8, 56u8, 53u8, 57u8, 54u8, 48u8, 54u8, 49u8, 54u8, 50u8, 54u8, 51u8, 54u8, 52u8,
+    54u8, 53u8, 54u8, 54u8, 54u8, 55u8, 54u8, 56u8, 54u8, 57u8, 55u8, 48u8, 55u8, 49u8, 55u8, 50u8, 55u8, 51u8, 55u8, 52u8, 55u8, 53u8, 55u8, 54u8, 55u8, 55u8,
+    55u8, 56u8, 55u8, 57u8, 56u8, 48u8, 56u8, 49u8, 56u8, 50u8, 56u8, 51u8, 56u8, 52u8, 56u8, 53u8, 56u8, 54u8, 56u8, 55u8, 56u8, 56u8, 56u8, 57u8, 57u8, 48u8,
+    57u8, 49u8, 57u8, 50u8, 57u8, 51u8, 57u8, 52u8, 57u8, 53u8, 57u8, 54u8, 57u8, 55u8, 57u8, 56u8, 57u8, 57u8
+];
+
+machine decimal_u64_len(
+    value: u64
+) -> u64
+    reaches none
+    ensures result >= 1u64 && result <= 20u64
+{
+    let digits: u64 = match {
+        value < 100000000u64 ->
+            match {
+                value < 10000u64 ->
+                    match {
+                        value < 10u64 -> 1u64,
+                        value < 100u64 -> 2u64,
+                        value < 1000u64 -> 3u64,
+                        _ -> 4u64
+                    },
+                value < 100000u64 -> 5u64,
+                value < 1000000u64 -> 6u64,
+                value < 10000000u64 -> 7u64,
+                _ -> 8u64
+            },
+        value < 100000000000000u64 ->
+            match {
+                value < 1000000000u64 -> 9u64,
+                value < 10000000000u64 -> 10u64,
+                value < 100000000000u64 -> 11u64,
+                value < 1000000000000u64 -> 12u64,
+                value < 10000000000000u64 -> 13u64,
+                _ -> 14u64
+            },
+        value < 1000000000000000u64 -> 15u64,
+        value < 10000000000000000u64 -> 16u64,
+        value < 100000000000000000u64 -> 17u64,
+        value < 1000000000000000000u64 -> 18u64,
+        value < 10000000000000000000u64 -> 19u64,
+        _ -> 20u64
+    };
+    digits
+}
+
+// Writes `remaining_digits` decimal ASCII bytes for `value` into
+// `buffer[(end_pos - remaining_digits)..end_pos]` two digits per iteration.
+machine write_u64_decimal_into(
+    buffer: @mutable [u8],
+    end_pos: u64,
+    remaining_digits: u64,
+    value: u64
+)
+    requires remaining_digits <= end_pos && end_pos <= buffer.length
+    terminates by remaining_digits
+    reaches none
+{
+    mutable should_continue: bool8 = false;
+    mutable next_end: u64 = end_pos;
+    mutable next_digits: u64 = 0u64;
+    mutable next_value: u64 = 0u64;
+    match {
+        remaining_digits >= 2u64 -> {
+            let pair_offset: u64 = (value % 100u64) * 2u64;
+            let write_start: u64 = end_pos - 2u64;
+            buffer[write_start] = DECIMAL_DIGIT_PAIRS[pair_offset];
+            buffer[write_start + 1u64] = DECIMAL_DIGIT_PAIRS[pair_offset + 1u64];
+            next_end = write_start;
+            next_digits = remaining_digits - 2u64;
+            next_value = value / 100u64;
+            should_continue = next_digits > 0u64;
+        },
+        remaining_digits == 1u64 -> {
+            buffer[end_pos - 1u64] = 48u8 +% ((value % 10u64) as u8);
+        },
+        _ -> {}
+    };
+    transition should_continue && next_digits < remaining_digits && next_digits <= next_end && next_end <= buffer.length {
+        true -> write_u64_decimal_into(buffer, next_end, next_digits, next_value),
+        false -> {}
+    }
+}
+
+machine append_u64_decimal_slow(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    value: u64,
+    digit_length: u64
+) -> bool8
+    requires digit_length >= 1u64 && digit_length <= 20u64
+    reaches |proc_auth|::StandardOutput
+{
+    mutable digits: [u8; 20];
+    write_u64_decimal_into(@mutable digits[..], digit_length, digit_length, value);
+    append_bytes(writer, buffer, @digits[0u64..digit_length])
+}
+
 public machine append_u64_decimal(
     writer: @mutable OutputWriter,
     buffer: @mutable [u8],
@@ -197,15 +301,30 @@ public machine append_u64_decimal(
 ) -> bool8
     reaches |proc_auth|::StandardOutput
 {
-    mutable digits: [u8; 20];
-    let formatted: |strings_integer|::FormatResult = |strings_integer|::format_u64(value, @mutable digits[..]);
-    let written: bool8 = match formatted {
-        |strings_integer|::FormatResult::Ok { length } ->
-            match length <= 20u64 {
-                true -> append_bytes(writer, buffer, @digits[0u64..length]),
+    let digit_length: u64 = decimal_u64_len(value);
+    let buffer_capacity: u64 = writer.buffer_cap;
+    let buffer_position: u64 = writer.buffer_pos;
+    let written: bool8 = match {
+        buffer_capacity > buffer.length || buffer_position > buffer_capacity -> false,
+        digit_length <= buffer_capacity - buffer_position -> {
+            let end_position: u64 = buffer_position + digit_length;
+            write_u64_decimal_into(buffer, end_position, digit_length, value);
+            writer.buffer_pos = end_position;
+            writer.had_output = true;
+            true
+        },
+        digit_length <= buffer_capacity -> {
+            match flush_buffer(@mutable writer.buffer_pos, buffer) {
+                true -> {
+                    write_u64_decimal_into(buffer, digit_length, digit_length, value);
+                    writer.buffer_pos = digit_length;
+                    writer.had_output = true;
+                    true
+                },
                 false -> false
-            },
-        |strings_integer|::FormatResult::BufferTooSmall -> false
+            }
+        },
+        _ -> append_u64_decimal_slow(writer, buffer, value, digit_length)
     };
     written
 }
@@ -330,6 +449,8 @@ public machine format_match_line(
             format_fast_path_line(writer, buffer, path, @line[0u64..length]),
         !writer.use_color && writer.show_line_number && !writer.null_data && !writer.show_filename ->
             format_fast_numbered_line(writer, buffer, line_number, @line[0u64..length]),
+        !writer.use_color && writer.show_line_number && !writer.null_data && writer.show_filename ->
+            format_fast_path_numbered_line(writer, buffer, path, line_number, @line[0u64..length]),
         !prefix(writer, buffer, path, line_number, 58u8) -> false,
         writer.use_color && start < end && end <= length ->
             append_bytes(writer, buffer, @line[0u64..start]) && styled(writer, buffer, "\x1b[1;31m", @line[start..end]) && append_bytes(
@@ -340,111 +461,186 @@ public machine format_match_line(
         _ -> append_bytes(writer, buffer, @line[0u64..length]) && end_record(writer, buffer)
     };
     result_value
+}
 
-    machine format_fast_numbered_line(
+machine format_fast_numbered_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    line_number: u64,
+    text: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let digit_length: u64 = decimal_u64_len(line_number);
+    let text_length: u64 = text.length;
+    let needed: u64 = digit_length +| text_length +| 2u64;
+    let buffer_capacity: u64 = writer.buffer_cap;
+    let fast_written: bool8 = match {
+        buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 0xFFFF_FFFF_FFFF_FFE9u64 -> false,
+        needed <= buffer_capacity - writer.buffer_pos -> write_numbered_contiguous(writer, buffer, line_number, digit_length, text, writer.buffer_pos, needed),
+        needed <= buffer_capacity -> {
+            match flush_buffer(@mutable writer.buffer_pos, buffer) {
+                true -> write_numbered_contiguous(writer, buffer, line_number, digit_length, text, 0u64, needed),
+                false -> false
+            }
+        },
+        _ ->
+            append_u64_decimal(writer, buffer, line_number) && append_byte(writer, buffer, 58u8) && append_bytes(writer, buffer, text) && append_byte(
+                writer,
+                buffer,
+                10u8
+            )
+    };
+    fast_written
+
+    machine write_numbered_contiguous(
         writer: @mutable OutputWriter,
         buffer: @mutable [u8],
         line_number: u64,
-        text: @[u8]
+        digit_length: u64,
+        text: @[u8],
+        buffer_position: u64,
+        needed: u64
     ) -> bool8
-        reaches |proc_auth|::StandardOutput
+        requires digit_length >= 1u64 && digit_length <= 20u64
+        reaches none
     {
-        mutable digits: [u8; 20];
-        let digit_length: u64 = match |strings_integer|::format_u64(line_number, @mutable digits[..]) {
-            |strings_integer|::FormatResult::Ok { length } -> length,
-            |strings_integer|::FormatResult::BufferTooSmall -> 21u64
-        };
         let text_length: u64 = text.length;
-        let needed: u64 = digit_length +| text_length +| 2u64;
-        let buffer_capacity: u64 = writer.buffer_cap;
-        let fast_written: bool8 = match {
-            digit_length > 20u64 || buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 18446744073709551593u64 -> false,
-            needed <= buffer_capacity - writer.buffer_pos ->
-                write_numbered_contiguous(writer, buffer, @digits[0u64..digit_length], text, writer.buffer_pos, needed),
-            needed <= buffer_capacity -> {
-                match flush_buffer(@mutable writer.buffer_pos, buffer) {
-                    true -> write_numbered_contiguous(writer, buffer, @digits[0u64..digit_length], text, 0u64, needed),
-                    false -> false
-                }
-            },
-            _ ->
-                append_bytes(writer, buffer, @digits[0u64..digit_length]) && append_byte(writer, buffer, 58u8) && append_bytes(writer, buffer, text)
-                    && append_byte(writer, buffer, 10u8)
-        };
-        fast_written
-
-        machine write_numbered_contiguous(
-            writer: @mutable OutputWriter,
-            buffer: @mutable [u8],
-            digit_bytes: @[u8],
-            text: @[u8],
-            buffer_position: u64,
-            needed: u64
-        ) -> bool8
-            reaches none
-        {
-            let digit_length: u64 = digit_bytes.length;
-            let text_length: u64 = text.length;
-            let written: bool8 = match buffer_position <= buffer.length && needed <= buffer.length - buffer_position && digit_length +| text_length +| 2u64 == needed
-                    && digit_length < needed && text_length <= needed -| digit_length -| 2u64 {
-                false -> false,
-                true -> {
-                    let colon_position: u64 = buffer_position +| digit_length;
-                    let text_position: u64 = colon_position +| 1u64;
-                    let newline_position: u64 = text_position +| text_length;
-                    match colon_position < buffer.length && text_position <= buffer.length && newline_position < buffer.length && |slice|::copy_bytes_range(
-                            digit_bytes,
-                            buffer,
-                            0u64,
-                            buffer_position,
-                            digit_length
-                        ) && |slice|::copy_bytes_range(text, buffer, 0u64, text_position, text_length) {
-                        false -> false,
-                        true -> {
-                            buffer[colon_position] = 58u8;
-                            buffer[newline_position] = 10u8;
-                            writer.buffer_pos = buffer_position +| needed;
-                            writer.had_output = true;
-                            true
+        let written: bool8 = match buffer_position <= buffer.length && needed <= buffer.length - buffer_position && digit_length +| text_length +| 2u64 == needed
+                && digit_length < needed && text_length <= needed -| digit_length -| 2u64 {
+            false -> false,
+            true -> {
+                let colon_position: u64 = buffer_position +| digit_length;
+                let text_position: u64 = colon_position +| 1u64;
+                let newline_position: u64 = text_position +| text_length;
+                match colon_position < buffer.length && digit_length <= colon_position && text_position <= buffer.length && newline_position < buffer.length {
+                    false -> false,
+                    true -> {
+                        write_u64_decimal_into(buffer, colon_position, digit_length, line_number);
+                        buffer[colon_position] = 58u8;
+                        match |slice|::copy_bytes_range(text, buffer, 0u64, text_position, text_length) {
+                            false -> false,
+                            true -> {
+                                buffer[newline_position] = 10u8;
+                                writer.buffer_pos = buffer_position +| needed;
+                                writer.had_output = true;
+                                true
+                            }
                         }
                     }
                 }
-            };
-            written
-        }
+            }
+        };
+        written
     }
+}
 
-    machine format_fast_path_line(
+machine format_fast_path_numbered_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    line_number: u64,
+    text: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let digit_length: u64 = decimal_u64_len(line_number);
+    let path_length: u64 = path.length;
+    let text_length: u64 = text.length;
+    let needed: u64 = path_length +| digit_length +| text_length +| 3u64;
+    let buffer_capacity: u64 = writer.buffer_cap;
+    let fast_written: bool8 = match {
+        buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 0xFFFF_FFFF_FFFF_FFE8u64 || path_length > 0xFFFF_FFFF_FFFF_FFE8u64 - text_length ->
+            false,
+        needed <= buffer_capacity - writer.buffer_pos ->
+            write_path_numbered_contiguous(writer, buffer, path, line_number, digit_length, text, writer.buffer_pos, needed),
+        needed <= buffer_capacity -> {
+            match flush_buffer(@mutable writer.buffer_pos, buffer) {
+                true -> write_path_numbered_contiguous(writer, buffer, path, line_number, digit_length, text, 0u64, needed),
+                false -> false
+            }
+        },
+        _ ->
+            append_bytes(writer, buffer, path) && append_byte(writer, buffer, 58u8) && append_u64_decimal(writer, buffer, line_number) && append_byte(
+                writer,
+                buffer,
+                58u8
+            ) && append_bytes(writer, buffer, text) && append_byte(writer, buffer, 10u8)
+    };
+    fast_written
+
+    machine write_path_numbered_contiguous(
         writer: @mutable OutputWriter,
         buffer: @mutable [u8],
         path: @[u8],
-        text: @[u8]
+        line_number: u64,
+        digit_length: u64,
+        text: @[u8],
+        buffer_position: u64,
+        needed: u64
     ) -> bool8
-        reaches |proc_auth|::StandardOutput
+        requires digit_length >= 1u64 && digit_length <= 20u64
+        reaches none
     {
-        let buffer_capacity: u64 = writer.buffer_cap;
         let path_length: u64 = path.length;
         let text_length: u64 = text.length;
-        let needed: u64 = path_length +| text_length +| 2u64;
-        let fast_written: bool8 = match {
-            buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 18446744073709551613u64 || path_length > 18446744073709551613u64 - text_length ->
-                false,
-            needed <= buffer_capacity - writer.buffer_pos -> write_contiguous(writer, buffer, path, text, writer.buffer_pos, needed),
-            needed <= buffer_capacity -> {
-                match flush_buffer(@mutable writer.buffer_pos, buffer) {
-                    true -> write_contiguous(writer, buffer, path, text, 0u64, needed),
-                    false -> false
+        let written: bool8 = match buffer_position <= buffer.length && needed <= buffer.length - buffer_position && path_length +| digit_length +| text_length +| 3u64 == needed {
+            false -> false,
+            true -> {
+                let first_colon: u64 = buffer_position +| path_length;
+                let digits_start: u64 = first_colon +| 1u64;
+                let second_colon: u64 = digits_start +| digit_length;
+                let text_position: u64 = second_colon +| 1u64;
+                let newline_position: u64 = text_position +| text_length;
+                match first_colon < buffer.length && second_colon < buffer.length && digit_length <= second_colon && text_position <= buffer.length
+                        && newline_position < buffer.length && |slice|::copy_bytes_range(path, buffer, 0u64, buffer_position, path_length) {
+                    false -> false,
+                    true -> {
+                        buffer[first_colon] = 58u8;
+                        write_u64_decimal_into(buffer, second_colon, digit_length, line_number);
+                        buffer[second_colon] = 58u8;
+                        match |slice|::copy_bytes_range(text, buffer, 0u64, text_position, text_length) {
+                            false -> false,
+                            true -> {
+                                buffer[newline_position] = 10u8;
+                                writer.buffer_pos = buffer_position +| needed;
+                                writer.had_output = true;
+                                true
+                            }
+                        }
+                    }
                 }
-            },
-            _ ->
-                append_bytes(writer, buffer, path) && append_byte(writer, buffer, 58u8) && append_bytes(writer, buffer, text) && append_byte(
-                    writer,
-                    buffer,
-                    10u8
-                )
+            }
         };
-        fast_written
+        written
     }
+}
+
+machine format_fast_path_line(
+    writer: @mutable OutputWriter,
+    buffer: @mutable [u8],
+    path: @[u8],
+    text: @[u8]
+) -> bool8
+    reaches |proc_auth|::StandardOutput
+{
+    let buffer_capacity: u64 = writer.buffer_cap;
+    let path_length: u64 = path.length;
+    let text_length: u64 = text.length;
+    let needed: u64 = path_length +| text_length +| 2u64;
+    let fast_written: bool8 = match {
+        buffer_capacity > buffer.length || writer.buffer_pos > buffer_capacity || text_length > 0xFFFF_FFFF_FFFF_FFFDu64 || path_length > 0xFFFF_FFFF_FFFF_FFFDu64 - text_length ->
+            false,
+        needed <= buffer_capacity - writer.buffer_pos -> write_contiguous(writer, buffer, path, text, writer.buffer_pos, needed),
+        needed <= buffer_capacity -> {
+            match flush_buffer(@mutable writer.buffer_pos, buffer) {
+                true -> write_contiguous(writer, buffer, path, text, 0u64, needed),
+                false -> false
+            }
+        },
+        _ -> append_bytes(writer, buffer, path) && append_byte(writer, buffer, 58u8) && append_bytes(writer, buffer, text) && append_byte(writer, buffer, 10u8)
+    };
+    fast_written
 
     machine write_contiguous(
         writer: @mutable OutputWriter,
@@ -518,7 +714,28 @@ public machine format_only_matching(
 ) -> bool8
     reaches |proc_auth|::StandardOutput
 {
-    prefix(writer, buffer, path, line_number, 58u8) && styled(writer, buffer, "\x1b[1;31m", matched) && end_record(writer, buffer)
+    let buffer_position: u64 = writer.buffer_pos;
+    let newline: u64 = buffer_position +| matched.length;
+    let written: bool8 = match {
+        !writer.use_color && !writer.null_data && !writer.show_filename && !writer.show_line_number && newline < writer.buffer_cap && writer.buffer_cap <= buffer.length -> {
+            match |slice|::copy_bytes_range(matched, buffer, 0u64, buffer_position, matched.length) {
+                true -> {
+                    buffer[newline] = 10u8;
+                    writer.buffer_pos = newline +% 1u64;
+                    writer.had_output = true;
+                    true
+                },
+                false -> false
+            }
+        },
+        !writer.use_color && !writer.null_data && !writer.show_filename && writer.show_line_number ->
+            format_fast_numbered_line(writer, buffer, line_number, matched),
+        !writer.use_color && !writer.null_data && writer.show_filename && writer.show_line_number ->
+            format_fast_path_numbered_line(writer, buffer, path, line_number, matched),
+        !writer.use_color && !writer.null_data && writer.show_filename && !writer.show_line_number -> format_fast_path_line(writer, buffer, path, matched),
+        _ -> prefix(writer, buffer, path, line_number, 58u8) && styled(writer, buffer, "\x1b[1;31m", matched) && end_record(writer, buffer)
+    };
+    written
 }
 
 public machine format_count_line(
@@ -1273,10 +1490,16 @@ public machine test_output()
     check_output(!writer.had_output && flush_buffer(@mutable writer.buffer_pos, @mutable buffer[..]));
     check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 0u64));
     check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 1u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 9u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 10u64));
     check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 42u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 99u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 100u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 9999999u64));
+    check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 10000000u64));
     check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 1234567890u64));
     check_output(append_u64_decimal(@mutable writer, @mutable buffer[..], 18446744073709551615u64));
-    expect_bytes(@writer, @buffer[..], "0142123456789018446744073709551615");
+    expect_bytes(@writer, @buffer[..], "019104299100999999910000000123456789018446744073709551615");
 
     let span: |types|::MatchSpan = |types|::MatchSpan { start: 1u64, end: 4u64 };
     writer.buffer_pos = 0u64;

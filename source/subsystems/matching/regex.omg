@@ -2296,13 +2296,15 @@ data OptionalChainResult [copy] {
     ok: bool8;
     max_extra: u64;
     exit_pc: u64;
+    all_any_no_nl: bool8;
 }
 
 machine peel_optional_1byte_chain(
     program: @RegexProgram,
     pc: u64,
     exit_pc: u64,
-    count: u64
+    count: u64,
+    all_any_no_nl: bool8
 ) -> OptionalChainResult
     requires count <= 48u64
     reaches none
@@ -2333,13 +2335,24 @@ machine peel_optional_1byte_chain(
             }
     };
     let is_1byte_body: bool8 = is_split && is_ascii_consumable_op(body_inst.op) && body_inst.next < program.count && body_inst.next < 512u64;
+    let step_any_no_nl: bool8 = all_any_no_nl && (body_inst.op in Op::AnyByteExceptNewline);
     let body_next: u64 = body_inst.next;
     let done: bool8 = is_1byte_body && body_next == exit_pc;
     let next_is_split: bool8 = is_1byte_body && !done && (program.code[body_next].op in Op::Split) && program.code[body_next].next == exit_pc;
     transition {
-        done -> OptionalChainResult { ok: true, max_extra: count + 1u64, exit_pc: exit_pc },
-        next_is_split -> peel_optional_1byte_chain(program, body_next, exit_pc, count + 1u64),
-        _ -> OptionalChainResult { ok: false, max_extra: 0u64, exit_pc: 0u64 }
+        done -> OptionalChainResult {
+                ok: true,
+                max_extra: count + 1u64,
+                exit_pc: exit_pc,
+                all_any_no_nl: step_any_no_nl
+            },
+        next_is_split -> peel_optional_1byte_chain(program, body_next, exit_pc, count + 1u64, step_any_no_nl),
+        _ -> OptionalChainResult {
+                ok: false,
+                max_extra: 0u64,
+                exit_pc: 0u64,
+                all_any_no_nl: false
+            }
     }
 }
 
@@ -2418,6 +2431,13 @@ data PrefilterScanState [copy] {
     bw_lit2_min_pos: u64;
     bw_lit2_max_pos: u64;
     bw_lit2_score: u64;
+    bw_gap_pure_any_no_nl: bool8;
+    bw_lit2_open: bool8;
+    bw_lit2_extra: bool8;
+    bw_lit2_count: u64;
+    bw_lit2_bytes_packed: u64;
+    bw_lit2_folds_packed: u64;
+    bw_lit2_best_off: u64;
     // Trailing end-of-line literal tracking (for LineEndLit).
     end_lit_count: u64;
     end_lit_bytes: [u8; 8];
@@ -2692,21 +2712,45 @@ machine finalize_prefilter_hint(
             },
         bw_valid -> {
             let best_lit1_off: u64 = pick_rarest_lit1_offset(@state.bw_lit1_bytes, @state.bw_lit1_folds, state.bw_lit1_count, 0u64, 0u64, 1000u64);
+            let lit2_start_min: u64 = state.bw_lit2_min_pos -| state.bw_lit2_best_off;
+            let lit2_start_max: u64 = state.bw_lit2_max_pos -| state.bw_lit2_best_off;
+            let bw_has_lit2_run: bool8 = state.bw_lit2_count >= 1u64 && state.bw_lit2_count <= 8u64 && state.bw_lit2_best_off < state.bw_lit2_count
+                && lit2_start_min >= state.bw_lit1_count && lit2_start_max +| state.bw_lit2_count <= 64u64;
+            let bw_exact: bool8 = allow_exact && !state.line_anchored && state.bw_gap_pure_any_no_nl && !state.bw_lit2_extra && bw_has_lit2_run;
+            let bw_min_run: u64 = match bw_has_lit2_run {
+                true -> lit2_start_min +| state.bw_lit2_count,
+                false -> state.bw_lit2_min_pos + 1u64
+            };
             PrefilterHint {
                 kind: PrefilterKind::BoundedWindow,
-                is_exact_line: false,
+                is_exact_line: bw_exact,
                 text_anchored_only: false,
                 lit_fold: state.bw_lit1_folds[best_lit1_off] != 0u8,
                 lit_byte: state.bw_lit1_bytes[best_lit1_off],
                 lit_offset: best_lit1_off,
-                class_offset: 0xffffffffffffffffu64,
-                min_run: state.bw_lit2_min_pos + 1u64,
-                class_bits0: 0u64,
-                class_bits1: 0u64,
-                class2_bits0: 0u64,
+                class_offset: match bw_has_lit2_run {
+                    true -> state.bw_lit2_best_off,
+                    false -> 0u64
+                },
+                min_run: bw_min_run,
+                class_bits0: match bw_has_lit2_run {
+                    true -> state.bw_lit2_bytes_packed,
+                    false -> 0u64
+                },
+                class_bits1: match bw_has_lit2_run {
+                    true -> state.bw_lit2_folds_packed,
+                    false -> 0u64
+                },
+                class2_bits0: match state.bw_gap_pure_any_no_nl && bw_has_lit2_run {
+                    true -> 1u64,
+                    false -> 0u64
+                },
                 class2_bits1: 0u64,
                 run1: 0u64,
-                run2: 0u64,
+                run2: match bw_has_lit2_run {
+                    true -> state.bw_lit2_count,
+                    false -> 1u64
+                },
                 lit2_byte: state.bw_lit2_byte,
                 lit2_fold: state.bw_lit2_fold,
                 window_min_gap: state.bw_lit2_min_pos,
@@ -2894,6 +2938,13 @@ machine extract_prefilter_hint(
         bw_lit2_min_pos: 0u64,
         bw_lit2_max_pos: 0u64,
         bw_lit2_score: 1000u64,
+        bw_gap_pure_any_no_nl: true,
+        bw_lit2_open: false,
+        bw_lit2_extra: false,
+        bw_lit2_count: 0u64,
+        bw_lit2_bytes_packed: 0u64,
+        bw_lit2_folds_packed: 0u64,
+        bw_lit2_best_off: 0u64,
         end_lit_count: 0u64,
         end_lit_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
         end_lit_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
@@ -2948,7 +2999,7 @@ machine extract_prefilter_hint(
                 state.reached_match = true;
             },
             inst.op in Op::Split -> {
-                let opt_chain: OptionalChainResult = peel_optional_1byte_chain(program, pc, inst.next, 0u64);
+                let opt_chain: OptionalChainResult = peel_optional_1byte_chain(program, pc, inst.next, 0u64, true);
                 match opt_chain.ok && state.bounded_valid && state.max_pos +| opt_chain.max_extra <= 63u64 {
                     true -> {
                         state.fixed_valid = false;
@@ -2957,6 +3008,19 @@ machine extract_prefilter_hint(
                         state.line_lit_extra = true;
                         state.line_cls_extra = true;
                         state.bw_lit1_open = false;
+                        match state.bw_lit2_valid || state.bw_lit1_count == 0u64 || !opt_chain.all_any_no_nl {
+                            true -> {
+                                state.bw_lit2_open = false;
+                                state.bw_gap_pure_any_no_nl = false;
+                                match state.bw_lit2_valid {
+                                    true -> {
+                                        state.bw_lit2_extra = true;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
                         commit_shufti_run(state);
                         state.shufti_seen_other = true;
                         break_class_pair(state);
@@ -2992,6 +3056,9 @@ machine extract_prefilter_hint(
                         state.line_cls_extra = true;
                     }
                 };
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
                 commit_shufti_run(state);
                 state.shufti_seen_other = true;
                 break_class_pair(state);
@@ -3007,6 +3074,9 @@ machine extract_prefilter_hint(
                 state.line_lit_extra = true;
                 state.line_cls_extra = true;
                 state.bw_lit1_open = false;
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
                 commit_shufti_run(state);
                 state.shufti_seen_other = true;
                 break_class_pair(state);
@@ -3033,6 +3103,9 @@ machine extract_prefilter_hint(
                     },
                     false -> {}
                 };
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
                 commit_shufti_run(state);
                 state.shufti_seen_other = true;
                 break_class_pair(state);
@@ -3097,28 +3170,93 @@ machine extract_prefilter_hint(
                     false -> {}
                 };
                 // BoundedWindow lit1 (at fixed_pos == bw_lit1_count) or lit2 (after variable bounded gap).
+                let bw_usable_exact_byte: bool8 = usable_ascii && raw_byte != 13u8;
                 match {
                     state.bw_lit1_open && state.fixed_valid && state.fixed_pos == state.bw_lit1_count && usable_ascii && !has_self_loop && state.bw_lit1_count < 8u64 -> {
                         state.bw_lit1_bytes[state.bw_lit1_count] = canon_byte;
                         state.bw_lit1_folds[state.bw_lit1_count] = canon_fold;
                         state.bw_lit1_count = state.bw_lit1_count + 1u64;
+                        match !bw_usable_exact_byte {
+                            true -> {
+                                state.bw_gap_pure_any_no_nl = false;
+                            },
+                            false -> {}
+                        };
                     },
                     state.bounded_valid && !state.bw_lit1_open && state.bw_lit1_count >= 1u64 && state.max_pos > state.min_pos && state.max_pos <= 63u64 && usable_ascii -> {
                         let cand_score: u64 = byte_rarity_score(canon_byte, canon_fold != 0u8);
-                        match !state.bw_lit2_valid || cand_score < state.bw_lit2_score {
-                            true -> {
+                        match {
+                            !state.bw_lit2_valid -> {
                                 state.bw_lit2_valid = true;
+                                state.bw_lit2_open = !has_self_loop;
+                                state.bw_lit2_count = 1u64;
+                                state.bw_lit2_bytes_packed = canon_byte as u64;
+                                state.bw_lit2_folds_packed = canon_fold as u64;
+                                state.bw_lit2_best_off = 0u64;
                                 state.bw_lit2_byte = canon_byte;
                                 state.bw_lit2_fold = canon_fold != 0u8;
                                 state.bw_lit2_min_pos = state.min_pos;
                                 state.bw_lit2_max_pos = state.max_pos;
                                 state.bw_lit2_score = cand_score;
+                                match !bw_usable_exact_byte || has_self_loop {
+                                    true -> {
+                                        state.bw_lit2_extra = true;
+                                        state.bw_gap_pure_any_no_nl = false;
+                                    },
+                                    false -> {}
+                                };
                             },
-                            false -> {}
+                            state.bw_lit2_open && !has_self_loop && state.bw_lit2_count < 8u64 -> {
+                                let pos_in_lit2: u64 = state.bw_lit2_count;
+                                let shift_bits: u64 = pos_in_lit2 * 8u64;
+                                state.bw_lit2_bytes_packed = state.bw_lit2_bytes_packed | ((canon_byte as u64) << shift_bits);
+                                state.bw_lit2_folds_packed = state.bw_lit2_folds_packed | ((canon_fold as u64) << shift_bits);
+                                state.bw_lit2_count = pos_in_lit2 + 1u64;
+                                match !bw_usable_exact_byte {
+                                    true -> {
+                                        state.bw_lit2_extra = true;
+                                        state.bw_gap_pure_any_no_nl = false;
+                                    },
+                                    false -> {}
+                                };
+                                match cand_score < state.bw_lit2_score {
+                                    true -> {
+                                        state.bw_lit2_byte = canon_byte;
+                                        state.bw_lit2_fold = canon_fold != 0u8;
+                                        state.bw_lit2_min_pos = state.min_pos;
+                                        state.bw_lit2_max_pos = state.max_pos;
+                                        state.bw_lit2_score = cand_score;
+                                        state.bw_lit2_best_off = pos_in_lit2;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            _ -> {
+                                state.bw_lit2_open = false;
+                                state.bw_lit2_extra = true;
+                                state.bw_gap_pure_any_no_nl = false;
+                                match state.bw_lit2_count <= 1u64 && cand_score < state.bw_lit2_score {
+                                    true -> {
+                                        state.bw_lit2_count = 1u64;
+                                        state.bw_lit2_bytes_packed = canon_byte as u64;
+                                        state.bw_lit2_folds_packed = canon_fold as u64;
+                                        state.bw_lit2_best_off = 0u64;
+                                        state.bw_lit2_byte = canon_byte;
+                                        state.bw_lit2_fold = canon_fold != 0u8;
+                                        state.bw_lit2_min_pos = state.min_pos;
+                                        state.bw_lit2_max_pos = state.max_pos;
+                                        state.bw_lit2_score = cand_score;
+                                    },
+                                    false -> {}
+                                };
+                            }
                         };
                     },
                     _ -> {
                         state.bw_lit1_open = false;
+                        state.bw_lit2_open = false;
+                        state.bw_lit2_extra = true;
+                        state.bw_gap_pure_any_no_nl = false;
                     }
                 };
                 // Trailing end-of-line literal window (up to 8 bytes).
@@ -3186,6 +3324,9 @@ machine extract_prefilter_hint(
                         state.line_lit_open = false;
                         state.line_lit_extra = true;
                         state.bw_lit1_open = false;
+                        state.bw_lit2_open = false;
+                        state.bw_lit2_extra = true;
+                        state.bw_gap_pure_any_no_nl = false;
                     },
                     false -> {}
                 };
@@ -3200,6 +3341,14 @@ machine extract_prefilter_hint(
                 state.line_lit_open = false;
                 state.line_lit_extra = true;
                 state.bw_lit1_open = false;
+                state.bw_lit2_open = false;
+                state.bw_gap_pure_any_no_nl = false;
+                match state.bw_lit2_valid {
+                    true -> {
+                        state.bw_lit2_extra = true;
+                    },
+                    false -> {}
+                };
                 state.end_lit_count = 0u64;
                 state.end_lit_seen_before = true;
                 state.end_lit_confirmed = false;
@@ -3326,6 +3475,19 @@ machine extract_prefilter_hint(
                 state.line_lit_open = false;
                 state.line_lit_extra = true;
                 state.bw_lit1_open = false;
+                match state.bw_lit2_valid || state.bw_lit1_count == 0u64 || !(inst.op in Op::AnyByteExceptNewline) || has_self_loop {
+                    true -> {
+                        state.bw_lit2_open = false;
+                        state.bw_gap_pure_any_no_nl = false;
+                        match state.bw_lit2_valid {
+                            true -> {
+                                state.bw_lit2_extra = true;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
                 state.end_lit_count = 0u64;
                 state.end_lit_seen_before = true;
                 state.end_lit_confirmed = false;
@@ -3375,6 +3537,9 @@ machine extract_prefilter_hint(
                 state.fixed_valid = false;
                 state.bounded_valid = false;
                 state.bw_lit1_open = false;
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
                 state.end_lit_count = 0u64;
                 state.end_lit_seen_before = true;
                 state.end_lit_confirmed = false;
@@ -3399,6 +3564,9 @@ machine extract_prefilter_hint(
                 state.fixed_valid = false;
                 state.bounded_valid = false;
                 state.bw_lit1_open = false;
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
                 state.end_lit_count = 0u64;
                 state.end_lit_seen_before = true;
                 state.end_lit_confirmed = false;
@@ -7709,15 +7877,15 @@ machine test_prefilter_hint(
     let cp_ident: PrefilterHint = prefilter_hint(@fixture.program);
     check((cp_ident.kind in PrefilterKind::ClassPair) && cp_ident.is_exact_line && cp_ident.run1 == 1u64 && cp_ident.run2 == 5u64);
 
-    // BoundedWindow: byte-mode .{m,n} and pure-ASCII class [a-z ]{m,n}, fail-closed on Unicode .{m,n}.
+    // BoundedWindow: byte-mode .{m,n} (exact with full lit2) and pure-ASCII class [a-z ]{m,n} (non-exact), fail-closed on Unicode .{m,n}.
     check(compile_regex_with_unicode("let.{1,8}mut", false, false, false, false, @mutable fixture.program) in CompileResult::Ok);
     let bw_let: PrefilterHint = prefilter_hint(@fixture.program);
-    check((bw_let.kind in PrefilterKind::BoundedWindow) && !bw_let.is_exact_line && bw_let.anchor_count == 3u64 && bw_let.window_min_gap >= 4u64
+    check((bw_let.kind in PrefilterKind::BoundedWindow) && bw_let.is_exact_line && bw_let.anchor_count == 3u64 && bw_let.run2 == 3u64 && bw_let.window_min_gap >= 4u64
         && bw_let.window_max_gap <= 13u64);
 
     prepare(fixture, "foo[a-z ]{0,16}bar", false, false, false);
     let bw_cls: PrefilterHint = prefilter_hint(@fixture.program);
-    check((bw_cls.kind in PrefilterKind::BoundedWindow) && bw_cls.anchor_count == 3u64 && bw_cls.window_max_gap <= 21u64);
+    check((bw_cls.kind in PrefilterKind::BoundedWindow) && !bw_cls.is_exact_line && bw_cls.anchor_count == 3u64 && bw_cls.run2 == 3u64 && bw_cls.window_max_gap <= 21u64);
 
     prepare(fixture, "let.{1,8}mut", false, false, false);
     check(prefilter_hint(@fixture.program).kind in PrefilterKind::None);
