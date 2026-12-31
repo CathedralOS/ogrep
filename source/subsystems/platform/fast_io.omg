@@ -73,8 +73,8 @@ public machine invalid_file_handle(
 
 // A zero directory handle selects the portable `{system}` Filesystem enumerator.
 // Native directory batches carry UTF-16LE records on Windows or UTF-8 dirents on POSIX.
-const DIR_BATCH_BYTES: u64 = 65536u64;
-public const DIR_QUERY_ERROR: u64 = 18446744073709551615u64;
+const DIR_BATCH_BYTES: u64 = 0x0001_0000u64;
+public const DIR_QUERY_ERROR: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 // @Volatile: must match POSIX `DT_*` values in `<dirent.h>` across Linux and Darwin.
 const POSIX_DT_UNKNOWN: u8 = 0u8;
 const POSIX_DT_DIR: u8 = 4u8;
@@ -152,7 +152,7 @@ public data FastBatchEntry [copy] {
 public boundary trait PlatformFastIo {
     machine stream_chunk_bytes(
     ) -> u64
-        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        ensures result == 0x0004_0000u64 || result == 0x0008_0000u64 || result == 0x0010_0000u64
         reaches none;
 
     machine fast_open_file_read(

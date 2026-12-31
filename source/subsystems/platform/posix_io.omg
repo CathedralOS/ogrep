@@ -21,11 +21,11 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/filesystem/platforms/posix/filesystem_host.omg as posix_fs;
 
-const POSIX_DIR_BATCH_BYTES: u64 = 65536u64;
+const POSIX_DIR_BATCH_BYTES: u64 = 0x0001_0000u64;
 const POSIX_FAST_PATH_CAP: u64 = 520u64;
 // @Volatile: kernel/libc ABI constants (`fcntl.h`, `linux/dirent.h`, `sys/dirent.h`, `errno-base.h`).
 const LINUX_AT_FDCWD: i32 = -100i32;
-const POSIX_MAX_ENCODED_HANDLE: i64 = 2147483648i64; // Caps `fd + 1` so `(handle - 1) as i32` stays non-negative.
+const POSIX_MAX_ENCODED_HANDLE: i64 = 0x8000_0000i64; // Caps `fd + 1` so `(handle - 1) as i32` stays non-negative.
 const POSIX_LINUX_TYPE_OFFSET: u64 = 18u64; // `offsetof(struct linux_dirent64, d_type)`
 const POSIX_LINUX_NAME_OFFSET: u64 = 19u64; // `offsetof(struct linux_dirent64, d_name)`
 const POSIX_DARWIN_TYPE_OFFSET: u64 = 20u64; // `offsetof(struct dirent, d_type)` on 64-bit Darwin
@@ -80,7 +80,7 @@ public boundary trait DarwinFastOpenIo {
 public boundary trait PosixFastOpen {
     machine stream_chunk_bytes(
     ) -> u64
-        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        ensures result == 0x0004_0000u64 || result == 0x0008_0000u64 || result == 0x0010_0000u64
         reaches none;
 
     machine open_at_small(
@@ -100,10 +100,10 @@ public boundary trait PosixFastOpen {
 public LinuxX86FastOpen satisfies PosixFastOpen {
     machine stream_chunk_bytes(
     ) -> u64
-        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        ensures result == 0x0004_0000u64 || result == 0x0008_0000u64 || result == 0x0010_0000u64
         reaches none
     {
-        262144u64
+        0x0004_0000u64
     }
 
     machine open_at_small(
@@ -129,10 +129,10 @@ public LinuxX86FastOpen satisfies PosixFastOpen {
 public LinuxArm64FastOpen satisfies PosixFastOpen {
     machine stream_chunk_bytes(
     ) -> u64
-        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        ensures result == 0x0004_0000u64 || result == 0x0008_0000u64 || result == 0x0010_0000u64
         reaches none
     {
-        262144u64
+        0x0004_0000u64
     }
 
     machine open_at_small(
@@ -158,10 +158,10 @@ public LinuxArm64FastOpen satisfies PosixFastOpen {
 public DarwinFastOpen satisfies PosixFastOpen {
     machine stream_chunk_bytes(
     ) -> u64
-        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        ensures result == 0x0004_0000u64 || result == 0x0008_0000u64 || result == 0x0010_0000u64
         reaches none
     {
-        1048576u64
+        0x0010_0000u64
     }
 
     machine open_at_small(
@@ -187,7 +187,7 @@ public DarwinFastOpen satisfies PosixFastOpen {
 public PosixPlatformFastIo satisfies |fast_io|::PlatformFastIo {
     machine stream_chunk_bytes(
     ) -> u64
-        ensures result == 262144u64 || result == 524288u64 || result == 1048576u64
+        ensures result == 0x0004_0000u64 || result == 0x0008_0000u64 || result == 0x0010_0000u64
         reaches none
     {
         PosixFastOpen::stream_chunk_bytes()

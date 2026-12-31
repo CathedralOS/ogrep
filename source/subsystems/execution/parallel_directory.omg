@@ -90,24 +90,24 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 
 const MAX_WORKERS: u64 = 64u64;
 const DEFAULT_MAX_WORKERS: u64 = 16u64;
-const DIR_QUEUE_WORDS_CAP: u64 = 32768u64; // 64 slots * 512 u64 words (4096 bytes) per path.
-const RULE_SCOPE_CAP: u64 = 512u64; // Max shared nested ignore scopes before private-stack fallback.
-const RULE_ARENA_WORDS_CAP: u64 = 16384u64; // 128 KiB bump arena for packed nested ignore deltas.
+const DIR_QUEUE_WORDS_CAP: u64 = 0x8000u64; // 64 slots * 512 u64 words (4 KiB) per path.
+const RULE_SCOPE_CAP: u64 = 0x0200u64; // Max shared nested ignore scopes before private-stack fallback.
+const RULE_ARENA_WORDS_CAP: u64 = 0x4000u64; // 128 KiB bump arena for packed nested ignore deltas.
 // @Robustness: Spin counts are empirically tuned for NVMe/page-cache walks;
 // under extreme I/O stall a tail worker may retire early, leaving remaining work
 // on the active workers (correct, never deadlocks, only reduces tail concurrency).
-const STARTUP_IDLE_ROUNDS: u64 = 262144u64;
-const TAIL_IDLE_ROUNDS: u64 = 32768u64;
-const WORKER_READ_CAP: u64 = 262144u64; // 256 KiB reusable per-worker read buffer; files >= this stream.
-const WORKER_OUT_CAP: u64 = 65536u64; // 64 KiB private stdout staging buffer per worker.
-const WORKER_FLUSH_THRESHOLD: u64 = 49152u64; // Try non-blocking flush at 48 KiB; 16 KiB headroom avoids blocking.
-const WORKER_PATH_STORAGE_CAP: u64 = 65536u64; // 64 KiB per-worker LIFO private directory stack.
-const BINARY_CHECK_BYTES: u64 = 8192u64; // Matches ripgrep's 8 KiB NUL-byte binary heuristic.
-const BIG_FILE_MIN_BYTES: u64 = 33554432u64; // 32 MiB threshold to defer giant files inside dir walks to parallel_file.
+const STARTUP_IDLE_ROUNDS: u64 = 0x0004_0000u64;
+const TAIL_IDLE_ROUNDS: u64 = 0x8000u64;
+const WORKER_READ_CAP: u64 = 0x0004_0000u64; // 256 KiB reusable per-worker read buffer; files >= this stream.
+const WORKER_OUT_CAP: u64 = 0x0001_0000u64; // 64 KiB private stdout staging buffer per worker.
+const WORKER_FLUSH_THRESHOLD: u64 = 0xC000u64; // Try non-blocking flush at 48 KiB; 16 KiB headroom avoids blocking.
+const WORKER_PATH_STORAGE_CAP: u64 = 0x0001_0000u64; // 64 KiB per-worker LIFO private directory stack.
+const BINARY_CHECK_BYTES: u64 = 0x2000u64; // Matches ripgrep's 8 KiB NUL-byte binary heuristic.
+const BIG_FILE_MIN_BYTES: u64 = 0x0200_0000u64; // 32 MiB threshold to defer giant files inside dir walks to parallel_file.
 const BIG_FILE_CAP: u64 = 16u64; // Up to 16 giant files deferred per directory walk.
-const BIG_FILE_WORDS_CAP: u64 = 8192u64; // 16 slots * 512 u64 words (4096 bytes) per deferred big file path.
-const SLOT_FLAG_FILE_BATCH: u64 = 281474976710656u64; // Bit 48 of shared_dir_meta: payload is a packed file batch.
-const FILE_BATCH_TARGET_BYTES: u64 = 2048u64; // Target payload size (~100 filenames) per stolen file batch.
+const BIG_FILE_WORDS_CAP: u64 = 0x2000u64; // 16 slots * 512 u64 words (4 KiB) per deferred big file path.
+const SLOT_FLAG_FILE_BATCH: u64 = 0x0001_0000_0000_0000u64; // Bit 48 of shared_dir_meta: payload is a packed file batch.
+const FILE_BATCH_TARGET_BYTES: u64 = 0x0800u64; // Target payload size (~100 filenames) per stolen file batch.
 
 public const MATCHER_PURE_LITERAL: u64 = 0u64;
 public const MATCHER_REGEX_PREFILTERED: u64 = 1u64;
@@ -497,7 +497,7 @@ machine try_push_shared_slot(
     terminates?
     reaches none
 {
-    let initial_available: u64 = shared.occupied_slots.load(NoOrdering) ^ 18446744073709551615u64;
+    let initial_available: u64 = shared.occupied_slots.load(NoOrdering) ^ 0xFFFF_FFFF_FFFF_FFFFu64;
     transition payload.length == 0u64 || payload.length > 4096u64 {
         true -> false,
         false -> try_reserve(shared, payload, meta_high, slot_shift, initial_available)
@@ -525,7 +525,7 @@ machine try_push_shared_slot(
                 let previous: u64 = shared.occupied_slots.fetch_or(bit, Receive);
                 match (previous & bit) != 0u64 {
                     true -> {
-                        next_available = previous ^ 18446744073709551615u64;
+                        next_available = previous ^ 0xFFFF_FFFF_FFFF_FFFFu64;
                         should_continue = true;
                     },
                     false -> {
@@ -759,7 +759,7 @@ machine publish_shared_rule_scope(
                                 true -> 0u64,
                                 false -> {
                                     write_delta_rules(shared, @local.rules, start_rule, end_rule, word_offset);
-                                    let meta: u64 = 9223372036854775808u64 | word_offset | (delta_count << 24u64) | (words_needed << 40u64);
+                                    let meta: u64 = 0x8000_0000_0000_0000u64 | word_offset | (delta_count << 24u64) | (words_needed << 40u64);
                                     shared.shared_rule_meta[scope_index].store(meta, Publish);
                                     let scope_id: u64 = scope_index + 1u64;
                                     local.shared_rule_scope = scope_id;
@@ -924,10 +924,10 @@ machine load_shared_rule_scope(
         true -> false,
         false -> {
             let meta: u64 = shared.shared_rule_meta[rule_scope - 1u64].load(Receive);
-            let ready: bool8 = (meta & 9223372036854775808u64) != 0u64;
-            let word_offset: u64 = meta & 16777215u64;
-            let delta_count: u64 = (meta >> 24u64) & 65535u64;
-            let word_len: u64 = (meta >> 40u64) & 8388607u64;
+            let ready: bool8 = (meta & 0x8000_0000_0000_0000u64) != 0u64;
+            let word_offset: u64 = meta & 0x00FF_FFFFu64;
+            let delta_count: u64 = (meta >> 24u64) & 0xFFFFu64;
+            let word_len: u64 = (meta >> 40u64) & 0x007F_FFFFu64;
             match !ready || word_offset > RULE_ARENA_WORDS_CAP || word_len > RULE_ARENA_WORDS_CAP - word_offset {
                 true -> false,
                 false -> {
@@ -1099,7 +1099,7 @@ machine pop_shared_dir(
             },
             _ -> {
                 let bit: u64 = 1u64 << slot;
-                let keep: u64 = bit ^ 18446744073709551615u64;
+                let keep: u64 = bit ^ 0xFFFF_FFFF_FFFF_FFFFu64;
                 let previous: u64 = shared.ready_slots.fetch_and(keep, Receive);
                 match (previous & bit) == 0u64 {
                     true -> {
@@ -4111,7 +4111,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
                         // :SharedDirQueue: spill excess private-stack directories back to the
                         // shared queue whenever slots open up so no worker hoards subtrees.
                         let spilled: bool8 = shared.worker_count > 1u64 && same_git_state && local.dir_top < dir_storage.length && (saved_rules == local.root_rule_count
-                            || saved_scope != 0u64) && shared.occupied_slots.load(NoOrdering) != 18446744073709551615u64 && try_push_shared_dir(
+                            || saved_scope != 0u64) && shared.occupied_slots.load(NoOrdering) != 0xFFFF_FFFF_FFFF_FFFFu64 && try_push_shared_dir(
                             shared,
                             @private_dir_buf[0u64..path_len],
                             depth,
@@ -5638,7 +5638,7 @@ machine walk_and_search_subtree<const Simd: WorkerSimdMode, const NEEDS_AVX2: bo
         terminates?
         reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead
     {
-        let limit: u64 = min_u64(read_buf.length, carried +| 1048576u64);
+        let limit: u64 = min_u64(read_buf.length, carried +| 0x0010_0000u64);
         mutable should_continue: bool8 = false;
         mutable next_carried: u64 = carried;
         mutable next_first_line: u64 = first_line;
@@ -6674,7 +6674,7 @@ public machine run_parallel_directory(
         let found_match: bool8 = match |pages|::allocate_zeroed::<|fast_io|::FastDirBuffer>(1u64) {
             |pages|::ZeroedAllocation::<|fast_io|::FastDirBuffer>::Failed -> false,
             |pages|::ZeroedAllocation::<|fast_io|::FastDirBuffer>::Ready { storage as dir_io_page } -> {
-                match |pages|::allocate_bytes(262144u64) {
+                match |pages|::allocate_bytes(WORKER_READ_CAP) {
                     |pages|::ZeroedAllocation::<u8>::Failed -> {
                         |pages|::release_plain::<|fast_io|::FastDirBuffer>(move dir_io_page);
                         false
