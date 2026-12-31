@@ -12,6 +12,7 @@
 use source/foundation/types.omg;
 use source/subsystems/matching/literal.omg;
 use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
 use {omega}/language/core/collections/slice.omg as slices;
 use {strings}/encodings/ascii.omg as strings_ascii;
 use {strings}/encodings/domains.omg as strings_domains;
@@ -482,9 +483,9 @@ public machine test_encoding()
         }
     );
     // Regex match over transcoded Shift-JIS UTF-8 text
-    mutable program: |regex|::RegexProgram;
-    mutable scratch: |regex|::RegexScratch;
-    check_encoding(|regex|::compile_regex_with_unicode("title:.+", false, false, false, true, @mutable program) in |regex|::CompileResult::Ok);
+    mutable program: |rtypes|::RegexProgram;
+    mutable scratch: |rtypes|::RegexScratch;
+    check_encoding(|regex|::compile_regex_with_unicode("title:.+", false, false, false, true, @mutable program) in |rtypes|::CompileResult::Ok);
     check_encoding(
         match |regex|::find_in_line(@program, @mutable scratch, @utf8_output[0u64..24u64], 0u64) {
             |types|::FindSpanResult::Found { start, end } -> start == 0u64 && end == 24u64,

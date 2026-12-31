@@ -1,0 +1,980 @@
+// Unit test suite for literal, byte/line-bound, and specialized SIMD prefilter kernels.
+// Invoked from source/tests.omg::test_literal_suite().
+
+use source/foundation/types.omg;
+use source/subsystems/matching/literal.omg;
+use source/subsystems/matching/kernels/types.omg as ktypes;
+use source/subsystems/matching/kernels/pair_literal.omg as pair_lit;
+use source/subsystems/matching/kernels/range_shufti.omg;
+use source/subsystems/matching/kernels/class_pair.omg;
+use source/subsystems/matching/kernels/line_anchored.omg;
+use source/subsystems/matching/kernels/sparse_window.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x32.omg;
+
+machine fail_literal_trap()
+    crashes? Trap
+{
+    crash Trap;
+}
+
+machine expect_offset(
+    actual: |types|::FindOffsetResult,
+    expected: u64
+)
+    terminates?
+    crashes? Trap
+{
+    let matched: bool8 = match actual {
+        |types|::FindOffsetResult::Found { offset } -> offset == expected,
+        _ -> false
+    };
+    transition matched {
+        true -> {},
+        false -> fail_literal_trap()
+    }
+}
+
+machine expect_missing(
+    actual: |types|::FindOffsetResult
+)
+    terminates?
+    crashes? Trap
+{
+    transition actual {
+        |types|::FindOffsetResult::NotFound -> {},
+        _ -> fail_literal_trap()
+    }
+}
+
+machine expect(
+    condition: bool8
+)
+    terminates?
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail_literal_trap()
+    }
+}
+
+machine expect_line(
+    bytes: @[u8],
+    offset: u64,
+    null_data: bool8,
+    start: u64,
+    end: u64
+)
+    terminates?
+    crashes? Trap
+{
+    let span: |types|::MatchSpan = |literal|::find_line_bounds(bytes, offset, null_data);
+    expect(span.start == start && span.end == end);
+}
+
+public machine test_literal()
+    terminates?
+    crashes? Trap
+{
+    // X at 0, 14, 31, 32, 33, 63, 64 and 76.
+    let markers: @[u8] = "X.............X................XXX.............................XX...........X";
+    expect_offset(|literal|::find_byte(markers, 88u8, 0u64), 0u64);
+    expect_offset(|literal|::find_byte(markers, 88u8, 1u64), 14u64);
+    expect_offset(|literal|::find_byte(markers, 88u8, 15u64), 31u64);
+    expect_offset(|literal|::find_byte(markers, 88u8, 32u64), 32u64);
+    expect_offset(|literal|::find_byte(markers, 88u8, 33u64), 33u64);
+    expect_offset(|literal|::find_byte(markers, 88u8, 34u64), 63u64);
+    expect_offset(|literal|::find_byte(markers, 88u8, 64u64), 64u64);
+    expect_offset(|literal|::find_byte(markers, 88u8, 65u64), 76u64);
+    expect_missing(|literal|::find_byte(markers, 90u8, 0u64));
+    expect_missing(|literal|::find_byte(markers, 88u8, 77u64));
+    expect_missing(|literal|::find_byte(markers, 88u8, 78u64));
+    expect_missing(|literal|::find_byte("", 0u8, 0u64));
+    expect_offset(|literal|::find_byte("...............................X", 88u8, 0u64), 31u64);
+    expect_offset(|literal|::find_byte("................................X", 88u8, 0u64), 32u64);
+    expect_offset(|literal|::find_byte(".................................X", 88u8, 0u64), 33u64);
+    expect_offset(|literal|::find_byte("...............................................................X", 88u8, 0u64), 63u64);
+    expect_offset(|literal|::find_byte("................................................................X", 88u8, 0u64), 64u64);
+
+    let groups: @[u8] = "...............................X...............................Y...............................Z...............................W................!";
+    expect_offset(|literal|::find_byte(groups, 88u8, 0u64), 31u64);
+    expect_offset(|literal|::find_byte(groups, 89u8, 0u64), 63u64);
+    expect_offset(|literal|::find_byte(groups, 90u8, 0u64), 95u64);
+    expect_offset(|literal|::find_byte(groups, 87u8, 0u64), 127u64);
+    expect_offset(|literal|::find_byte(groups, 33u8, 0u64), 144u64);
+    expect_offset(|literal|::find_byte(groups, 46u8, 0u64), 0u64);
+    expect(!|literal|::contains_nul_byte(groups));
+
+    let breaks: @[u8] = "...............................\r\n...............................\n\r";
+    expect_offset(|literal|::find_two_bytes(breaks, 10u8, 13u8, 0u64), 31u64);
+    expect_offset(|literal|::find_two_bytes(breaks, 13u8, 10u8, 32u64), 32u64);
+    expect_offset(|literal|::find_two_bytes(breaks, 13u8, 10u8, 33u64), 64u64);
+    expect_missing(|literal|::find_two_bytes(markers, 13u8, 10u8, 0u64));
+    expect_offset(|literal|::find_byte_reverse(markers, 88u8, 99u64), 76u64);
+    expect_offset(|literal|::find_byte_reverse(markers, 88u8, 65u64), 64u64);
+    expect_offset(|literal|::find_byte_reverse(markers, 88u8, 64u64), 63u64);
+    expect_offset(|literal|::find_byte_reverse(markers, 88u8, 63u64), 33u64);
+    expect_offset(|literal|::find_byte_reverse(markers, 88u8, 33u64), 32u64);
+    expect_offset(|literal|::find_byte_reverse(markers, 88u8, 32u64), 31u64);
+    expect_offset(|literal|::find_byte_reverse(markers, 88u8, 31u64), 14u64);
+    expect_offset(|literal|::find_byte_reverse("X...............................", 88u8, 32u64), 0u64);
+    expect_offset(|literal|::find_byte_reverse(markers, 88u8, 1u64), 0u64);
+    expect_missing(|literal|::find_byte_reverse(markers, 88u8, 0u64));
+    expect_missing(|literal|::find_byte_reverse(markers, 90u8, 77u64));
+
+    expect(|literal|::contains_nul_byte("\0abc"));
+    expect(|literal|::contains_nul_byte("a\0b"));
+    expect(|literal|::contains_nul_byte("abc\0"));
+    expect(|literal|::contains_nul_byte(".................................\0..............................."));
+    expect(!|literal|::contains_nul_byte(markers));
+    expect(!|literal|::contains_nul_byte(""));
+    expect(|literal|::count_byte(markers, 88u8, 0u64, 77u64) == 8u64);
+    expect(|literal|::count_byte(markers, 88u8, 1u64, 64u64) == 5u64);
+    expect(|literal|::count_byte(markers, 88u8, 64u64, 76u64) == 1u64);
+    expect(|literal|::count_byte(markers, 46u8, 0u64, 99u64) == 69u64);
+    expect(|literal|::count_byte(markers, 90u8, 0u64, 77u64) == 0u64);
+    expect(|literal|::count_byte(markers, 88u8, 9u64, 8u64) == 0u64);
+
+    expect_line("single", 2u64, false, 0u64, 6u64);
+    expect_line("one\ntwo\nlast", 0u64, false, 0u64, 3u64);
+    expect_line("one\ntwo\nlast", 5u64, false, 4u64, 7u64);
+    expect_line("one\ntwo\nlast", 7u64, false, 4u64, 7u64);
+    expect_line("one\ntwo\nlast", 9u64, false, 8u64, 12u64);
+    expect_line("ab\0c\nd\0", 4u64, true, 3u64, 6u64);
+    expect_line("a\n\nb", 2u64, false, 2u64, 2u64);
+    expect_line("a\n", 2u64, false, 2u64, 2u64);
+    expect_line("", 0u64, false, 0u64, 0u64);
+
+    expect_offset(|literal|::find_literal("", "", 0u64, false), 0u64);
+    expect_offset(|literal|::find_literal("abc", "", 3u64, true), 3u64);
+    expect_missing(|literal|::find_literal("abc", "", 4u64, false));
+    expect_missing(|literal|::find_literal("abc", "abcd", 0u64, true));
+    expect_missing(|literal|::find_literal("abc", "bc", 2u64, false));
+    expect_offset(|literal|::find_literal("aAb", "A", 0u64, false), 1u64);
+    expect_offset(|literal|::find_literal("aAb", "A", 0u64, true), 0u64);
+    expect_offset(|literal|::find_literal("abAB", "Ab", 1u64, true), 2u64);
+    expect_offset(|literal|::find_literal("ababababac", "abababac", 0u64, false), 2u64);
+    expect_offset(|literal|::find_literal("xyz xyz", "xyz", 1u64, false), 4u64);
+    expect_missing(|literal|::find_literal("hello", "world", 0u64, false));
+    expect_missing(|literal|::find_literal("Hello", "hello", 0u64, false));
+    expect_offset(|literal|::find_literal("Hello", "hello", 0u64, true), 0u64);
+    expect_offset(|literal|::find_literal("...............................abcd", "abcd", 0u64, false), 31u64);
+    expect_offset(|literal|::find_literal(".................................................................AbCd", "aBcD", 0u64, true), 65u64);
+    expect_offset(|literal|::find_literal("..................xYz", "XYZ", 1u64, true), 18u64);
+    expect_offset(|literal|::find_literal("..............xYz..", "XYZ", 0u64, true), 14u64);
+    expect_offset(|literal|::find_literal_precomputed("..A", "a", 1u64, |literal|::prepare_literal_searcher("a", true)), 2u64);
+    expect_offset(|literal|::find_literal_precomputed("ab", "", 2u64, |literal|::prepare_literal_searcher("", false)), 2u64);
+    let common: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("machine ", false);
+    expect(common.rare1_index == 0u64 && common.rare2_index == 2u64);
+    let long_text: @[u8] = "................................0123456789abcdefghijklmnopqrstuvwxyz";
+    expect_offset(|literal|::find_literal(long_text, "0123456789abcdefghijklmnopqrstuvwxyz", 0u64, false), 32u64);
+    expect_offset(|literal|::find_literal(long_text, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0u64, true), 32u64);
+    expect_offset(
+        |literal|::find_literal("..0123456789abcdefghijklmnopqrstuvwxyz................................", "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0u64, true),
+        2u64
+    );
+    // Both rare ends survive at lane zero. Verify the later hit in the same mask.
+    let collisions: @[u8] = "qbbbz...qaaaz...............................";
+    let searcher: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("qaaaz", false);
+    expect(searcher.rare1_index == 4u64 && searcher.rare2_index == 0u64);
+    expect_offset(|literal|::find_literal_precomputed(collisions, "qaaaz", 0u64, searcher), 8u64);
+    expect_missing(|literal|::find_literal_precomputed("qbbbz...............................", "qaaaz", 0u64, searcher));
+    // Exercise every high bit of the four packed masks and the following tail.
+    expect_offset(|literal|::find_literal(groups, "X.", 0u64, false), 31u64);
+    expect_offset(|literal|::find_literal(groups, "y.", 0u64, true), 63u64);
+    expect_offset(|literal|::find_literal(groups, "Z.", 0u64, false), 95u64);
+    expect_offset(|literal|::find_literal(groups, "w.", 0u64, true), 127u64);
+    expect_offset(|literal|::find_literal(groups, ".!", 0u64, false), 143u64);
+    expect_offset(|literal|::find_literal(groups, ".!", 1u64, false), 143u64);
+    expect_offset(|literal|::find_literal(groups, "w.", 1u64, true), 127u64);
+    let packed: @[u8] = "qbbbz...........................qbbbz...........................qbbbz...........................qbbbz..........................qaaaz";
+    expect_offset(|literal|::find_literal_precomputed(packed, "qaaaz", 0u64, searcher), 127u64);
+    expect_missing(|literal|::find_literal_precomputed(packed, "qaaaz", 128u64, searcher));
+    expect_offset(|literal|::find_literal_precomputed(groups, "w", 0u64, |literal|::prepare_literal_searcher("w", true)), 127u64);
+    expect_offset(|literal|::find_literal_precomputed(groups, "W", 0u64, |literal|::prepare_literal_searcher("W", false)), 127u64);
+    expect_offset(|literal|::find_literal("QbbbZ...QAAAz...............................", "qaaaz", 0u64, true), 8u64);
+    expect_offset(|literal|::find_literal("...............................Xa", "xa", 0u64, true), 31u64);
+    expect_missing(|literal|::find_literal("...............................[a", "{a", 0u64, true));
+    // Exercise both stream orders in the 128-byte loop, then resume
+    // at later offsets to force both matches into the scalar tail.
+    let exact_first: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("e!", true);
+    let folded_first: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("x8", true);
+    let mixed_text: @[u8] = "...............................X8..............................E!...............................................................x8......e!";
+    let wide: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    match wide {
+        true -> {
+            // Exercise collisions in both halves of the 128-byte loop even
+            // when the portable dispatcher prefers 16-byte vectors.
+            expect_offset(|literal|::find_literal_precomputed_avx2(packed, "qaaaz", 0u64, @searcher), 127u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(collisions, "qaaaz", 0u64, @searcher), 8u64);
+            let after_block: @[u8] = "qbbbz...........................................................................................................................qaaaz";
+            expect_offset(|literal|::find_literal_precomputed_avx2(after_block, "qaaaz", 0u64, @searcher), 128u64);
+            let folded_pair: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("QAAAZ", true);
+            expect_offset(|literal|::find_literal_precomputed_avx2(packed, "QAAAZ", 0u64, @folded_pair), 127u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(after_block, "QAAAZ", 0u64, @folded_pair), 128u64);
+            let exact_tail: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher(".!", false);
+            expect_offset(|literal|::find_literal_precomputed_avx2(groups, ".!", 1u64, @exact_tail), 143u64);
+            // Probe both sides, including the first lane outside each vector.
+            let records: @[u8] = "\n................................X................................\n";
+            let outer: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2(records, 0u64, 33u64, 1u64, false);
+            expect(outer.start == 1u64 && outer.end == 66u64);
+            let inner: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2(records, 5u64, 32u64, 3u64, false);
+            expect(inner.start == 5u64 && inner.end == 66u64);
+            let nul: @[u8] = "...............................\0X\0...............................";
+            let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2(nul, 0u64, 32u64, 1u64, true);
+            expect(span.start == 32u64 && span.end == 33u64);
+            let newline: |simd|::Lanes<u8, 32> = |u8x32|::splat(10u8);
+            let long_record: @[u8] = "\n................................................................X................................................................\n";
+            let full: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(long_record, 0u64, 65u64, 1u64, 10u8, @newline);
+            expect(full.start == 1u64 && full.end == 130u64);
+            let clipped: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(long_record, 50u64, 65u64, 1u64, 10u8, @newline);
+            expect(clipped.start == 50u64 && clipped.end == 130u64);
+            let at_end: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec("a\nlast", 0u64, 99u64, 1u64, 10u8, @newline);
+            expect(at_end.start == 2u64 && at_end.end == 6u64);
+            expect(|literal|::find_line_end_avx2_vec(long_record, 1u64, 10u8, @newline) == 130u64);
+            expect(|literal|::find_line_end_avx2_vec(groups, 1u64, 10u8, @newline) == groups.length);
+            let marker: |simd|::Lanes<u8, 32> = |u8x32|::splat(88u8);
+            expect(|literal|::count_byte_avx2_vec(markers, 88u8, @marker, 0u64, 99u64) == 8u64);
+            expect(|literal|::count_byte_avx2_vec(markers, 88u8, @marker, 1u64, 64u64) == 5u64);
+            expect(|literal|::count_byte_avx2_vec(markers, 88u8, @marker, 32u64, 64u64) == 3u64);
+            expect(|literal|::count_byte_avx2_vec(markers, 88u8, @marker, 64u64, 76u64) == 1u64);
+            expect(|literal|::count_byte_avx2_vec(markers, 88u8, @marker, 1u64, 15u64) == 1u64);
+            expect(|literal|::count_byte_avx2_vec(markers, 88u8, @marker, 9u64, 8u64) == 0u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(mixed_text, "x8", 0u64, @folded_first), 31u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(mixed_text, "e!", 0u64, @exact_first), 63u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(mixed_text, "x8", 32u64, @folded_first), 128u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(mixed_text, "e!", 64u64, @exact_first), 136u64);
+        },
+        false -> {}
+    };
+    expect(|literal|::count_literal_in_buffer(packed, "qaaaz", false) == 1u64);
+    expect(|literal|::count_literal_in_buffer(groups, "x.", true) == 1u64);
+    // All lanes set, including the sign bits of the byte sums.
+    let dense: @[u8] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    expect(|literal|::count_byte(dense, 120u8, 0u64, 256u64) == 256u64);
+    expect(|literal|::count_byte(dense, 120u8, 1u64, 255u64) == 254u64);
+    expect(|literal|::count_byte(dense, 88u8, 0u64, 256u64) == 0u64);
+    expect(|literal|::count_literal_in_buffer(dense, @dense[0u64..65u64], false) == 3u64);
+    let spaced: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("reaches none", false);
+    expect(spaced.rare1_index == 3u64 && spaced.rare2_index == 0u64);
+    expect_offset(|literal|::find_literal("ch..reach..reaches none", "reaches none", 0u64, false), 11u64);
+    expect(|literal|::count_literal_in_buffer("aaaaa", "aa", false) == 2u64);
+    expect(|literal|::count_literal_in_buffer("aBaBAb", "ab", true) == 3u64);
+    expect(|literal|::count_literal_in_buffer("abc", "", false) == 4u64);
+    expect(|literal|::count_literal_in_buffer(markers, "X", false) == 8u64);
+    expect(|ktypes|::bytes_equal_fold("aZ-9", "Az-9", true));
+    expect(!|ktypes|::bytes_equal_fold("[", "{", true));
+    expect(!|ktypes|::bytes_equal_fold("abc", "abcd", true));
+    // Exercise 4-byte and 8-byte SWAR case-folded equality and non-letter 0x20 rejections.
+    expect(|ktypes|::bytes_equal_fold("machine ", "MACHINE ", true));
+    expect(|ktypes|::bytes_equal_fold("MACHINE ", "machine ", true));
+    expect(|ktypes|::bytes_equal_fold("MaChInE ", "mAcHiNe ", true));
+    expect(|ktypes|::bytes_equal_fold("TRANSITION", "transition", true));
+    expect(|ktypes|::bytes_equal_fold("AbCdEfGhIjKlMnOpQr", "aBcDeFgHiJkLmNoPqR", true));
+    expect(|ktypes|::bytes_equal_fold("[aBcDeF]", "[AbCdEf]", true));
+    expect(|ktypes|::bytes_equal_fold("abCD", "ABcd", true));
+    expect(|ktypes|::bytes_equal_fold("abCDeFg", "ABcdEfG", true));
+    expect(!|ktypes|::bytes_equal_fold("[abcdefg", "{abcdefg", true));
+    expect(!|ktypes|::bytes_equal_fold("a[bcdefg", "a{bcdefg", true));
+    expect(!|ktypes|::bytes_equal_fold("ab[cdefg", "ab{cdefg", true));
+    expect(!|ktypes|::bytes_equal_fold("abc[defg", "abc{defg", true));
+    expect(!|ktypes|::bytes_equal_fold("abcd[efg", "abcd{efg", true));
+    expect(!|ktypes|::bytes_equal_fold("abcde[fg", "abcde{fg", true));
+    expect(!|ktypes|::bytes_equal_fold("abcdef[g", "abcdef{g", true));
+    expect(!|ktypes|::bytes_equal_fold("abcdefg[", "abcdefg{", true));
+    expect(!|ktypes|::bytes_equal_fold("abcdefgh[", "abcdefgh{", true));
+    expect(!|ktypes|::bytes_equal_fold("abcdefghijklmno[", "abcdefghijklmno{", true));
+    expect(!|ktypes|::bytes_equal_fold("abcdefghijklmnop[", "abcdefghijklmnop{", true));
+    expect(!|ktypes|::bytes_equal_fold("@abcdefg", "`abcdefg", true));
+    expect(!|ktypes|::bytes_equal_fold("abcdefg\\", "abcdefg|", true));
+    expect(!|ktypes|::bytes_equal_fold("abcdefg]", "abcdefg}", true));
+    expect(!|ktypes|::bytes_equal_fold("abcdefg^", "abcdefg~", true));
+    expect(!|ktypes|::bytes_equal_fold("abcd[ef", "abcd{ef", true));
+    expect(!|ktypes|::bytes_equal_fold("[abc", "{abc", true));
+    expect(!|ktypes|::bytes_equal_fold("abc[", "abc{", true));
+    let high_left: [u8; 8] = [193u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8];
+    let high_right: [u8; 8] = [225u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8];
+    expect(!|ktypes|::bytes_equal_fold(@high_left[..], @high_right[..], true));
+    let del_left: [u8; 8] = [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 95u8];
+    let del_right: [u8; 8] = [65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 127u8];
+    expect(!|ktypes|::bytes_equal_fold(@del_left[..], @del_right[..], true));
+    let nul_left: [u8; 8] = [0u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8];
+    let nul_right: [u8; 8] = [32u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8];
+    expect(!|ktypes|::bytes_equal_fold(@nul_left[..], @nul_right[..], true));
+    expect(|ktypes|::ascii_to_lower(192u8) == 192u8);
+    expect(|ktypes|::check_word_boundary("word", 0u64, 4u64));
+    expect(|ktypes|::check_word_boundary(".word!", 1u64, 5u64));
+    expect(!|ktypes|::check_word_boundary("_word", 1u64, 5u64));
+    expect(!|ktypes|::check_word_boundary("word2", 0u64, 4u64));
+    expect(!|ktypes|::check_word_boundary("sword", 1u64, 5u64));
+    expect(!|ktypes|::check_word_boundary("word", 2u64, 5u64));
+    // Verify compile-time |ktypes|::LiteralScanKind planning.
+    let arrow_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("->", false);
+    expect(arrow_searcher.scan_kind in |ktypes|::LiteralScanKind::ExactPair2);
+    let in_folded_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("in", true);
+    expect(in_folded_searcher.scan_kind in |ktypes|::LiteralScanKind::FoldedPair2);
+    let fold_exact2_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("x8", true);
+    expect(fold_exact2_searcher.scan_kind in |ktypes|::LiteralScanKind::FoldExactPair2);
+    let exact_fold2_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("e!", true);
+    expect(exact_fold2_searcher.scan_kind in |ktypes|::LiteralScanKind::ExactFoldPair2);
+    let short_periodic_dash: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher("----", false);
+    expect(short_periodic_dash.scan_kind in |ktypes|::LiteralScanKind::ExactPair);
+    let long_dash: @[u8] = "------------------------------------";
+    let periodic_dash: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher(long_dash, false);
+    expect(periodic_dash.scan_kind in |ktypes|::LiteralScanKind::ExactPair);
+    let periodic_dash_fold: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher(long_dash, true);
+    expect(periodic_dash_fold.scan_kind in |ktypes|::LiteralScanKind::ExactBytesFolded);
+    let long_alpha: @[u8] = "aAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaA";
+    let periodic_alpha_fold: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher(long_alpha, true);
+    expect(periodic_alpha_fold.scan_kind in |ktypes|::LiteralScanKind::FoldedPair);
+    let digit_run4: |ktypes|::LiteralSearcher = |literal|::prepare_range_searcher(48u8, 57u8, 4u64, false);
+    expect(digit_run4.scan_kind in |ktypes|::LiteralScanKind::AsciiRangeRun);
+    let upper_run6: |ktypes|::LiteralSearcher = |literal|::prepare_range_searcher(65u8, 90u8, 6u64, false);
+    expect(upper_run6.scan_kind in |ktypes|::LiteralScanKind::AsciiRangeRun);
+    let alpha_fold5: |ktypes|::LiteralSearcher = |literal|::prepare_range_searcher(97u8, 122u8, 5u64, true);
+    expect(alpha_fold5.scan_kind in |ktypes|::LiteralScanKind::AsciiRangeRun);
+    // Short-buffer scalar fallback for AsciiRangeRun and periodic runs.
+    expect_offset(|literal|::find_literal_precomputed_ref("ab 12 123 9876 xy", "", 0u64, @digit_run4), 10u64);
+    expect_missing(|literal|::find_literal_precomputed_ref("ab 12 123 987 xy", "", 0u64, @digit_run4));
+    expect_offset(|literal|::find_literal_precomputed_ref("xx ABCDE ABCDEF yy", "", 0u64, @upper_run6), 9u64);
+    expect_offset(|literal|::find_literal_precomputed_ref("12 aBcD AbCdE 34", "", 0u64, @alpha_fold5), 8u64);
+    expect_offset(|literal|::find_literal_precomputed_ref("..---..----..", "----", 0u64, @short_periodic_dash), 7u64);
+    expect_offset(|literal|::find_literal_precomputed_ref("...------------------------------------...", long_dash, 0u64, @periodic_dash), 3u64);
+    expect_offset(|literal|::find_literal_precomputed_ref("...AaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa...", long_alpha, 0u64, @periodic_alpha_fold), 3u64);
+    match wide {
+        true -> {
+            // 64B and 128B seam straddles for periodic exact, periodic folded, and range runs.
+            let periodic_seam: @[u8] = "..............................................................----..............................................................----..";
+            expect_offset(|literal|::find_literal_precomputed_avx2(periodic_seam, "----", 0u64, @short_periodic_dash), 62u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(periodic_seam, "----", 63u64, @short_periodic_dash), 128u64);
+            let digit_seam: @[u8] = "12..123.......................................................2026..999.........................................................1999..";
+            expect_offset(|literal|::find_literal_precomputed_avx2(digit_seam, "", 0u64, @digit_run4), 62u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(digit_seam, "", 63u64, @digit_run4), 128u64);
+            // Zero-dispatch exact 2-byte cursor across multiple hits in one 128B block and across blocks.
+            let dense_arrows: @[u8] = "a->b->c.......................................................->d...............................................................->end";
+            let arrow_limit: u64 = dense_arrows.length - 1u64;
+            match arrow_searcher.rare1_index < 2u64 && arrow_searcher.rare2_index < 2u64 {
+                true -> {
+                    let a_s1: @[u8] = @dense_arrows[arrow_searcher.rare1_index..];
+                    let a_s2: @[u8] = @dense_arrows[arrow_searcher.rare2_index..];
+                    let c0: |ktypes|::LiteralCursor = |pair_lit|::ExactPair2Kernel::next_hit(
+                        dense_arrows,
+                        "->",
+                        a_s1,
+                        a_s2,
+                        arrow_limit,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        @arrow_searcher
+                    );
+                    expect(c0.hit == 1u64);
+                    let c1: |ktypes|::LiteralCursor = |pair_lit|::ExactPair2Kernel::next_hit(
+                        dense_arrows,
+                        "->",
+                        a_s1,
+                        a_s2,
+                        arrow_limit,
+                        3u64,
+                        c0.block_base,
+                        c0.block_next,
+                        c0.block_low,
+                        c0.block_high,
+                        @arrow_searcher
+                    );
+                    expect(c1.hit == 4u64);
+                    let c2: |ktypes|::LiteralCursor = |pair_lit|::ExactPair2Kernel::next_hit(
+                        dense_arrows,
+                        "->",
+                        a_s1,
+                        a_s2,
+                        arrow_limit,
+                        6u64,
+                        c1.block_base,
+                        c1.block_next,
+                        c1.block_low,
+                        c1.block_high,
+                        @arrow_searcher
+                    );
+                    expect(c2.hit == 62u64);
+                    let c3: |ktypes|::LiteralCursor = |pair_lit|::ExactPair2Kernel::next_hit(
+                        dense_arrows,
+                        "->",
+                        a_s1,
+                        a_s2,
+                        arrow_limit,
+                        64u64,
+                        c2.block_base,
+                        c2.block_next,
+                        c2.block_low,
+                        c2.block_high,
+                        @arrow_searcher
+                    );
+                    expect(c3.hit == 128u64);
+                    let c4: |ktypes|::LiteralCursor = |pair_lit|::ExactPair2Kernel::next_hit(
+                        dense_arrows,
+                        "->",
+                        a_s1,
+                        a_s2,
+                        arrow_limit,
+                        130u64,
+                        c3.block_base,
+                        c3.block_next,
+                        c3.block_low,
+                        c3.block_high,
+                        @arrow_searcher
+                    );
+                    expect(c4.hit == |ktypes|::VERIFY_NOT_FOUND);
+                },
+                false -> expect(false)
+            };
+            // Zero-dispatch folded 2-byte cursor.
+            let dense_in: @[u8] = "xxINyyInzz....................................................iN................................................................in....";
+            let in_limit: u64 = dense_in.length - 1u64;
+            match in_folded_searcher.rare1_index < 2u64 && in_folded_searcher.rare2_index < 2u64 {
+                true -> {
+                    let i_s1: @[u8] = @dense_in[in_folded_searcher.rare1_index..];
+                    let i_s2: @[u8] = @dense_in[in_folded_searcher.rare2_index..];
+                    let f0: |ktypes|::LiteralCursor = |pair_lit|::FoldedPair2Kernel::next_hit(
+                        dense_in,
+                        "in",
+                        i_s1,
+                        i_s2,
+                        in_limit,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        @in_folded_searcher
+                    );
+                    expect(f0.hit == 2u64);
+                    let f1: |ktypes|::LiteralCursor = |pair_lit|::FoldedPair2Kernel::next_hit(
+                        dense_in,
+                        "in",
+                        i_s1,
+                        i_s2,
+                        in_limit,
+                        4u64,
+                        f0.block_base,
+                        f0.block_next,
+                        f0.block_low,
+                        f0.block_high,
+                        @in_folded_searcher
+                    );
+                    expect(f1.hit == 6u64);
+                    let f2: |ktypes|::LiteralCursor = |pair_lit|::FoldedPair2Kernel::next_hit(
+                        dense_in,
+                        "in",
+                        i_s1,
+                        i_s2,
+                        in_limit,
+                        8u64,
+                        f1.block_base,
+                        f1.block_next,
+                        f1.block_low,
+                        f1.block_high,
+                        @in_folded_searcher
+                    );
+                    expect(f2.hit == 62u64);
+                    let f3: |ktypes|::LiteralCursor = |pair_lit|::FoldedPair2Kernel::next_hit(
+                        dense_in,
+                        "in",
+                        i_s1,
+                        i_s2,
+                        in_limit,
+                        64u64,
+                        f2.block_base,
+                        f2.block_next,
+                        f2.block_low,
+                        f2.block_high,
+                        @in_folded_searcher
+                    );
+                    expect(f3.hit == 128u64);
+                },
+                false -> expect(false)
+            };
+            // Zero-dispatch 2-stream strided AsciiRangeRun cursor with 64B and 128B seam straddles.
+            let r_limit: u64 = digit_seam.length - 3u64;
+            let r_s2: @[u8] = @digit_seam[3u64..];
+            let r0: |ktypes|::LiteralCursor = |range_shufti|::RangePairKernel::next_hit(
+                digit_seam,
+                "",
+                digit_seam,
+                r_s2,
+                r_limit,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                @digit_run4
+            );
+            expect(r0.hit == 62u64);
+            let r1: |ktypes|::LiteralCursor = |range_shufti|::RangePairKernel::next_hit(
+                digit_seam,
+                "",
+                digit_seam,
+                r_s2,
+                r_limit,
+                66u64,
+                r0.block_base,
+                r0.block_next,
+                r0.block_low,
+                r0.block_high,
+                @digit_run4
+            );
+            expect(r1.hit == 128u64);
+            let r2: |ktypes|::LiteralCursor = |range_shufti|::RangePairKernel::next_hit(
+                digit_seam,
+                "",
+                digit_seam,
+                r_s2,
+                r_limit,
+                132u64,
+                r1.block_base,
+                r1.block_next,
+                r1.block_low,
+                r1.block_high,
+                @digit_run4
+            );
+            expect(r2.hit == |ktypes|::VERIFY_NOT_FOUND);
+            // |range_shufti|::ShuftiPairKernel: [0-9a-f]{4,} (digits 48..57 + 'a'..'f' 97..102).
+            let hex_bits0: u64 = 0x03ff000000000000u64;
+            let hex_bits1: u64 = 0x0000007e00000000u64;
+            let hex_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_shufti_searcher(hex_bits0, hex_bits1, 4u64);
+            let hex_seam: @[u8] = "xx12..ab......................................................dead..zz..........................................................beef..";
+            let hex_limit: u64 = hex_seam.length - 3u64;
+            let hex_s2: @[u8] = @hex_seam[3u64..];
+            let h0: |ktypes|::LiteralCursor = |range_shufti|::ShuftiPairKernel::next_hit(
+                hex_seam,
+                "",
+                hex_seam,
+                hex_s2,
+                hex_limit,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                @hex_searcher
+            );
+            expect(h0.hit == 62u64);
+            let h1: |ktypes|::LiteralCursor = |range_shufti|::ShuftiPairKernel::next_hit(
+                hex_seam,
+                "",
+                hex_seam,
+                hex_s2,
+                hex_limit,
+                66u64,
+                h0.block_base,
+                h0.block_next,
+                h0.block_low,
+                h0.block_high,
+                @hex_searcher
+            );
+            expect(h1.hit == 128u64);
+            // |sparse_window|::SparseAnchorKernel: [0-9]{4}-[0-9]{2}-[0-9]{2} ('-' at 4 and 7, digit at 0).
+            let sp_offs: [u8; 8] = [4u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let sp_bytes: [u8; 8] = [45u8, 45u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let sp_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let sp_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_sparse_anchors_searcher(
+                10u64,
+                2u64,
+                @sp_offs,
+                @sp_bytes,
+                @sp_folds,
+                0u64,
+                0x03ff000000000000u64,
+                0u64
+            );
+            let sp_seam: @[u8] = "xxxx-xx-xx....................................................2026-12-30........................................................1999-01-01";
+            let sp_limit: u64 = (sp_seam.length - 10u64) + 1u64;
+            match sp_searcher.rare1_index < 10u64 && sp_searcher.rare2_index < 10u64 {
+                true -> {
+                    let sp_s1: @[u8] = @sp_seam[sp_searcher.rare1_index..];
+                    let sp_s2: @[u8] = @sp_seam[sp_searcher.rare2_index..];
+                    let s0: |ktypes|::LiteralCursor = |sparse_window|::SparseAnchorKernel::next_hit(
+                        sp_seam,
+                        "",
+                        sp_s1,
+                        sp_s2,
+                        sp_limit,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        @sp_searcher
+                    );
+                    expect(s0.hit == 62u64);
+                    let s1: |ktypes|::LiteralCursor = |sparse_window|::SparseAnchorKernel::next_hit(
+                        sp_seam,
+                        "",
+                        sp_s1,
+                        sp_s2,
+                        sp_limit,
+                        72u64,
+                        s0.block_base,
+                        s0.block_next,
+                        s0.block_low,
+                        s0.block_high,
+                        @sp_searcher
+                    );
+                    expect(s1.hit == 128u64);
+                },
+                false -> expect(false)
+            };
+            // |line_anchored|::LineAnchoredLitKernel: ^ERR (at offset 0 and after '\n').
+            let la_bytes: [u8; 8] = [69u8, 82u8, 82u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let la_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let la_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_line_anchored_lit_searcher(10u8, 3u64, @la_bytes, @la_folds);
+            let la_buf: @[u8] = "ERR0\n  ERR1\n..................................................\nERR2\n...........................................................\nERR3";
+            let la_limit: u64 = (la_buf.length - 3u64) + 1u64;
+            match la_searcher.rare2_index < 3u64 {
+                true -> {
+                    let la_s2: @[u8] = @la_buf[la_searcher.rare2_index..];
+                    let l0: |ktypes|::LiteralCursor = |line_anchored|::LineAnchoredLitKernel::next_hit(
+                        la_buf,
+                        "",
+                        la_buf,
+                        la_s2,
+                        la_limit,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        @la_searcher
+                    );
+                    expect(l0.hit == 0u64);
+                    let l1: |ktypes|::LiteralCursor = |line_anchored|::LineAnchoredLitKernel::next_hit(
+                        la_buf,
+                        "",
+                        la_buf,
+                        la_s2,
+                        la_limit,
+                        5u64,
+                        l0.block_base,
+                        l0.block_next,
+                        l0.block_low,
+                        l0.block_high,
+                        @la_searcher
+                    );
+                    expect(l1.hit == 63u64);
+                    let l2: |ktypes|::LiteralCursor = |line_anchored|::LineAnchoredLitKernel::next_hit(
+                        la_buf,
+                        "",
+                        la_buf,
+                        la_s2,
+                        la_limit,
+                        68u64,
+                        l1.block_base,
+                        l1.block_next,
+                        l1.block_low,
+                        l1.block_high,
+                        @la_searcher
+                    );
+                    expect(l2.hit == 128u64);
+                },
+                false -> expect(false)
+            };
+            // |line_anchored|::LineAnchoredClassKernel: ^[0-9].
+            let lc_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_line_anchored_class_searcher(10u8, 0x03ff000000000000u64, 0u64);
+            let lc_buf: @[u8] = "9a\n x8\n.......................................................\n7b\n..............................................................\n3c";
+            let lc0: |ktypes|::LiteralCursor = |line_anchored|::LineAnchoredClassKernel::next_hit(
+                lc_buf,
+                "",
+                lc_buf,
+                lc_buf,
+                lc_buf.length,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                @lc_searcher
+            );
+            expect(lc0.hit == 0u64);
+            let lc1: |ktypes|::LiteralCursor = |line_anchored|::LineAnchoredClassKernel::next_hit(
+                lc_buf,
+                "",
+                lc_buf,
+                lc_buf,
+                lc_buf.length,
+                3u64,
+                lc0.block_base,
+                lc0.block_next,
+                lc0.block_low,
+                lc0.block_high,
+                @lc_searcher
+            );
+            expect(lc1.hit == 63u64);
+            let lc2: |ktypes|::LiteralCursor = |line_anchored|::LineAnchoredClassKernel::next_hit(
+                lc_buf,
+                "",
+                lc_buf,
+                lc_buf,
+                lc_buf.length,
+                66u64,
+                lc1.block_base,
+                lc1.block_next,
+                lc1.block_low,
+                lc1.block_high,
+                @lc_searcher
+            );
+            expect(lc2.hit == 129u64);
+            // |class_pair|::LiteralClassPairKernel: :[0-9].
+            let lp_offs: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let lp_bytes: [u8; 8] = [58u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let lp_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let lp_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_literal_class_pair_searcher(
+                2u64,
+                58u8,
+                false,
+                0u64,
+                1u64,
+                0x03ff000000000000u64,
+                0u64,
+                1u64,
+                @lp_offs,
+                @lp_bytes,
+                @lp_folds
+            );
+            let lp_buf: @[u8] = "a:b..::.......................................................:8................................................................:4..";
+            let lp_limit: u64 = lp_buf.length - 1u64;
+            let lp_s2: @[u8] = @lp_buf[1u64..];
+            let p0: |ktypes|::LiteralCursor = |class_pair|::LiteralClassPairKernel::next_hit(
+                lp_buf,
+                "",
+                lp_buf,
+                lp_s2,
+                lp_limit,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                @lp_searcher
+            );
+            expect(p0.hit == 62u64);
+            let p1: |ktypes|::LiteralCursor = |class_pair|::LiteralClassPairKernel::next_hit(
+                lp_buf,
+                "",
+                lp_buf,
+                lp_s2,
+                lp_limit,
+                64u64,
+                p0.block_base,
+                p0.block_next,
+                p0.block_low,
+                p0.block_high,
+                @lp_searcher
+            );
+            expect(p1.hit == 128u64);
+            // |class_pair|::NonAsciiKernel: byte >= 0x80.
+            let na_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_non_ascii_searcher();
+            let na_buf: @[u8] = "..............................................................caf\xc3\xa9............................................................\xc3\xa9..";
+            let n0: |ktypes|::LiteralCursor = |class_pair|::NonAsciiKernel::next_hit(
+                na_buf,
+                "",
+                na_buf,
+                na_buf,
+                na_buf.length,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                @na_searcher
+            );
+            expect(n0.hit == 65u64);
+            let n1: |ktypes|::LiteralCursor = |class_pair|::NonAsciiKernel::next_hit(
+                na_buf,
+                "",
+                na_buf,
+                na_buf,
+                na_buf.length,
+                67u64,
+                n0.block_base,
+                n0.block_next,
+                n0.block_low,
+                n0.block_high,
+                @na_searcher
+            );
+            expect(n1.hit == 127u64);
+            // |class_pair|::ClassPairKernel: [A-Z][0-9]{2} straddling 64B and 128B seams.
+            let upper_bits1: u64 = 0x0000000007fffffeu64;
+            let digit_bits0: u64 = 0x03ff000000000000u64;
+            let cp_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_class_pair_searcher(0u64, upper_bits1, 1u64, digit_bits0, 0u64, 2u64);
+            let cp_buf: @[u8] = "a99.A9.AB.....................................................Z42...............................................................X07..";
+            let cp_limit: u64 = cp_buf.length - 2u64;
+            let cp0: |ktypes|::LiteralCursor = |class_pair|::ClassPairKernel::next_hit(
+                cp_buf,
+                "",
+                cp_buf,
+                cp_buf,
+                cp_limit,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                @cp_searcher
+            );
+            expect(cp0.hit == 62u64);
+            let cp1: |ktypes|::LiteralCursor = |class_pair|::ClassPairKernel::next_hit(
+                cp_buf,
+                "",
+                cp_buf,
+                cp_buf,
+                cp_limit,
+                65u64,
+                cp0.block_base,
+                cp0.block_next,
+                cp0.block_low,
+                cp0.block_high,
+                @cp_searcher
+            );
+            expect(cp1.hit == 128u64);
+            // |sparse_window|::BoundedWindowKernel: "let" + gap [1..=8] to "mut" (full lit2 + no-newline gap) straddling 64B and 128B seams.
+            let bw_offs: [u8; 8] = [0u8, 1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let bw_bytes: [u8; 8] = [108u8, 101u8, 116u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let bw_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let mut_packed: u64 = 109u64 | (117u64 << 8u64) | (116u64 << 16u64);
+            let bw_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_bounded_window_searcher(
+                7u64,
+                108u8,
+                false,
+                0u64,
+                109u8,
+                false,
+                4u64,
+                11u64,
+                3u64,
+                @bw_offs,
+                @bw_bytes,
+                @bw_folds,
+                3u64,
+                0u64,
+                mut_packed,
+                0u64,
+                true
+            );
+            let bw_buf: @[u8] = "let ab\nmut.......let map.....let xxxxxxxxxxxx mut.............let xy mut........................................................let  mut";
+            let bw_limit: u64 = (bw_buf.length - 7u64) + 1u64;
+            match bw_searcher.rare1_index < 7u64 && bw_searcher.rare2_index < 7u64 {
+                true -> {
+                    let bw_s1: @[u8] = @bw_buf[bw_searcher.rare1_index..];
+                    let bw_s2: @[u8] = @bw_buf[bw_searcher.rare2_index..];
+                    let bw0: |ktypes|::LiteralCursor = |sparse_window|::BoundedWindowKernel::next_hit(
+                        bw_buf,
+                        "",
+                        bw_s1,
+                        bw_s2,
+                        bw_limit,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        @bw_searcher
+                    );
+                    expect(bw0.hit == 62u64);
+                    let bw1: |ktypes|::LiteralCursor = |sparse_window|::BoundedWindowKernel::next_hit(
+                        bw_buf,
+                        "",
+                        bw_s1,
+                        bw_s2,
+                        bw_limit,
+                        72u64,
+                        bw0.block_base,
+                        bw0.block_next,
+                        bw0.block_low,
+                        bw0.block_high,
+                        @bw_searcher
+                    );
+                    expect(bw1.hit == 128u64);
+                },
+                false -> expect(false)
+            };
+            // |line_anchored|::LineEndLitKernel: "none$" across LF, CRLF/bare-CR rejection, and EOF without newline.
+            let le_bytes: [u8; 8] = [110u8, 111u8, 110u8, 101u8, 0u8, 0u8, 0u8, 0u8];
+            let le_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let le_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_line_end_lit_searcher(10u8, 4u64, @le_bytes, @le_folds);
+            let le_buf: @[u8] = "none x\nnone\r\n.................................................none\n.............................................................none";
+            let le_limit: u64 = (le_buf.length - 4u64) + 1u64;
+            match le_searcher.rare1_index <= 3u64 {
+                true -> {
+                    let le_s1: @[u8] = @le_buf[le_searcher.rare1_index..];
+                    let le0: |ktypes|::LiteralCursor = |line_anchored|::LineEndLitKernel::next_hit(
+                        le_buf,
+                        "",
+                        le_s1,
+                        le_buf,
+                        le_limit,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        @le_searcher
+                    );
+                    expect(le0.hit == 62u64);
+                    let le1: |ktypes|::LiteralCursor = |line_anchored|::LineEndLitKernel::next_hit(
+                        le_buf,
+                        "",
+                        le_s1,
+                        le_buf,
+                        le_limit,
+                        68u64,
+                        le0.block_base,
+                        le0.block_next,
+                        le0.block_low,
+                        le0.block_high,
+                        @le_searcher
+                    );
+                    expect(le1.hit == 128u64);
+                },
+                false -> expect(false)
+            };
+            // 1-byte |line_anchored|::LineEndLitKernel: ";$" single-load SWAR path + EOF.
+            let semi_bytes: [u8; 8] = [59u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let semi_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_line_end_lit_searcher(10u8, 1u64, @semi_bytes, @le_folds);
+            let semi_buf: @[u8] = ";x;y...........................................................;\n...............................................................;";
+            let se0: |ktypes|::LiteralCursor = |line_anchored|::LineEndLitKernel::next_hit(
+                semi_buf,
+                "",
+                semi_buf,
+                semi_buf,
+                semi_buf.length,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                0u64,
+                @semi_searcher
+            );
+            expect(se0.hit == 63u64);
+            let se1: |ktypes|::LiteralCursor = |line_anchored|::LineEndLitKernel::next_hit(
+                semi_buf,
+                "",
+                semi_buf,
+                semi_buf,
+                semi_buf.length,
+                65u64,
+                se0.block_base,
+                se0.block_next,
+                se0.block_low,
+                se0.block_high,
+                @semi_searcher
+            );
+            expect(se1.hit == 128u64);
+        },
+        false -> {}
+    };
+}

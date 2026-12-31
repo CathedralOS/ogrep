@@ -1,0 +1,1852 @@
+// Mandatory spine prefilter extractors (RangeHint, PrefilterHint, and
+// anchored MultiLiteralHint) over compiled RegexProgram NFA bytecode.
+
+use source/subsystems/matching/regex/types.omg as rtypes;
+use {omega}/language/core/numeric/integer.omg;
+
+data ClassRange [copy] {
+    valid: bool8;
+    fold_ascii: bool8;
+    range_lo: u8;
+    range_hi: u8;
+}
+
+machine range_mask_u64(
+    start_bit: u64,
+    end_bit: u64
+) -> u64
+    requires start_bit <= end_bit && end_bit < 64u64
+    reaches none
+{
+    let low_mask: u64 = (1u64 << start_bit) - 1u64;
+    let high_mask: u64 = match end_bit == 63u64 {
+        true -> 0xffffffffffffffffu64,
+        false -> (1u64 << (end_bit + 1u64)) - 1u64
+    };
+    high_mask ^ low_mask
+}
+
+machine classify_byte_class(
+    byte_class: @|rtypes|::ByteClass
+) -> ClassRange
+    reaches none
+{
+    let bits0: u64 = byte_class.bits[0u64];
+    let bits1: u64 = byte_class.bits[1u64];
+    let bits2: u64 = byte_class.bits[2u64];
+    let bits3: u64 = byte_class.bits[3u64];
+    let invalid: ClassRange = ClassRange {
+        valid: false,
+        fold_ascii: false,
+        range_lo: 0u8,
+        range_hi: 0u8
+    };
+    let classified: ClassRange = match bits2 != 0u64 || bits3 != 0u64 || (bits0 & 0x7ffu64) != 0u64 || (bits0 == 0u64 && bits1 == 0u64) {
+        true -> invalid,
+        false -> {
+            let upper_half: u64 = bits1 & 0x00000000ffffffffu64;
+            let lower_half: u64 = bits1 >> 32u64;
+            let folded_match: ClassRange = match bits0 == 0u64 && upper_half == lower_half && lower_half != 0u64 {
+                true -> {
+                    let lo_bit: u64 = |integer|::trailing_zeros_u64(lower_half) as u64;
+                    let hi_bit: u64 = 63u64 -| (|integer|::leading_zeros_u64(lower_half) as u64);
+                    match lo_bit >= 1u64 && hi_bit <= 26u64 && lo_bit <= hi_bit {
+                        true -> {
+                            let expected_mask: u64 = range_mask_u64(lo_bit, hi_bit);
+                            match lower_half == expected_mask {
+                                true -> ClassRange {
+                                        valid: true,
+                                        fold_ascii: true,
+                                        range_lo: (96u64 + lo_bit) as u8,
+                                        range_hi: (96u64 + hi_bit) as u8
+                                    },
+                                false -> invalid
+                            }
+                        },
+                        false -> invalid
+                    }
+                },
+                false -> invalid
+            };
+            match folded_match.valid {
+                true -> folded_match,
+                false -> {
+                    let lo: u64 = match bits0 != 0u64 {
+                        true -> |integer|::trailing_zeros_u64(bits0) as u64,
+                        false -> 64u64 + (|integer|::trailing_zeros_u64(bits1) as u64)
+                    };
+                    let hi: u64 = match bits1 != 0u64 {
+                        true -> 64u64 + (63u64 -| (|integer|::leading_zeros_u64(bits1) as u64)),
+                        false -> 63u64 -| (|integer|::leading_zeros_u64(bits0) as u64)
+                    };
+                    match lo > 10u64 && hi < 128u64 && lo <= hi && hi - lo <= 35u64 {
+                        true -> {
+                            let expected0: u64 = match lo < 64u64 {
+                                true -> {
+                                    let end0: u64 = match hi < 64u64 {
+                                        true -> hi,
+                                        false -> 63u64
+                                    };
+                                    range_mask_u64(lo, end0)
+                                },
+                                false -> 0u64
+                            };
+                            let expected1: u64 = match hi >= 64u64 {
+                                true -> {
+                                    let start1: u64 = match lo >= 64u64 {
+                                        true -> lo - 64u64,
+                                        false -> 0u64
+                                    };
+                                    let end1: u64 = hi - 64u64;
+                                    range_mask_u64(start1, end1)
+                                },
+                                false -> 0u64
+                            };
+                            match bits0 == expected0 && bits1 == expected1 {
+                                true -> ClassRange {
+                                        valid: true,
+                                        fold_ascii: false,
+                                        range_lo: lo as u8,
+                                        range_hi: hi as u8
+                                    },
+                                false -> invalid
+                            }
+                        },
+                        false -> invalid
+                    }
+                }
+            }
+        }
+    };
+    classified
+}
+
+machine pick_better_range(
+    best: |rtypes|::RangeHint,
+    candidate_lo: u8,
+    candidate_hi: u8,
+    candidate_fold: bool8,
+    candidate_run: u64
+) -> |rtypes|::RangeHint
+    reaches none
+{
+    let candidate_span: u64 = (candidate_hi -% candidate_lo) as u64;
+    let best_span: u64 = (best.range_hi -% best.range_lo) as u64;
+    let candidate_better: bool8 = candidate_run > 0u64 && (!best.active || candidate_run > best.min_run || (candidate_run == best.min_run && candidate_span < best_span));
+    transition candidate_better {
+        true ->
+            |rtypes|::RangeHint {
+                active: true,
+                is_pure_range_run: false,
+                fold_ascii: candidate_fold,
+                range_lo: candidate_lo,
+                range_hi: candidate_hi,
+                min_run: candidate_run
+            },
+        false -> best
+    }
+}
+
+public machine extract_range_hint(
+    program: @|rtypes|::RegexProgram,
+    whole_word: bool8,
+    whole_line: bool8
+) -> |rtypes|::RangeHint
+    reaches none
+{
+    let empty_hint: |rtypes|::RangeHint = |rtypes|::RangeHint {
+        active: false,
+        is_pure_range_run: false,
+        fold_ascii: false,
+        range_lo: 0u8,
+        range_hi: 0u8,
+        min_run: 0u64
+    };
+    walk_spine(program, program.entry, 0u64, empty_hint, false, 0u8, 0u8, false, 0u64, false, false, false, whole_word, whole_line)
+
+    machine walk_spine(
+        program: @|rtypes|::RegexProgram,
+        pc: u64,
+        steps: u64,
+        best: |rtypes|::RangeHint,
+        cur_valid: bool8,
+        cur_lo: u8,
+        cur_hi: u8,
+        cur_fold: bool8,
+        cur_len: u64,
+        seen_non_range: bool8,
+        seen_first_run: bool8,
+        seen_second_run: bool8,
+        whole_word: bool8,
+        whole_line: bool8
+    ) -> |rtypes|::RangeHint
+        requires steps <= 512u64
+        reaches none
+        terminates by 512u64 - steps
+    {
+        let finished_best: |rtypes|::RangeHint = match cur_valid {
+            true -> pick_better_range(best, cur_lo, cur_hi, cur_fold, cur_len),
+            false -> best
+        };
+        let in_bounds: bool8 = steps < 512u64 && pc < program.count && pc < 512u64;
+        let inst: |rtypes|::Instruction = match in_bounds {
+            true -> program.code[pc],
+            false -> |rtypes|::Instruction {
+                    op: |rtypes|::Op::Split,
+                    byte: 0u8,
+                    codepoint: 0u32,
+                    next: 512u64,
+                    branch: 512u64,
+                    lazy: false
+                }
+        };
+        let next_pc_raw: u64 = inst.next;
+        let has_self_loop: bool8 = in_bounds && next_pc_raw < program.count && next_pc_raw < 512u64 && (program.code[next_pc_raw].op in |rtypes|::Op::Split)
+            && program.code[next_pc_raw].branch == pc;
+        let next_pc: u64 = match has_self_loop {
+            true -> program.code[next_pc_raw].next,
+            false -> next_pc_raw
+        };
+        let class_range: ClassRange = match in_bounds && (inst.op in |rtypes|::Op::Class) && (inst.byte as u64) < program.class_count && (inst.byte as u64) < 32u64 {
+            true -> classify_byte_class(@program.classes[inst.byte as u64]),
+            false -> ClassRange {
+                    valid: false,
+                    fold_ascii: false,
+                    range_lo: 0u8,
+                    range_hi: 0u8
+                }
+        };
+        let is_assert: bool8 = in_bounds && |rtypes|::is_assertion_op(inst.op);
+        transition {
+            !in_bounds -> finished_best,
+            inst.op in |rtypes|::Op::Match ->
+                |rtypes|::RangeHint {
+                    active: finished_best.active,
+                    is_pure_range_run: finished_best.active && !seen_non_range && !seen_second_run && !whole_word && !whole_line,
+                    fold_ascii: finished_best.fold_ascii,
+                    range_lo: finished_best.range_lo,
+                    range_hi: finished_best.range_hi,
+                    min_run: finished_best.min_run
+                },
+            inst.op in |rtypes|::Op::Split -> finished_best,
+            inst.op in |rtypes|::Op::Jump ->
+                walk_spine(
+                    program,
+                    inst.next,
+                    steps + 1u64,
+                    best,
+                    cur_valid,
+                    cur_lo,
+                    cur_hi,
+                    cur_fold,
+                    cur_len,
+                    seen_non_range,
+                    seen_first_run,
+                    seen_second_run,
+                    whole_word,
+                    whole_line
+                ),
+            is_assert ->
+                walk_spine(
+                    program,
+                    inst.next,
+                    steps + 1u64,
+                    finished_best,
+                    false,
+                    0u8,
+                    0u8,
+                    false,
+                    0u64,
+                    true,
+                    seen_first_run,
+                    seen_second_run,
+                    whole_word,
+                    whole_line
+                ),
+            class_range.valid && cur_valid && class_range.range_lo == cur_lo && class_range.range_hi == cur_hi && class_range.fold_ascii == cur_fold ->
+                walk_spine(
+                    program,
+                    next_pc,
+                    steps + 1u64,
+                    best,
+                    true,
+                    cur_lo,
+                    cur_hi,
+                    cur_fold,
+                    cur_len +| 1u64,
+                    seen_non_range,
+                    true,
+                    seen_second_run,
+                    whole_word,
+                    whole_line
+                ),
+            class_range.valid ->
+                walk_spine(
+                    program,
+                    next_pc,
+                    steps + 1u64,
+                    finished_best,
+                    true,
+                    class_range.range_lo,
+                    class_range.range_hi,
+                    class_range.fold_ascii,
+                    1u64,
+                    seen_non_range,
+                    true,
+                    seen_first_run || seen_second_run,
+                    whole_word,
+                    whole_line
+                ),
+            _ ->
+                walk_spine(
+                    program,
+                    next_pc,
+                    steps + 1u64,
+                    finished_best,
+                    false,
+                    0u8,
+                    0u8,
+                    false,
+                    0u64,
+                    true,
+                    seen_first_run,
+                    seen_second_run,
+                    whole_word,
+                    whole_line
+                )
+        }
+    }
+}
+
+machine popcount_u64(
+    value: u64
+) -> u64
+    reaches none
+{
+    let step1: u64 = value -% ((value >> 1u64) & 0x5555555555555555u64);
+    let step2: u64 = (step1 & 0x3333333333333333u64) +% ((step1 >> 2u64) & 0x3333333333333333u64);
+    let step3: u64 = (step2 +% (step2 >> 4u64)) & 0x0f0f0f0f0f0f0f0fu64;
+    (step3 *% 0x0101010101010101u64) >> 56u64
+}
+
+machine is_selective_ascii_class(
+    bits0: u64,
+    bits1: u64,
+    bits2: u64,
+    bits3: u64
+) -> bool8
+    reaches none
+{
+    let is_ascii_no_delim: bool8 = bits2 == 0u64 && bits3 == 0u64 && (bits0 & 0x401u64) == 0u64 && (bits0 | bits1) != 0u64;
+    let contains_space: bool8 = (bits0 & (1u64 << 32u64)) != 0u64;
+    let total_pop: u64 = popcount_u64(bits0) +% popcount_u64(bits1);
+    let lower_mask: u64 = (bits1 >> 33u64) & 0x03ffffffu64;
+    let lower_pop: u64 = popcount_u64(lower_mask);
+    is_ascii_no_delim && !contains_space && total_pop >= 2u64 && total_pop <= 40u64 && lower_pop <= 8u64
+}
+
+machine is_usable_pair_ascii_class(
+    bits0: u64,
+    bits1: u64,
+    bits2: u64,
+    bits3: u64
+) -> bool8
+    reaches none
+{
+    let is_ascii_no_delim: bool8 = bits2 == 0u64 && bits3 == 0u64 && (bits0 & 0x401u64) == 0u64 && (bits0 | bits1) != 0u64;
+    let contains_space: bool8 = (bits0 & (1u64 << 32u64)) != 0u64;
+    let total_pop: u64 = popcount_u64(bits0) +% popcount_u64(bits1);
+    is_ascii_no_delim && !contains_space && total_pop >= 2u64 && total_pop <= 52u64
+}
+
+machine byte_rarity_score(
+    byte_value: u8,
+    folded: bool8
+) -> u64
+    reaches none
+{
+    let lowered: u8 = match folded && byte_value >= 65u8 && byte_value <= 90u8 {
+        true -> byte_value | 32u8,
+        false -> byte_value
+    };
+    let score: u64 = match {
+        lowered == 32u8 -> 255u64,
+        lowered == 101u8 || lowered == 116u8 || lowered == 97u8 || lowered == 111u8 || lowered == 105u8 || lowered == 110u8 || lowered == 115u8 || lowered == 114u8 ->
+            240u64,
+        lowered >= 97u8 && lowered <= 122u8 -> 210u64,
+        lowered >= 48u8 && lowered <= 57u8 -> 180u64,
+        lowered >= 65u8 && lowered <= 90u8 -> 140u64,
+        _ -> 100u64
+    };
+    score
+}
+
+data OptionalChainResult [copy] {
+    ok: bool8;
+    max_extra: u64;
+    exit_pc: u64;
+    all_any_no_nl: bool8;
+}
+
+machine peel_optional_1byte_chain(
+    program: @|rtypes|::RegexProgram,
+    pc: u64,
+    exit_pc: u64,
+    count: u64,
+    all_any_no_nl: bool8
+) -> OptionalChainResult
+    requires count <= 48u64
+    reaches none
+    terminates by 48u64 - count
+{
+    let in_bounds: bool8 = count < 48u64 && pc < program.count && pc < 512u64;
+    let inst: |rtypes|::Instruction = match in_bounds {
+        true -> program.code[pc],
+        false -> |rtypes|::Instruction {
+                op: |rtypes|::Op::Match,
+                byte: 0u8,
+                codepoint: 0u32,
+                next: 512u64,
+                branch: 512u64,
+                lazy: false
+            }
+    };
+    let is_split: bool8 = in_bounds && (inst.op in |rtypes|::Op::Split) && inst.next == exit_pc && inst.branch < program.count && inst.branch < 512u64;
+    let body_inst: |rtypes|::Instruction = match is_split {
+        true -> program.code[inst.branch],
+        false -> |rtypes|::Instruction {
+                op: |rtypes|::Op::Match,
+                byte: 0u8,
+                codepoint: 0u32,
+                next: 512u64,
+                branch: 512u64,
+                lazy: false
+            }
+    };
+    let is_1byte_body: bool8 = is_split && |rtypes|::is_ascii_consumable_op(body_inst.op) && body_inst.next < program.count && body_inst.next < 512u64;
+    let step_any_no_nl: bool8 = all_any_no_nl && (body_inst.op in |rtypes|::Op::AnyByteExceptNewline);
+    let body_next: u64 = body_inst.next;
+    let done: bool8 = is_1byte_body && body_next == exit_pc;
+    let next_is_split: bool8 = is_1byte_body && !done && (program.code[body_next].op in |rtypes|::Op::Split) && program.code[body_next].next == exit_pc;
+    transition {
+        done -> OptionalChainResult {
+                ok: true,
+                max_extra: count + 1u64,
+                exit_pc: exit_pc,
+                all_any_no_nl: step_any_no_nl
+            },
+        next_is_split -> peel_optional_1byte_chain(program, body_next, exit_pc, count + 1u64, step_any_no_nl),
+        _ -> OptionalChainResult {
+                ok: false,
+                max_extra: 0u64,
+                exit_pc: 0u64,
+                all_any_no_nl: false
+            }
+    }
+}
+
+data PrefilterScanState [copy] {
+    // Line-start anchoring (^ / \A |rtypes|::at spine entry).
+    line_anchored: bool8;
+    text_anchored_only: bool8;
+    // Fixed-offset tracking before any '+' self-loop or variable-width UTF-8 op.
+    fixed_valid: bool8;
+    fixed_pos: u64;
+    // Bounded byte-position interval tracking across optional 1-byte chains (for BoundedWindow).
+    bounded_valid: bool8;
+    min_pos: u64;
+    max_pos: u64;
+    // Fixed-gap concrete ASCII byte anchors (up to 8).
+    anchor_count: u64;
+    anchor_offsets: [u8; 8];
+    anchor_bytes: [u8; 8];
+    anchor_folds: [u8; 8];
+    // Leading line-anchored literal prefix (up to 8 bytes |rtypes|::at offsets 0..7).
+    line_lit_open: bool8;
+    line_lit_count: u64;
+    line_lit_bytes: [u8; 8];
+    line_lit_folds: [u8; 8];
+    line_lit_extra: bool8;
+    // Leading line-anchored selective ASCII class |rtypes|::at offset 0.
+    line_cls_valid: bool8;
+    line_cls_bits0: u64;
+    line_cls_bits1: u64;
+    line_cls_extra: bool8;
+    // First selective ASCII class |rtypes|::at a fixed offset (for LiteralClassPair / SparseAnchor extra check).
+    first_cls_valid: bool8;
+    first_cls_offset: u64;
+    first_cls_bits0: u64;
+    first_cls_bits1: u64;
+    // Best selective ASCII class run across the spine (for ShuftiRun).
+    shufti_best_valid: bool8;
+    shufti_best_len: u64;
+    shufti_best_bits0: u64;
+    shufti_best_bits1: u64;
+    shufti_cur_valid: bool8;
+    shufti_cur_len: u64;
+    shufti_cur_bits0: u64;
+    shufti_cur_bits1: u64;
+    shufti_seen_other: bool8;
+    shufti_seen_first: bool8;
+    shufti_seen_second: bool8;
+    // Adjacent distinct ASCII class pair tracking (for ClassPair).
+    cp_prev_valid: bool8;
+    cp_prev_bits0: u64;
+    cp_prev_bits1: u64;
+    cp_prev_len: u64;
+    cp_prev_selective: bool8;
+    cp_cur_valid: bool8;
+    cp_cur_bits0: u64;
+    cp_cur_bits1: u64;
+    cp_cur_len: u64;
+    cp_cur_selective: bool8;
+    cp_best_valid: bool8;
+    cp_best_b0_1: u64;
+    cp_best_b1_1: u64;
+    cp_best_run1: u64;
+    cp_best_b0_2: u64;
+    cp_best_b1_2: u64;
+    cp_best_run2: u64;
+    cp_seen_other: bool8;
+    cp_pair_count: u64;
+    // Bounded-window literal pair tracking (lit1 + bounded 1-byte gap + lit2).
+    bw_lit1_open: bool8;
+    bw_lit1_count: u64;
+    bw_lit1_bytes: [u8; 8];
+    bw_lit1_folds: [u8; 8];
+    bw_lit2_valid: bool8;
+    bw_lit2_byte: u8;
+    bw_lit2_fold: bool8;
+    bw_lit2_min_pos: u64;
+    bw_lit2_max_pos: u64;
+    bw_lit2_score: u64;
+    bw_gap_pure_any_no_nl: bool8;
+    bw_lit2_open: bool8;
+    bw_lit2_extra: bool8;
+    bw_lit2_count: u64;
+    bw_lit2_bytes_packed: u64;
+    bw_lit2_folds_packed: u64;
+    bw_lit2_best_off: u64;
+    // Trailing end-of-line literal tracking (for LineEndLit).
+    end_lit_count: u64;
+    end_lit_bytes: [u8; 8];
+    end_lit_folds: [u8; 8];
+    end_lit_seen_before: bool8;
+    end_lit_confirmed: bool8;
+    end_lit_text_only: bool8;
+    // Mandatory non-ASCII byte (>= 0x80) tracking.
+    has_non_ascii: bool8;
+    non_ascii_pure_exact: bool8;
+    non_ascii_seen_other: bool8;
+    non_ascii_seen_op: bool8;
+    reached_match: bool8;
+}
+
+machine commit_shufti_run(
+    state: @mutable PrefilterScanState
+)
+    reaches none
+{
+    match state.shufti_cur_valid && state.shufti_cur_len >= 2u64 {
+        true -> {
+            let cur_pop: u64 = popcount_u64(state.shufti_cur_bits0) +% popcount_u64(state.shufti_cur_bits1);
+            let best_pop: u64 = popcount_u64(state.shufti_best_bits0) +% popcount_u64(state.shufti_best_bits1);
+            let better: bool8 = !state.shufti_best_valid || state.shufti_cur_len > state.shufti_best_len || (state.shufti_cur_len == state.shufti_best_len
+                && cur_pop < best_pop);
+            match better {
+                true -> {
+                    state.shufti_best_valid = true;
+                    state.shufti_best_len = state.shufti_cur_len;
+                    state.shufti_best_bits0 = state.shufti_cur_bits0;
+                    state.shufti_best_bits1 = state.shufti_cur_bits1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    state.shufti_cur_valid = false;
+    state.shufti_cur_len = 0u64;
+    state.shufti_cur_bits0 = 0u64;
+    state.shufti_cur_bits1 = 0u64;
+}
+
+machine commit_class_pair(
+    state: @mutable PrefilterScanState
+)
+    reaches none
+{
+    let total_len: u64 = state.cp_prev_len +| state.cp_cur_len;
+    let valid_pair: bool8 = state.cp_prev_valid && state.cp_cur_valid && (state.cp_prev_selective || state.cp_cur_selective) && total_len >= 2u64
+        && total_len <= 64u64 && (state.cp_prev_bits0 != state.cp_cur_bits0 || state.cp_prev_bits1 != state.cp_cur_bits1);
+    match valid_pair {
+        true -> {
+            let best_total: u64 = state.cp_best_run1 +| state.cp_best_run2;
+            match !state.cp_best_valid || total_len > best_total {
+                true -> {
+                    state.cp_best_valid = true;
+                    state.cp_best_b0_1 = state.cp_prev_bits0;
+                    state.cp_best_b1_1 = state.cp_prev_bits1;
+                    state.cp_best_run1 = state.cp_prev_len;
+                    state.cp_best_b0_2 = state.cp_cur_bits0;
+                    state.cp_best_b1_2 = state.cp_cur_bits1;
+                    state.cp_best_run2 = state.cp_cur_len;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine break_class_pair(
+    state: @mutable PrefilterScanState
+)
+    reaches none
+{
+    commit_class_pair(state);
+    state.cp_prev_valid = false;
+    state.cp_prev_len = 0u64;
+    state.cp_cur_valid = false;
+    state.cp_cur_len = 0u64;
+    state.cp_seen_other = true;
+}
+
+machine pick_rarest_lit1_offset(
+    bytes: @[u8; 8],
+    folds: @[u8; 8],
+    count: u64,
+    index: u64,
+    best_index: u64,
+    best_score: u64
+) -> u64
+    requires count <= 8u64 && index <= count && best_index < 8u64
+    ensures result < 8u64
+    reaches none
+    terminates by count - index
+{
+    let score: u64 = match index < count {
+        true -> byte_rarity_score(bytes[index], folds[index] != 0u8),
+        false -> best_score
+    };
+    transition {
+        index == count -> best_index,
+        score < best_score -> pick_rarest_lit1_offset(bytes, folds, count, index + 1u64, index, score),
+        _ -> pick_rarest_lit1_offset(bytes, folds, count, index + 1u64, best_index, best_score)
+    }
+}
+
+machine finalize_prefilter_hint(
+    state: @PrefilterScanState,
+    whole_word: bool8,
+    whole_line: bool8
+) -> |rtypes|::PrefilterHint
+    reaches none
+{
+    let allow_exact: bool8 = !whole_word && !whole_line && state.reached_match;
+    let sparse_has_gap: bool8 = match state.anchor_count >= 2u64 && state.anchor_count <= 8u64 {
+        true -> {
+            let first_off: u64 = state.anchor_offsets[0u64] as u64;
+            let last_off: u64 = state.anchor_offsets[state.anchor_count - 1u64] as u64;
+            last_off >= first_off && (last_off - first_off) + 1u64 > state.anchor_count
+        },
+        false -> false
+    };
+    let lit_cls_valid: bool8 = state.anchor_count >= 1u64 && state.first_cls_valid && (state.anchor_offsets[0u64] as u64) != state.first_cls_offset
+        && state.fixed_pos >= 2u64;
+    let line_end_valid: bool8 = !state.line_anchored && state.end_lit_confirmed && state.reached_match && state.end_lit_count >= 1u64 && state.end_lit_count <= 8u64;
+    let bw_valid: bool8 = !state.line_anchored && state.bw_lit1_count >= 1u64 && state.bw_lit1_count <= 8u64 && state.bw_lit2_valid && state.bw_lit2_max_pos > state.bw_lit2_min_pos
+        && state.bw_lit2_max_pos <= 63u64 && state.bw_lit2_min_pos >= state.bw_lit1_count;
+    let cp_exact: bool8 = allow_exact && state.cp_best_valid && !state.cp_seen_other && state.cp_pair_count == 1u64;
+    let prefer_cp: bool8 = state.cp_best_valid && (cp_exact || !state.shufti_best_valid || state.shufti_best_len < 4u64);
+    let result: |rtypes|::PrefilterHint = match {
+        state.has_non_ascii ->
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::NonAscii,
+                is_exact_line: allow_exact && state.non_ascii_pure_exact && !state.non_ascii_seen_other,
+                text_anchored_only: false,
+                min_run: 1u64,
+                class_mask: |rtypes|::empty_class_mask_hint(),
+                class_pair: |rtypes|::empty_class_pair_hint(),
+                lit_class: |rtypes|::empty_lit_class_hint(),
+                anchors: |rtypes|::empty_anchor_hint(),
+                bounded_window: |rtypes|::empty_bounded_window_hint()
+            },
+        state.line_anchored && state.line_lit_count >= 1u64 ->
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::LineAnchoredLit,
+                is_exact_line: allow_exact && !state.line_lit_extra && !state.text_anchored_only,
+                text_anchored_only: state.text_anchored_only,
+                min_run: state.line_lit_count,
+                class_mask: |rtypes|::empty_class_mask_hint(),
+                class_pair: |rtypes|::empty_class_pair_hint(),
+                lit_class: |rtypes|::empty_lit_class_hint(),
+                anchors: |rtypes|::AnchorHint {
+                    count: state.line_lit_count,
+                    offsets: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+                    bytes: state.line_lit_bytes,
+                    folds: state.line_lit_folds,
+                    class_offset: 0xFFFF_FFFF_FFFF_FFFFu64,
+                    has_class_check: false
+                },
+                bounded_window: |rtypes|::empty_bounded_window_hint()
+            },
+        line_end_valid ->
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::LineEndLit,
+                is_exact_line: allow_exact && !state.end_lit_seen_before && !state.end_lit_text_only,
+                text_anchored_only: state.end_lit_text_only,
+                min_run: state.end_lit_count,
+                class_mask: |rtypes|::empty_class_mask_hint(),
+                class_pair: |rtypes|::empty_class_pair_hint(),
+                lit_class: |rtypes|::empty_lit_class_hint(),
+                anchors: |rtypes|::AnchorHint {
+                    count: state.end_lit_count,
+                    offsets: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+                    bytes: state.end_lit_bytes,
+                    folds: state.end_lit_folds,
+                    class_offset: 0xFFFF_FFFF_FFFF_FFFFu64,
+                    has_class_check: false
+                },
+                bounded_window: |rtypes|::empty_bounded_window_hint()
+            },
+        sparse_has_gap && state.fixed_pos >= 2u64 ->
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::SparseAnchors,
+                is_exact_line: false,
+                text_anchored_only: false,
+                min_run: state.fixed_pos,
+                class_mask: |rtypes|::ClassMaskHint {
+                    bits0: match state.first_cls_valid {
+                        true -> state.first_cls_bits0,
+                        false -> 0u64
+                    },
+                    bits1: match state.first_cls_valid {
+                        true -> state.first_cls_bits1,
+                        false -> 0u64
+                    }
+                },
+                class_pair: |rtypes|::empty_class_pair_hint(),
+                lit_class: |rtypes|::empty_lit_class_hint(),
+                anchors: |rtypes|::AnchorHint {
+                    count: state.anchor_count,
+                    offsets: state.anchor_offsets,
+                    bytes: state.anchor_bytes,
+                    folds: state.anchor_folds,
+                    class_offset: match state.first_cls_valid {
+                        true -> state.first_cls_offset,
+                        false -> 0xFFFF_FFFF_FFFF_FFFFu64
+                    },
+                    has_class_check: state.first_cls_valid
+                },
+                bounded_window: |rtypes|::empty_bounded_window_hint()
+            },
+        bw_valid -> {
+            let best_lit1_off: u64 = pick_rarest_lit1_offset(@state.bw_lit1_bytes, @state.bw_lit1_folds, state.bw_lit1_count, 0u64, 0u64, 1000u64);
+            let lit2_start_min: u64 = state.bw_lit2_min_pos -| state.bw_lit2_best_off;
+            let lit2_start_max: u64 = state.bw_lit2_max_pos -| state.bw_lit2_best_off;
+            let bw_has_lit2_run: bool8 = state.bw_lit2_count >= 1u64 && state.bw_lit2_count <= 8u64 && state.bw_lit2_best_off < state.bw_lit2_count
+                && lit2_start_min >= state.bw_lit1_count && lit2_start_max +| state.bw_lit2_count <= 64u64;
+            let bw_exact: bool8 = allow_exact && !state.line_anchored && state.bw_gap_pure_any_no_nl && !state.bw_lit2_extra && bw_has_lit2_run;
+            let bw_min_run: u64 = match bw_has_lit2_run {
+                true -> lit2_start_min +| state.bw_lit2_count,
+                false -> state.bw_lit2_min_pos + 1u64
+            };
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::BoundedWindow,
+                is_exact_line: bw_exact,
+                text_anchored_only: false,
+                min_run: bw_min_run,
+                class_mask: |rtypes|::empty_class_mask_hint(),
+                class_pair: |rtypes|::empty_class_pair_hint(),
+                lit_class: |rtypes|::empty_lit_class_hint(),
+                anchors: |rtypes|::AnchorHint {
+                    count: state.bw_lit1_count,
+                    offsets: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+                    bytes: state.bw_lit1_bytes,
+                    folds: state.bw_lit1_folds,
+                    class_offset: 0xFFFF_FFFF_FFFF_FFFFu64,
+                    has_class_check: false
+                },
+                bounded_window: |rtypes|::BoundedWindowHint {
+                    lit1_byte: state.bw_lit1_bytes[best_lit1_off],
+                    lit1_fold: state.bw_lit1_folds[best_lit1_off] != 0u8,
+                    lit1_offset: best_lit1_off,
+                    lit2_byte: state.bw_lit2_byte,
+                    lit2_fold: state.bw_lit2_fold,
+                    lit2_count: match bw_has_lit2_run {
+                        true -> state.bw_lit2_count,
+                        false -> 1u64
+                    },
+                    lit2_best_offset: match bw_has_lit2_run {
+                        true -> state.bw_lit2_best_off,
+                        false -> 0u64
+                    },
+                    lit2_bytes_packed: match bw_has_lit2_run {
+                        true -> state.bw_lit2_bytes_packed,
+                        false -> 0u64
+                    },
+                    lit2_folds_packed: match bw_has_lit2_run {
+                        true -> state.bw_lit2_folds_packed,
+                        false -> 0u64
+                    },
+                    min_gap: state.bw_lit2_min_pos,
+                    max_gap: state.bw_lit2_max_pos,
+                    no_newline_gap: state.bw_gap_pure_any_no_nl && bw_has_lit2_run
+                }
+            }
+        },
+        lit_cls_valid && (!state.shufti_best_valid || state.shufti_best_len <= 3u64) ->
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::LiteralClassPair,
+                is_exact_line: false,
+                text_anchored_only: false,
+                min_run: state.fixed_pos,
+                class_mask: |rtypes|::ClassMaskHint { bits0: state.first_cls_bits0, bits1: state.first_cls_bits1 },
+                class_pair: |rtypes|::empty_class_pair_hint(),
+                lit_class: |rtypes|::LiteralClassHint {
+                    lit_byte: state.anchor_bytes[0u64],
+                    lit_fold: state.anchor_folds[0u64] != 0u8,
+                    lit_offset: state.anchor_offsets[0u64] as u64,
+                    class_offset: state.first_cls_offset
+                },
+                anchors: |rtypes|::AnchorHint {
+                    count: state.anchor_count,
+                    offsets: state.anchor_offsets,
+                    bytes: state.anchor_bytes,
+                    folds: state.anchor_folds,
+                    class_offset: 0xFFFF_FFFF_FFFF_FFFFu64,
+                    has_class_check: false
+                },
+                bounded_window: |rtypes|::empty_bounded_window_hint()
+            },
+        prefer_cp ->
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::ClassPair,
+                is_exact_line: cp_exact,
+                text_anchored_only: false,
+                min_run: state.cp_best_run1 +| state.cp_best_run2,
+                class_mask: |rtypes|::empty_class_mask_hint(),
+                class_pair: |rtypes|::ClassPairHint {
+                    class1_bits0: state.cp_best_b0_1,
+                    class1_bits1: state.cp_best_b1_1,
+                    class2_bits0: state.cp_best_b0_2,
+                    class2_bits1: state.cp_best_b1_2,
+                    run1: state.cp_best_run1,
+                    run2: state.cp_best_run2
+                },
+                lit_class: |rtypes|::empty_lit_class_hint(),
+                anchors: |rtypes|::empty_anchor_hint(),
+                bounded_window: |rtypes|::empty_bounded_window_hint()
+            },
+        state.shufti_best_valid && state.shufti_best_len >= 2u64 ->
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::ShuftiRun,
+                is_exact_line: allow_exact && !state.shufti_seen_other && !state.shufti_seen_second,
+                text_anchored_only: false,
+                min_run: state.shufti_best_len,
+                class_mask: |rtypes|::ClassMaskHint {
+                    bits0: state.shufti_best_bits0,
+                    bits1: state.shufti_best_bits1
+                },
+                class_pair: |rtypes|::empty_class_pair_hint(),
+                lit_class: |rtypes|::empty_lit_class_hint(),
+                anchors: |rtypes|::empty_anchor_hint(),
+                bounded_window: |rtypes|::empty_bounded_window_hint()
+            },
+        state.line_anchored && state.line_cls_valid ->
+            |rtypes|::PrefilterHint {
+                kind: |rtypes|::PrefilterKind::LineAnchoredClass,
+                is_exact_line: allow_exact && !state.line_cls_extra && !state.text_anchored_only,
+                text_anchored_only: state.text_anchored_only,
+                min_run: 1u64,
+                class_mask: |rtypes|::ClassMaskHint { bits0: state.line_cls_bits0, bits1: state.line_cls_bits1 },
+                class_pair: |rtypes|::empty_class_pair_hint(),
+                lit_class: |rtypes|::empty_lit_class_hint(),
+                anchors: |rtypes|::empty_anchor_hint(),
+                bounded_window: |rtypes|::empty_bounded_window_hint()
+            },
+        _ -> |rtypes|::empty_prefilter_hint()
+    };
+    result
+}
+
+public machine extract_prefilter_hint(
+    program: @|rtypes|::RegexProgram,
+    whole_word: bool8,
+    whole_line: bool8
+) -> |rtypes|::PrefilterHint
+    reaches none
+{
+    mutable state: PrefilterScanState = PrefilterScanState {
+        line_anchored: false,
+        text_anchored_only: false,
+        fixed_valid: true,
+        fixed_pos: 0u64,
+        bounded_valid: true,
+        min_pos: 0u64,
+        max_pos: 0u64,
+        anchor_count: 0u64,
+        anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        line_lit_open: true,
+        line_lit_count: 0u64,
+        line_lit_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        line_lit_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        line_lit_extra: false,
+        line_cls_valid: false,
+        line_cls_bits0: 0u64,
+        line_cls_bits1: 0u64,
+        line_cls_extra: false,
+        first_cls_valid: false,
+        first_cls_offset: 0u64,
+        first_cls_bits0: 0u64,
+        first_cls_bits1: 0u64,
+        shufti_best_valid: false,
+        shufti_best_len: 0u64,
+        shufti_best_bits0: 0u64,
+        shufti_best_bits1: 0u64,
+        shufti_cur_valid: false,
+        shufti_cur_len: 0u64,
+        shufti_cur_bits0: 0u64,
+        shufti_cur_bits1: 0u64,
+        shufti_seen_other: false,
+        shufti_seen_first: false,
+        shufti_seen_second: false,
+        cp_prev_valid: false,
+        cp_prev_bits0: 0u64,
+        cp_prev_bits1: 0u64,
+        cp_prev_len: 0u64,
+        cp_prev_selective: false,
+        cp_cur_valid: false,
+        cp_cur_bits0: 0u64,
+        cp_cur_bits1: 0u64,
+        cp_cur_len: 0u64,
+        cp_cur_selective: false,
+        cp_best_valid: false,
+        cp_best_b0_1: 0u64,
+        cp_best_b1_1: 0u64,
+        cp_best_run1: 0u64,
+        cp_best_b0_2: 0u64,
+        cp_best_b1_2: 0u64,
+        cp_best_run2: 0u64,
+        cp_seen_other: false,
+        cp_pair_count: 0u64,
+        bw_lit1_open: true,
+        bw_lit1_count: 0u64,
+        bw_lit1_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        bw_lit1_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        bw_lit2_valid: false,
+        bw_lit2_byte: 0u8,
+        bw_lit2_fold: false,
+        bw_lit2_min_pos: 0u64,
+        bw_lit2_max_pos: 0u64,
+        bw_lit2_score: 1000u64,
+        bw_gap_pure_any_no_nl: true,
+        bw_lit2_open: false,
+        bw_lit2_extra: false,
+        bw_lit2_count: 0u64,
+        bw_lit2_bytes_packed: 0u64,
+        bw_lit2_folds_packed: 0u64,
+        bw_lit2_best_off: 0u64,
+        end_lit_count: 0u64,
+        end_lit_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        end_lit_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        end_lit_seen_before: false,
+        end_lit_confirmed: false,
+        end_lit_text_only: false,
+        has_non_ascii: false,
+        non_ascii_pure_exact: false,
+        non_ascii_seen_other: false,
+        non_ascii_seen_op: false,
+        reached_match: false
+    };
+    walk_prefilter_spine(program, program.entry, 0u64, @mutable state);
+    commit_shufti_run(@mutable state);
+    commit_class_pair(@mutable state);
+    finalize_prefilter_hint(@state, whole_word, whole_line)
+
+    machine walk_prefilter_spine(
+        program: @|rtypes|::RegexProgram,
+        pc: u64,
+        steps: u64,
+        state: @mutable PrefilterScanState
+    )
+        requires steps <= 512u64
+        reaches none
+        terminates by 512u64 - steps
+    {
+        let in_bounds: bool8 = steps < 512u64 && pc < program.count && pc < 512u64;
+        let inst: |rtypes|::Instruction = match in_bounds {
+            true -> program.code[pc],
+            false -> |rtypes|::Instruction {
+                    op: |rtypes|::Op::Split,
+                    byte: 0u8,
+                    codepoint: 0u32,
+                    next: 512u64,
+                    branch: 512u64,
+                    lazy: false
+                }
+        };
+        let next_pc_raw: u64 = inst.next;
+        let has_self_loop: bool8 = in_bounds && next_pc_raw < program.count && next_pc_raw < 512u64 && (program.code[next_pc_raw].op in |rtypes|::Op::Split)
+            && program.code[next_pc_raw].branch == pc;
+        let next_pc: u64 = match has_self_loop {
+            true -> program.code[next_pc_raw].next,
+            false -> next_pc_raw
+        };
+        mutable should_continue: bool8 = false;
+        mutable follow_pc: u64 = next_pc;
+        match {
+            !in_bounds -> {},
+            inst.op in |rtypes|::Op::Match -> {
+                state.reached_match = true;
+            },
+            inst.op in |rtypes|::Op::Split -> {
+                let opt_chain: OptionalChainResult = peel_optional_1byte_chain(program, pc, inst.next, 0u64, true);
+                match opt_chain.ok && state.bounded_valid && state.max_pos +| opt_chain.max_extra <= 63u64 {
+                    true -> {
+                        state.fixed_valid = false;
+                        state.max_pos = state.max_pos +| opt_chain.max_extra;
+                        state.line_lit_open = false;
+                        state.line_lit_extra = true;
+                        state.line_cls_extra = true;
+                        state.bw_lit1_open = false;
+                        match state.bw_lit2_valid || state.bw_lit1_count == 0u64 || !opt_chain.all_any_no_nl {
+                            true -> {
+                                state.bw_lit2_open = false;
+                                state.bw_gap_pure_any_no_nl = false;
+                                match state.bw_lit2_valid {
+                                    true -> {
+                                        state.bw_lit2_extra = true;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        commit_shufti_run(state);
+                        state.shufti_seen_other = true;
+                        break_class_pair(state);
+                        state.non_ascii_seen_other = true;
+                        state.non_ascii_seen_op = true;
+                        state.end_lit_count = 0u64;
+                        state.end_lit_seen_before = true;
+                        state.end_lit_confirmed = false;
+                        should_continue = true;
+                        follow_pc = opt_chain.exit_pc;
+                    },
+                    false -> {}
+                };
+            },
+            inst.op in |rtypes|::Op::Jump -> {
+                should_continue = true;
+                follow_pc = inst.next;
+            },
+            (inst.op in |rtypes|::Op::AssertLineStart) || (inst.op in |rtypes|::Op::AssertTextStart) -> {
+                match state.fixed_valid && state.fixed_pos == 0u64 && !state.shufti_seen_first && !state.non_ascii_seen_op {
+                    true -> {
+                        state.line_anchored = true;
+                        match inst.op in |rtypes|::Op::AssertTextStart {
+                            true -> {
+                                state.text_anchored_only = true;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {
+                        state.line_lit_open = false;
+                        state.line_lit_extra = true;
+                        state.line_cls_extra = true;
+                    }
+                };
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                break_class_pair(state);
+                state.non_ascii_seen_other = true;
+                state.end_lit_count = 0u64;
+                state.end_lit_seen_before = true;
+                state.end_lit_confirmed = false;
+                should_continue = true;
+                follow_pc = inst.next;
+            },
+            (inst.op in |rtypes|::Op::AssertLineEnd) || (inst.op in |rtypes|::Op::AssertTextEnd) -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.line_cls_extra = true;
+                state.bw_lit1_open = false;
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                break_class_pair(state);
+                state.non_ascii_seen_other = true;
+                match !state.line_anchored && state.end_lit_count >= 1u64 {
+                    true -> {
+                        state.end_lit_confirmed = true;
+                        state.end_lit_text_only = inst.op in |rtypes|::Op::AssertTextEnd;
+                    },
+                    false -> {
+                        state.end_lit_confirmed = false;
+                    }
+                };
+                should_continue = true;
+                follow_pc = inst.next;
+            },
+            |rtypes|::is_assertion_op(inst.op) -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.line_cls_extra = true;
+                match state.bw_lit1_count > 0u64 {
+                    true -> {
+                        state.bw_lit1_open = false;
+                    },
+                    false -> {}
+                };
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                break_class_pair(state);
+                state.non_ascii_seen_other = true;
+                state.end_lit_count = 0u64;
+                state.end_lit_seen_before = true;
+                state.end_lit_confirmed = false;
+                should_continue = true;
+                follow_pc = inst.next;
+            },
+            (inst.op in |rtypes|::Op::Byte) || (inst.op in |rtypes|::Op::ByteInsensitive) -> {
+                let is_fold: bool8 = inst.op in |rtypes|::Op::ByteInsensitive;
+                let raw_byte: u8 = inst.byte;
+                let is_ascii_letter: bool8 = (raw_byte >= 65u8 && raw_byte <= 90u8) || (raw_byte >= 97u8 && raw_byte <= 122u8);
+                let canon_byte: u8 = match is_fold && is_ascii_letter {
+                    true -> raw_byte | 32u8,
+                    false -> raw_byte
+                };
+                let canon_fold: u8 = match is_fold && is_ascii_letter {
+                    true -> 1u8,
+                    false -> 0u8
+                };
+                match raw_byte >= 128u8 {
+                    true -> {
+                        state.has_non_ascii = true;
+                        state.non_ascii_seen_other = true;
+                        state.non_ascii_seen_op = true;
+                    },
+                    false -> {
+                        state.non_ascii_seen_other = true;
+                        state.non_ascii_seen_op = true;
+                    }
+                };
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                break_class_pair(state);
+                match state.line_cls_valid {
+                    true -> {
+                        state.line_cls_extra = true;
+                    },
+                    false -> {}
+                };
+                let usable_ascii: bool8 = raw_byte < 128u8 && raw_byte != 10u8 && raw_byte != 0u8;
+                match state.line_anchored && state.line_lit_open && usable_ascii && !has_self_loop && state.line_lit_count < 8u64 {
+                    true -> {
+                        state.line_lit_bytes[state.line_lit_count] = canon_byte;
+                        state.line_lit_folds[state.line_lit_count] = canon_fold;
+                        state.line_lit_count = state.line_lit_count + 1u64;
+                    },
+                    false -> {
+                        state.line_lit_open = false;
+                        state.line_lit_extra = true;
+                    }
+                };
+                match state.fixed_valid && usable_ascii && state.fixed_pos < 64u64 && state.anchor_count < 8u64 {
+                    true -> {
+                        state.anchor_offsets[state.anchor_count] = state.fixed_pos as u8;
+                        state.anchor_bytes[state.anchor_count] = canon_byte;
+                        state.anchor_folds[state.anchor_count] = canon_fold;
+                        state.anchor_count = state.anchor_count + 1u64;
+                    },
+                    false -> {}
+                };
+                // BoundedWindow lit1 (|rtypes|::at fixed_pos == bw_lit1_count) or lit2 (after variable bounded gap).
+                let bw_usable_exact_byte: bool8 = usable_ascii && raw_byte != 13u8;
+                match {
+                    state.bw_lit1_open && state.fixed_valid && state.fixed_pos == state.bw_lit1_count && usable_ascii && !has_self_loop && state.bw_lit1_count < 8u64 -> {
+                        state.bw_lit1_bytes[state.bw_lit1_count] = canon_byte;
+                        state.bw_lit1_folds[state.bw_lit1_count] = canon_fold;
+                        state.bw_lit1_count = state.bw_lit1_count + 1u64;
+                        match !bw_usable_exact_byte {
+                            true -> {
+                                state.bw_gap_pure_any_no_nl = false;
+                            },
+                            false -> {}
+                        };
+                    },
+                    state.bounded_valid && !state.bw_lit1_open && state.bw_lit1_count >= 1u64 && state.max_pos > state.min_pos && state.max_pos <= 63u64 && usable_ascii -> {
+                        let cand_score: u64 = byte_rarity_score(canon_byte, canon_fold != 0u8);
+                        match {
+                            !state.bw_lit2_valid -> {
+                                state.bw_lit2_valid = true;
+                                state.bw_lit2_open = !has_self_loop;
+                                state.bw_lit2_count = 1u64;
+                                state.bw_lit2_bytes_packed = canon_byte as u64;
+                                state.bw_lit2_folds_packed = canon_fold as u64;
+                                state.bw_lit2_best_off = 0u64;
+                                state.bw_lit2_byte = canon_byte;
+                                state.bw_lit2_fold = canon_fold != 0u8;
+                                state.bw_lit2_min_pos = state.min_pos;
+                                state.bw_lit2_max_pos = state.max_pos;
+                                state.bw_lit2_score = cand_score;
+                                match !bw_usable_exact_byte || has_self_loop {
+                                    true -> {
+                                        state.bw_lit2_extra = true;
+                                        state.bw_gap_pure_any_no_nl = false;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            state.bw_lit2_open && !has_self_loop && state.bw_lit2_count < 8u64 -> {
+                                let pos_in_lit2: u64 = state.bw_lit2_count;
+                                let shift_bits: u64 = pos_in_lit2 * 8u64;
+                                state.bw_lit2_bytes_packed = state.bw_lit2_bytes_packed | ((canon_byte as u64) << shift_bits);
+                                state.bw_lit2_folds_packed = state.bw_lit2_folds_packed | ((canon_fold as u64) << shift_bits);
+                                state.bw_lit2_count = pos_in_lit2 + 1u64;
+                                match !bw_usable_exact_byte {
+                                    true -> {
+                                        state.bw_lit2_extra = true;
+                                        state.bw_gap_pure_any_no_nl = false;
+                                    },
+                                    false -> {}
+                                };
+                                match cand_score < state.bw_lit2_score {
+                                    true -> {
+                                        state.bw_lit2_byte = canon_byte;
+                                        state.bw_lit2_fold = canon_fold != 0u8;
+                                        state.bw_lit2_min_pos = state.min_pos;
+                                        state.bw_lit2_max_pos = state.max_pos;
+                                        state.bw_lit2_score = cand_score;
+                                        state.bw_lit2_best_off = pos_in_lit2;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            _ -> {
+                                state.bw_lit2_open = false;
+                                state.bw_lit2_extra = true;
+                                state.bw_gap_pure_any_no_nl = false;
+                                match state.bw_lit2_count <= 1u64 && cand_score < state.bw_lit2_score {
+                                    true -> {
+                                        state.bw_lit2_count = 1u64;
+                                        state.bw_lit2_bytes_packed = canon_byte as u64;
+                                        state.bw_lit2_folds_packed = canon_fold as u64;
+                                        state.bw_lit2_best_off = 0u64;
+                                        state.bw_lit2_byte = canon_byte;
+                                        state.bw_lit2_fold = canon_fold != 0u8;
+                                        state.bw_lit2_min_pos = state.min_pos;
+                                        state.bw_lit2_max_pos = state.max_pos;
+                                        state.bw_lit2_score = cand_score;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    },
+                    _ -> {
+                        state.bw_lit1_open = false;
+                        state.bw_lit2_open = false;
+                        state.bw_lit2_extra = true;
+                        state.bw_gap_pure_any_no_nl = false;
+                    }
+                };
+                // Trailing end-of-line literal window (up to 8 bytes).
+                match {
+                    state.end_lit_confirmed -> {
+                        state.end_lit_confirmed = false;
+                        state.end_lit_count = 0u64;
+                        state.end_lit_seen_before = true;
+                    },
+                    usable_ascii && !has_self_loop ->
+                        match state.end_lit_count < 8u64 {
+                            true -> {
+                                state.end_lit_bytes[state.end_lit_count] = canon_byte;
+                                state.end_lit_folds[state.end_lit_count] = canon_fold;
+                                state.end_lit_count = state.end_lit_count + 1u64;
+                            },
+                            false -> {
+                                state.end_lit_bytes[0u64] = state.end_lit_bytes[1u64];
+                                state.end_lit_bytes[1u64] = state.end_lit_bytes[2u64];
+                                state.end_lit_bytes[2u64] = state.end_lit_bytes[3u64];
+                                state.end_lit_bytes[3u64] = state.end_lit_bytes[4u64];
+                                state.end_lit_bytes[4u64] = state.end_lit_bytes[5u64];
+                                state.end_lit_bytes[5u64] = state.end_lit_bytes[6u64];
+                                state.end_lit_bytes[6u64] = state.end_lit_bytes[7u64];
+                                state.end_lit_bytes[7u64] = canon_byte;
+                                state.end_lit_folds[0u64] = state.end_lit_folds[1u64];
+                                state.end_lit_folds[1u64] = state.end_lit_folds[2u64];
+                                state.end_lit_folds[2u64] = state.end_lit_folds[3u64];
+                                state.end_lit_folds[3u64] = state.end_lit_folds[4u64];
+                                state.end_lit_folds[4u64] = state.end_lit_folds[5u64];
+                                state.end_lit_folds[5u64] = state.end_lit_folds[6u64];
+                                state.end_lit_folds[6u64] = state.end_lit_folds[7u64];
+                                state.end_lit_folds[7u64] = canon_fold;
+                                state.end_lit_seen_before = true;
+                            }
+                        },
+                    _ -> {
+                        state.end_lit_count = 0u64;
+                        state.end_lit_seen_before = true;
+                    }
+                };
+                match state.fixed_valid {
+                    true -> {
+                        state.fixed_pos = state.fixed_pos +| 1u64;
+                    },
+                    false -> {}
+                };
+                match state.bounded_valid {
+                    true -> {
+                        state.min_pos = state.min_pos +| 1u64;
+                        state.max_pos = state.max_pos +| 1u64;
+                        match state.max_pos > 63u64 {
+                            true -> {
+                                state.bounded_valid = false;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match has_self_loop {
+                    true -> {
+                        state.fixed_valid = false;
+                        state.bounded_valid = false;
+                        state.line_lit_open = false;
+                        state.line_lit_extra = true;
+                        state.bw_lit1_open = false;
+                        state.bw_lit2_open = false;
+                        state.bw_lit2_extra = true;
+                        state.bw_gap_pure_any_no_nl = false;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            },
+            (inst.op in |rtypes|::Op::Class) && (inst.byte as u64) < program.class_count && (inst.byte as u64) < 32u64 -> {
+                let cls: |rtypes|::ByteClass = program.classes[inst.byte as u64];
+                let b0: u64 = cls.bits[0u64];
+                let b1: u64 = cls.bits[1u64];
+                let b2: u64 = cls.bits[2u64];
+                let b3: u64 = cls.bits[3u64];
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.bw_lit1_open = false;
+                state.bw_lit2_open = false;
+                state.bw_gap_pure_any_no_nl = false;
+                match state.bw_lit2_valid {
+                    true -> {
+                        state.bw_lit2_extra = true;
+                    },
+                    false -> {}
+                };
+                state.end_lit_count = 0u64;
+                state.end_lit_seen_before = true;
+                state.end_lit_confirmed = false;
+                let pure_non_ascii_cls: bool8 = b0 == 0u64 && b1 == 0u64 && (b2 != 0u64 || b3 != 0u64);
+                let all_non_ascii_cls: bool8 = b0 == 0u64 && b1 == 0u64 && b2 == 0xffffffffffffffffu64 && b3 == 0xffffffffffffffffu64;
+                match pure_non_ascii_cls {
+                    true -> {
+                        state.has_non_ascii = true;
+                        match all_non_ascii_cls && !state.non_ascii_seen_op && !state.non_ascii_seen_other {
+                            true -> {
+                                state.non_ascii_pure_exact = true;
+                            },
+                            false -> {
+                                state.non_ascii_seen_other = true;
+                            }
+                        };
+                        state.non_ascii_seen_op = true;
+                    },
+                    false -> {
+                        state.non_ascii_seen_other = true;
+                        state.non_ascii_seen_op = true;
+                    }
+                };
+                let selective_ascii: bool8 = is_selective_ascii_class(b0, b1, b2, b3);
+                let usable_pair_cls: bool8 = is_usable_pair_ascii_class(b0, b1, b2, b3);
+                match state.line_anchored && state.fixed_valid && state.fixed_pos == 0u64 && !state.line_cls_valid && selective_ascii {
+                    true -> {
+                        state.line_cls_valid = true;
+                        state.line_cls_bits0 = b0;
+                        state.line_cls_bits1 = b1;
+                    },
+                    false ->
+                        match state.line_cls_valid {
+                            true -> {
+                                state.line_cls_extra = true;
+                            },
+                            false -> {}
+                        }
+                };
+                match state.fixed_valid && !state.first_cls_valid && selective_ascii && state.fixed_pos < 64u64 {
+                    true -> {
+                        state.first_cls_valid = true;
+                        state.first_cls_offset = state.fixed_pos;
+                        state.first_cls_bits0 = b0;
+                        state.first_cls_bits1 = b1;
+                    },
+                    false -> {}
+                };
+                match {
+                    selective_ascii && state.shufti_cur_valid && state.shufti_cur_bits0 == b0 && state.shufti_cur_bits1 == b1 -> {
+                        state.shufti_cur_len = state.shufti_cur_len +| 1u64;
+                        state.shufti_seen_first = true;
+                    },
+                    selective_ascii -> {
+                        commit_shufti_run(state);
+                        state.shufti_cur_valid = true;
+                        state.shufti_cur_len = 1u64;
+                        state.shufti_cur_bits0 = b0;
+                        state.shufti_cur_bits1 = b1;
+                        state.shufti_seen_second = state.shufti_seen_first || state.shufti_seen_second;
+                        state.shufti_seen_first = true;
+                    },
+                    _ -> {
+                        commit_shufti_run(state);
+                        state.shufti_seen_other = true;
+                    }
+                };
+                match {
+                    usable_pair_cls && state.cp_cur_valid && state.cp_cur_bits0 == b0 && state.cp_cur_bits1 == b1 -> {
+                        state.cp_cur_len = state.cp_cur_len +| 1u64;
+                    },
+                    usable_pair_cls -> {
+                        commit_class_pair(state);
+                        match state.cp_cur_valid {
+                            true -> {
+                                state.cp_prev_valid = true;
+                                state.cp_prev_bits0 = state.cp_cur_bits0;
+                                state.cp_prev_bits1 = state.cp_cur_bits1;
+                                state.cp_prev_len = state.cp_cur_len;
+                                state.cp_prev_selective = state.cp_cur_selective;
+                                state.cp_pair_count = state.cp_pair_count +| 1u64;
+                            },
+                            false -> {}
+                        };
+                        state.cp_cur_valid = true;
+                        state.cp_cur_bits0 = b0;
+                        state.cp_cur_bits1 = b1;
+                        state.cp_cur_len = 1u64;
+                        state.cp_cur_selective = selective_ascii;
+                    },
+                    _ -> {
+                        break_class_pair(state);
+                    }
+                };
+                match state.fixed_valid {
+                    true -> {
+                        state.fixed_pos = state.fixed_pos +| 1u64;
+                    },
+                    false -> {}
+                };
+                match state.bounded_valid {
+                    true -> {
+                        state.min_pos = state.min_pos +| 1u64;
+                        state.max_pos = state.max_pos +| 1u64;
+                        match state.max_pos > 63u64 {
+                            true -> {
+                                state.bounded_valid = false;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match has_self_loop {
+                    true -> {
+                        state.fixed_valid = false;
+                        state.bounded_valid = false;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            },
+            (inst.op in |rtypes|::Op::AnyByte) || (inst.op in |rtypes|::Op::AnyByteExceptNewline) -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.bw_lit1_open = false;
+                match state.bw_lit2_valid || state.bw_lit1_count == 0u64 || !(inst.op in |rtypes|::Op::AnyByteExceptNewline) || has_self_loop {
+                    true -> {
+                        state.bw_lit2_open = false;
+                        state.bw_gap_pure_any_no_nl = false;
+                        match state.bw_lit2_valid {
+                            true -> {
+                                state.bw_lit2_extra = true;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                state.end_lit_count = 0u64;
+                state.end_lit_seen_before = true;
+                state.end_lit_confirmed = false;
+                match state.line_cls_valid {
+                    true -> {
+                        state.line_cls_extra = true;
+                    },
+                    false -> {}
+                };
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                break_class_pair(state);
+                state.non_ascii_seen_other = true;
+                state.non_ascii_seen_op = true;
+                match state.fixed_valid {
+                    true -> {
+                        state.fixed_pos = state.fixed_pos +| 1u64;
+                    },
+                    false -> {}
+                };
+                match state.bounded_valid {
+                    true -> {
+                        state.min_pos = state.min_pos +| 1u64;
+                        state.max_pos = state.max_pos +| 1u64;
+                        match state.max_pos > 63u64 {
+                            true -> {
+                                state.bounded_valid = false;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match has_self_loop {
+                    true -> {
+                        state.fixed_valid = false;
+                        state.bounded_valid = false;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            },
+            inst.op in |rtypes|::Op::UnicodeCharFold -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.line_cls_extra = true;
+                state.fixed_valid = false;
+                state.bounded_valid = false;
+                state.bw_lit1_open = false;
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
+                state.end_lit_count = 0u64;
+                state.end_lit_seen_before = true;
+                state.end_lit_confirmed = false;
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                break_class_pair(state);
+                state.non_ascii_seen_other = true;
+                state.non_ascii_seen_op = true;
+                // Only U+017F (long s -> 's') and U+212A (Kelvin -> 'k') |rtypes|::fold to ASCII.
+                match inst.codepoint >= 128u32 && inst.codepoint != 0x017fu32 && inst.codepoint != 0x212au32 {
+                    true -> {
+                        state.has_non_ascii = true;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            },
+            _ -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.line_cls_extra = true;
+                state.fixed_valid = false;
+                state.bounded_valid = false;
+                state.bw_lit1_open = false;
+                state.bw_lit2_open = false;
+                state.bw_lit2_extra = true;
+                state.bw_gap_pure_any_no_nl = false;
+                state.end_lit_count = 0u64;
+                state.end_lit_seen_before = true;
+                state.end_lit_confirmed = false;
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                break_class_pair(state);
+                state.non_ascii_seen_other = true;
+                state.non_ascii_seen_op = true;
+                should_continue = true;
+            }
+        };
+        transition should_continue && steps < 512u64 {
+            true -> walk_prefilter_spine(program, follow_pc, steps + 1u64, state),
+            false -> {}
+        }
+    }
+}
+
+data AnchoredMultiState [copy] {
+    ok: bool8;
+    all_pure: bool8;
+    has_text_anchor: bool8;
+    has_folded: bool8;
+    has_sensitive: bool8;
+    count: u64;
+    used_bytes: u64;
+    bytes: [u8; 4096];
+    starts: [u64; 64];
+    lengths: [u64; 64];
+    stack: [u64; 64];
+    stack_len: u64;
+    visited_splits: [u8; 512];
+}
+
+machine skip_jumps_bounded(
+    program: @|rtypes|::RegexProgram,
+    pc: u64,
+    remaining: u64
+) -> u64
+    requires remaining <= 32u64
+    reaches none
+    terminates by remaining
+{
+    let is_jump: bool8 = remaining > 0u64 && pc < program.count && pc < 512u64 && (program.code[pc].op in |rtypes|::Op::Jump);
+    transition is_jump {
+        true -> skip_jumps_bounded(program, program.code[pc].next, remaining - 1u64),
+        false -> pc
+    }
+}
+
+// Post-compile bytecode extractor for line-anchored multi-literal alternations:
+// handles both ^(a|b|c) (shared leading anchor before a Split tree) and ^a|^b|^c
+// (Split tree where every branch begins with AssertLineStart/AssertTextStart).
+public machine extract_anchored_multi_hint(
+    program: @|rtypes|::RegexProgram,
+    whole_word: bool8,
+    whole_line: bool8
+) -> |rtypes|::MultiLiteralHint
+    reaches none
+{
+    mutable empty: |rtypes|::MultiLiteralHint;
+    let entry_pc: u64 = skip_jumps_bounded(program, program.entry, 32u64);
+    let in_bounds: bool8 = entry_pc < program.count && entry_pc < 512u64;
+    let result_hint: |rtypes|::MultiLiteralHint = match in_bounds {
+        false -> empty,
+        true -> {
+            let entry_inst: |rtypes|::Instruction = program.code[entry_pc];
+            let shared_anchor: bool8 = (entry_inst.op in |rtypes|::Op::AssertLineStart) || (entry_inst.op in |rtypes|::Op::AssertTextStart);
+            let split_root: u64 = match shared_anchor {
+                true -> skip_jumps_bounded(program, entry_inst.next, 32u64),
+                false -> entry_pc
+            };
+            let root_is_split: bool8 = split_root < program.count && split_root < 512u64 && (program.code[split_root].op in |rtypes|::Op::Split);
+            match root_is_split {
+                false -> empty,
+                true -> {
+                    mutable state: AnchoredMultiState;
+                    state.ok = true;
+                    state.all_pure = true;
+                    state.has_text_anchor = shared_anchor && (entry_inst.op in |rtypes|::Op::AssertTextStart);
+                    state.stack[0u64] = split_root;
+                    state.stack_len = 1u64;
+                    walk_anchored_splits(program, @mutable state, !shared_anchor, 192u64);
+                    let is_pure: bool8 = state.all_pure && !state.has_text_anchor && !whole_word && !whole_line && !(state.has_folded && state.has_sensitive);
+                    match state.ok && state.count >= 2u64 && state.count <= 64u64 {
+                        true ->
+                            |rtypes|::MultiLiteralHint {
+                                active: true,
+                                is_pure_multi_literal: is_pure,
+                                line_anchored: true,
+                                case_insensitive: state.has_folded,
+                                pattern_count: state.count,
+                                pattern_bytes: state.bytes,
+                                pattern_starts: state.starts,
+                                pattern_lengths: state.lengths
+                            },
+                        false -> empty
+                    }
+                }
+            }
+        }
+    };
+    result_hint
+
+    machine collect_branch_literal(
+        program: @|rtypes|::RegexProgram,
+        pc: u64,
+        state: @mutable AnchoredMultiState,
+        start_offset: u64,
+        len: u64,
+        steps: u64
+    )
+        requires steps <= 80u64
+        reaches none
+        terminates by 80u64 - steps
+    {
+        let cur_pc: u64 = skip_jumps_bounded(program, pc, 16u64);
+        let in_bounds: bool8 = steps < 80u64 && cur_pc < program.count && cur_pc < 512u64;
+        let inst: |rtypes|::Instruction = match in_bounds {
+            true -> program.code[cur_pc],
+            false -> |rtypes|::Instruction {
+                    op: |rtypes|::Op::Split,
+                    byte: 0u8,
+                    codepoint: 0u32,
+                    next: 512u64,
+                    branch: 512u64,
+                    lazy: false
+                }
+        };
+        let is_lit: bool8 = in_bounds && ((inst.op in |rtypes|::Op::Byte) || (inst.op in |rtypes|::Op::ByteInsensitive)) && inst.byte < 128u8
+            && inst.byte != 10u8 && inst.byte != 0u8;
+        let has_self_loop: bool8 = is_lit && inst.next < program.count && inst.next < 512u64 && (program.code[inst.next].op in |rtypes|::Op::Split)
+            && program.code[inst.next].branch == cur_pc;
+        let can_write: bool8 = is_lit && len < 64u64 && start_offset +| len < 4096u64;
+        match can_write {
+            true -> {
+                state.bytes[start_offset +| len] = inst.byte;
+                match inst.op in |rtypes|::Op::ByteInsensitive {
+                    true -> {
+                        state.has_folded = true;
+                    },
+                    false -> {
+                        state.has_sensitive = true;
+                    }
+                };
+            },
+            false -> {}
+        };
+        let next_len: u64 = match can_write {
+            true -> len + 1u64,
+            false -> len
+        };
+        let continue_lit: bool8 = can_write && !has_self_loop && steps + 1u64 < 80u64;
+        match continue_lit {
+            true -> {},
+            false -> {
+                match next_len == 0u64 || state.count >= 64u64 {
+                    true -> {
+                        state.ok = false;
+                    },
+                    false -> {
+                        let tail_pc: u64 = match can_write && has_self_loop {
+                            true -> 512u64,
+                            false -> cur_pc
+                        };
+                        let ended_at_match: bool8 = !can_write && in_bounds && (inst.op in |rtypes|::Op::Match);
+                        match !ended_at_match || tail_pc == 512u64 {
+                            true -> {
+                                state.all_pure = false;
+                            },
+                            false -> {}
+                        };
+                        state.starts[state.count] = start_offset;
+                        state.lengths[state.count] = next_len;
+                        state.used_bytes = start_offset +| next_len;
+                        state.count = state.count + 1u64;
+                    }
+                };
+            }
+        };
+        transition continue_lit {
+            true -> collect_branch_literal(program, inst.next, state, start_offset, next_len, steps + 1u64),
+            false -> {}
+        }
+    }
+
+    machine walk_anchored_splits(
+        program: @|rtypes|::RegexProgram,
+        state: @mutable AnchoredMultiState,
+        require_branch_anchor: bool8,
+        budget: u64
+    )
+        requires budget <= 192u64
+        reaches none
+        terminates by budget
+    {
+        let keep_going: bool8 = state.ok && state.stack_len > 0u64 && budget > 0u64;
+        match keep_going {
+            false -> {
+                match state.stack_len > 0u64 {
+                    true -> {
+                        state.ok = false;
+                    },
+                    false -> {}
+                };
+            },
+            true -> {
+                let top_idx: u64 = state.stack_len - 1u64;
+                state.stack_len = top_idx;
+                let popped: u64 = match top_idx < 64u64 {
+                    true -> state.stack[top_idx],
+                    false -> 512u64
+                };
+                let cur_pc: u64 = skip_jumps_bounded(program, popped, 32u64);
+                match cur_pc < program.count && cur_pc < 512u64 {
+                    false -> {
+                        state.ok = false;
+                    },
+                    true -> {
+                        let inst: |rtypes|::Instruction = program.code[cur_pc];
+                        match inst.op in |rtypes|::Op::Split {
+                            true -> {
+                                match state.visited_splits[cur_pc] != 0u8 || state.stack_len > 62u64 {
+                                    true -> {
+                                        state.ok = false;
+                                    },
+                                    false -> {
+                                        state.visited_splits[cur_pc] = 1u8;
+                                        // Push second alternative first so leftmost alternative pops first (preserves alternation priority).
+                                        let first_pc: u64 = match inst.lazy {
+                                            true -> inst.next,
+                                            false -> inst.branch
+                                        };
+                                        let second_pc: u64 = match inst.lazy {
+                                            true -> inst.branch,
+                                            false -> inst.next
+                                        };
+                                        state.stack[state.stack_len] = second_pc;
+                                        state.stack[state.stack_len + 1u64] = first_pc;
+                                        state.stack_len = state.stack_len + 2u64;
+                                    }
+                                };
+                            },
+                            false -> {
+                                let after_anchor: u64 = match require_branch_anchor {
+                                    true ->
+                                        match (inst.op in |rtypes|::Op::AssertLineStart) || (inst.op in |rtypes|::Op::AssertTextStart) {
+                                            true -> {
+                                                match inst.op in |rtypes|::Op::AssertTextStart {
+                                                    true -> {
+                                                        state.has_text_anchor = true;
+                                                    },
+                                                    false -> {}
+                                                };
+                                                skip_jumps_bounded(program, inst.next, 32u64)
+                                            },
+                                            false -> 512u64
+                                        },
+                                    false -> cur_pc
+                                };
+                                match after_anchor < program.count && after_anchor < 512u64 {
+                                    true -> collect_branch_literal(program, after_anchor, state, state.used_bytes, 0u64, 0u64),
+                                    false -> {
+                                        state.ok = false;
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition keep_going {
+            true -> walk_anchored_splits(program, state, require_branch_anchor, budget - 1u64),
+            false -> {}
+        }
+    }
+}

@@ -1,0 +1,625 @@
+// Bounded Thompson NFA virtual machine (Unicode-aware and ASCII fallback) plus
+// replacement template width/expansion helpers.
+
+use source/foundation/types.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/unicode.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public machine enqueue_skip(
+    list: @mutable |rtypes|::ThreadList,
+    instruction_index: u64,
+    start: u64,
+    skip: u64
+) {
+    let count: u64 = list.count;
+    match instruction_index < 512u64 && skip < 4u64 && count < 512u64 {
+        true -> {
+            let key: u64 = instruction_index * 4u64 + skip;
+            let slot: u64 = list.sparse[key] as u64;
+            let existing: bool8 = slot < count && slot < 512u64 && (list.dense[slot].pc as u64) == instruction_index && (list.dense[slot].skip as u64) == skip;
+            match existing {
+                true -> {},
+                false -> {
+                    list.sparse[key] = count as u16;
+                    list.dense[count] = |rtypes|::Thread {
+                        pc: instruction_index as u32,
+                        skip: skip as u32,
+                        start: start
+                    };
+                    list.count = count + 1;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine begin_step(
+    closure: @mutable |rtypes|::Closure
+) {
+    let generation: u64 = closure.generation;
+    closure.accepted = false;
+    closure.depth = 0;
+    match generation < 0xffffffffffffffffu64 {
+        true -> {
+            closure.generation = generation + 1;
+        },
+        false -> {
+            mutable reset: [u64; 512];
+            closure.visited = reset;
+            closure.generation = 1;
+        }
+    };
+}
+
+public data Position [copy] {
+    offset: u64;
+    previous: u8;
+    byte: u8;
+    eof: bool8;
+    line_end: bool8;
+}
+
+public machine position_at(
+    input: @[u8],
+    offset: u64
+) -> Position {
+    let previous: u8 = match offset > 0 {
+        true -> |rtypes|::at(input, offset - 1),
+        false -> 0
+    };
+    let byte: u8 = |rtypes|::at(input, offset);
+    let eof: bool8 = offset >= input.length;
+    let crlf: bool8 = byte == 13 && offset < input.length && |rtypes|::at(input, offset + 1) == 10;
+    Position {
+        offset: offset,
+        previous: previous,
+        byte: byte,
+        eof: eof,
+        line_end: eof || crlf || (byte == 10 && previous != 13)
+    }
+}
+
+public machine class_matches(
+    program: @|rtypes|::RegexProgram,
+    index: u64,
+    byte: u8
+) -> bool8 {
+    index < 32 && |rtypes|::contains (@program.classes[index], byte)
+}
+
+public machine consumes(
+    program: @|rtypes|::RegexProgram,
+    instruction: |rtypes|::Instruction,
+    byte: u8
+) -> bool8 {
+    let matched: bool8 = match instruction.op {
+        |rtypes|::Op::Byte -> instruction.byte == byte,
+        |rtypes|::Op::ByteInsensitive -> |rtypes|::fold(instruction.byte) == |rtypes|::fold(byte),
+        |rtypes|::Op::AnyByte -> true,
+        |rtypes|::Op::AnyByteExceptNewline -> byte != 10,
+        |rtypes|::Op::Class -> class_matches(program, instruction.byte as u64, byte),
+        |rtypes|::Op::UnicodeAnyChar -> true,
+        |rtypes|::Op::UnicodeAnyCharExceptNewline -> byte != 10,
+        |rtypes|::Op::UnicodeWord -> |rtypes|::word(byte),
+        |rtypes|::Op::UnicodeNonWord -> !|rtypes|::word(byte),
+        |rtypes|::Op::UnicodeSpace -> |rtypes|::ascii_space(byte),
+        |rtypes|::Op::UnicodeNonSpace -> !|rtypes|::ascii_space(byte),
+        |rtypes|::Op::UnicodeDigit -> |rtypes|::digit(byte),
+        |rtypes|::Op::UnicodeNonDigit -> !|rtypes|::digit(byte),
+        |rtypes|::Op::UnicodeCharFold -> byte < 128u8 && ((|rtypes|::fold(byte) as u32) == instruction.codepoint),
+        _ -> false
+    };
+    matched
+}
+
+machine unicode_consume_width(
+    instruction: |rtypes|::Instruction,
+    input: @[u8],
+    offset: u64
+) -> u64 {
+    let decoded: |unicode|::DecodedCodepoint = |unicode|::decode_utf8(input, offset);
+    let matched_width: u64 = match decoded.valid {
+        false -> 0u64,
+        true -> {
+            let matched: bool8 = match instruction.op {
+                |rtypes|::Op::UnicodeAnyChar -> true,
+                |rtypes|::Op::UnicodeAnyCharExceptNewline -> decoded.codepoint != 10u32,
+                |rtypes|::Op::UnicodeWord -> |unicode|::unicode_is_word(decoded.codepoint),
+                |rtypes|::Op::UnicodeNonWord -> !|unicode|::unicode_is_word(decoded.codepoint),
+                |rtypes|::Op::UnicodeSpace -> |unicode|::unicode_is_space(decoded.codepoint),
+                |rtypes|::Op::UnicodeNonSpace -> !|unicode|::unicode_is_space(decoded.codepoint),
+                |rtypes|::Op::UnicodeDigit -> |unicode|::unicode_is_digit(decoded.codepoint),
+                |rtypes|::Op::UnicodeNonDigit -> !|unicode|::unicode_is_digit(decoded.codepoint),
+                |rtypes|::Op::UnicodeCharFold -> |unicode|::unicode_fold_simple(decoded.codepoint) == instruction.codepoint,
+                _ -> false
+            };
+            match matched {
+                true -> decoded.width,
+                false -> 0u64
+            }
+        }
+    };
+    matched_width
+}
+
+public machine unicode_word_before(
+    input: @[u8],
+    offset: u64
+) -> bool8 {
+    let is_word: bool8 = match offset == 0u64 {
+        true -> false,
+        false -> {
+            let decoded: |unicode|::DecodedCodepoint = |unicode|::decode_utf8_prev(input, offset);
+            decoded.valid && |unicode|::unicode_is_word(decoded.codepoint)
+        }
+    };
+    is_word
+}
+
+public machine unicode_word_at(
+    input: @[u8],
+    offset: u64
+) -> bool8 {
+    let is_word: bool8 = match offset >= input.length {
+        true -> false,
+        false -> {
+            let decoded: |unicode|::DecodedCodepoint = |unicode|::decode_utf8(input, offset);
+            decoded.valid && |unicode|::unicode_is_word(decoded.codepoint)
+        }
+    };
+    is_word
+}
+
+// A line-local expression keeps per-line count and column semantics even
+// when searched over the entire file. Anchors observe record boundaries.
+public machine observes_line_breaks(
+    program: @|rtypes|::RegexProgram,
+    delimiter: u8
+) -> bool8
+    terminates?
+    reaches none
+{
+    inspect(program, delimiter, 0u64)
+
+    machine inspect(
+        program: @|rtypes|::RegexProgram,
+        delimiter: u8,
+        index: u64
+    ) -> bool8
+        terminates?
+        reaches none
+    {
+        let in_bounds: bool8 = index < program.count && index < 512u64;
+        let observes: bool8 = match in_bounds {
+            false -> false,
+            true -> {
+                let instruction: |rtypes|::Instruction = program.code[index];
+                (instruction.op in |rtypes|::Op::AssertLineStart) || (instruction.op in |rtypes|::Op::AssertLineEnd) || (instruction.op in |rtypes|::Op::AssertTextStart)
+                    || (instruction.op in |rtypes|::Op::AssertTextEnd) || consumes(program, instruction, delimiter)
+            }
+        };
+        transition {
+            index >= program.count || index >= 512u64 -> false,
+            observes -> true,
+            _ -> inspect(program, delimiter, index + 1u64)
+        }
+    }
+}
+
+// Walk epsilon edges depth first. Each split can defer its second
+// target |rtypes|::at most once per generation. All deferred paths have the same
+// start, so the stack only needs instruction addresses.
+public machine expand(
+    program: @|rtypes|::RegexProgram,
+    closure: @mutable |rtypes|::Closure,
+    next: @mutable |rtypes|::ThreadList,
+    input: @[u8],
+    position: Position,
+    utf8_mode: bool8,
+    instruction_index: u64,
+    start: u64
+)
+    terminates?
+{
+    mutable next_action: u8 = 2u8;
+    mutable next_target: u64 = 0u64;
+    match instruction_index < 512 && closure.visited[instruction_index] != closure.generation {
+        false -> {},
+        true -> {
+            closure.visited[instruction_index] = closure.generation;
+            let instruction: |rtypes|::Instruction = program.code[instruction_index];
+            let target: u64 = instruction.next;
+            match instruction.op {
+                |rtypes|::Op::Jump -> {
+                    next_action = 1u8;
+                    next_target = target;
+                },
+                |rtypes|::Op::Split -> {
+                    let depth: u64 = closure.depth;
+                    match depth < 512 {
+                        true -> {
+                            closure.deferred[depth] = match instruction.lazy {
+                                true -> instruction.branch,
+                                false -> target
+                            };
+                            closure.depth = depth + 1;
+                            next_target = match instruction.lazy {
+                                true -> target,
+                                false -> instruction.branch
+                            };
+                            next_action = 1u8;
+                        },
+                        false -> {
+                            next_action = 0u8;
+                        }
+                    };
+                },
+                |rtypes|::Op::Match -> {
+                    closure.winner = |types|::FindSpanResult::Found { start: start, end: position.offset };
+                    closure.accepted = true;
+                    next_action = 0u8;
+                },
+                |rtypes|::Op::AssertLineStart -> {
+                    match position.offset == 0 || position.previous == 10 {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::AssertLineEnd -> {
+                    match position.line_end {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::AssertTextStart -> {
+                    match position.offset == 0 {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::AssertTextEnd -> {
+                    match position.eof {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::AssertWordBoundary -> {
+                    match |rtypes|::word(position.previous) != |rtypes|::word(position.byte) {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::AssertNonWordBoundary -> {
+                    match |rtypes|::word(position.previous) == |rtypes|::word(position.byte) {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::AssertNoWordBefore -> {
+                    match !|rtypes|::word(position.previous) {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::AssertNoWordAfter -> {
+                    match !|rtypes|::word(position.byte) {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::UnicodeWordBoundary -> {
+                    let passed: bool8 = match utf8_mode {
+                        true -> unicode_word_before(input, position.offset) != unicode_word_at(input, position.offset),
+                        false -> |rtypes|::word(position.previous) != |rtypes|::word(position.byte)
+                    };
+                    match passed {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::UnicodeNonWordBoundary -> {
+                    let passed: bool8 = match utf8_mode {
+                        true -> unicode_word_before(input, position.offset) == unicode_word_at(input, position.offset),
+                        false -> |rtypes|::word(position.previous) == |rtypes|::word(position.byte)
+                    };
+                    match passed {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::UnicodeNoWordBefore -> {
+                    let passed: bool8 = match utf8_mode {
+                        true -> !unicode_word_before(input, position.offset),
+                        false -> !|rtypes|::word(position.previous)
+                    };
+                    match passed {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                |rtypes|::Op::UnicodeNoWordAfter -> {
+                    let passed: bool8 = match utf8_mode {
+                        true -> !unicode_word_at(input, position.offset),
+                        false -> !|rtypes|::word(position.byte)
+                    };
+                    match passed {
+                        true -> {
+                            next_action = 1u8;
+                            next_target = target;
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {
+                    match !position.eof {
+                        true ->
+                            match utf8_mode && |rtypes|::is_unicode_op(instruction.op) {
+                                true -> {
+                                    let width: u64 = unicode_consume_width(instruction, input, position.offset);
+                                    match width > 0u64 {
+                                        true -> enqueue_skip(next, target, start, width - 1u64),
+                                        false -> {}
+                                    };
+                                },
+                                false ->
+                                    match consumes(program, instruction, position.byte) {
+                                        true -> enqueue_skip(next, target, start, 0u64),
+                                        false -> {}
+                                    }
+                            },
+                        false -> {}
+                    };
+                }
+            };
+        }
+    };
+    transition {
+        next_action == 1u8 -> expand(program, closure, next, input, position, utf8_mode, next_target, start),
+        next_action == 2u8 -> resume(program, closure, next, input, position, utf8_mode, start),
+        _ -> {}
+    }
+}
+
+machine resume(
+    program: @|rtypes|::RegexProgram,
+    closure: @mutable |rtypes|::Closure,
+    next: @mutable |rtypes|::ThreadList,
+    input: @[u8],
+    pos: Position,
+    utf8_mode: bool8,
+    start: u64
+)
+    terminates?
+{
+    let depth: u64 = closure.depth;
+    let has_deferred: bool8 = depth > 0 && depth <= 512;
+    let target: u64 = match has_deferred {
+        true -> {
+            let saved_target: u64 = closure.deferred[depth - 1];
+            closure.depth = depth - 1;
+            saved_target
+        },
+        false -> 0u64
+    };
+    transition has_deferred {
+        true -> expand(program, closure, next, input, pos, utf8_mode, target, start),
+        false -> {}
+    }
+}
+
+// The first Match prunes every lower-priority path, including future
+// starts. Earlier paths already in next may still improve that winner.
+public machine step(
+    program: @|rtypes|::RegexProgram,
+    closure: @mutable |rtypes|::Closure,
+    current: @|rtypes|::ThreadList,
+    next: @mutable |rtypes|::ThreadList,
+    input: @[u8],
+    pos: Position,
+    utf8_mode: bool8,
+    index: u64
+)
+    terminates?
+{
+    mutable next_action: u8 = 0u8;
+    match {
+        closure.accepted -> {},
+        index < current.count && index < 512 -> {
+            let thread: |rtypes|::Thread = current.dense[index];
+            match thread.skip > 0u32 {
+                true -> enqueue_skip(next, thread.pc as u64, thread.start, (thread.skip - 1u32) as u64),
+                false -> expand(program, closure, next, input, pos, utf8_mode, thread.pc as u64, thread.start)
+            };
+            next_action = 1u8;
+        },
+        _ -> {
+            match closure.winner {
+                |types|::FindSpanResult::NotFound -> {
+                    next_action = 2u8;
+                },
+                |types|::FindSpanResult::Found { start, end } -> {}
+            };
+        }
+    };
+    transition {
+        next_action == 1u8 && index < 512 -> step(program, closure, current, next, input, pos, utf8_mode, index + 1),
+        next_action == 2u8 -> expand(program, closure, next, input, pos, utf8_mode, program.entry, pos.offset),
+        _ -> {}
+    }
+}
+
+public machine transfer(
+    program: @|rtypes|::RegexProgram,
+    closure: @mutable |rtypes|::Closure,
+    current: @|rtypes|::ThreadList,
+    next: @mutable |rtypes|::ThreadList,
+    input: @[u8],
+    pos: Position,
+    utf8_mode: bool8
+) -> bool8
+    terminates?
+{
+    next.count = 0;
+    begin_step(closure);
+    step(program, closure, current, next, input, pos, utf8_mode, 0);
+    transition closure.winner {
+        |types|::FindSpanResult::NotFound -> (true),
+        |types|::FindSpanResult::Found { start, end } -> (next.count != 0)
+    }
+}
+
+public machine scan(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8],
+    offset: u64,
+    even: bool8,
+    utf8_mode: bool8
+) -> |types|::FindSpanResult
+    terminates?
+{
+    let pos: Position = position_at(input, offset);
+    let more: bool8 = match even {
+        true -> transfer(program, @mutable scratch.closure, @scratch.even, @mutable scratch.odd, input, pos, utf8_mode),
+        false -> transfer(program, @mutable scratch.closure, @scratch.odd, @mutable scratch.even, input, pos, utf8_mode)
+    };
+    transition more && offset < input.length {
+        true -> scan(program, scratch, input, offset + 1, !even, utf8_mode),
+        false -> (scratch.closure.winner)
+    }
+}
+
+public machine vm_find(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8],
+    start: u64
+) -> |types|::FindSpanResult
+    terminates?
+{
+    scratch.even.count = 0;
+    scratch.closure.winner = |types|::FindSpanResult::NotFound;
+    let utf8_mode: bool8 = !|unicode|::is_pure_ascii(input);
+    scan(program, scratch, input, start, true, utf8_mode)
+}
+
+public machine vm_is_match(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8]
+) -> bool8
+    terminates?
+{
+    let span: |types|::FindSpanResult = vm_find(program, scratch, input, 0);
+    transition span {
+        |types|::FindSpanResult::NotFound -> false,
+        |types|::FindSpanResult::Found { start, end } -> true
+    }
+}
+
+// Boolean searches can finish on Refine. Span searches must resolve
+
+public machine replacement_width(
+    template: @[u8],
+    offset: u64
+) -> u64 {
+    let width: u64 = match {
+        offset >= template.length || template[offset] != 36 -> 0,
+        |rtypes|::at(template, offset + 1) == 48 || |rtypes|::at(template, offset + 1) == 38 -> 2,
+        template.length - offset >= 4 && |rtypes|::at(template, offset + 1) == 123 && |rtypes|::at(template, offset +| 2) == 48 && |rtypes|::at(template, offset +| 3) == 125 ->
+            4,
+        _ -> 0
+    };
+    width
+}
+
+machine write_replacement(
+    template: @[u8],
+    matched: @[u8],
+    output: @mutable [u8],
+    offset: u64,
+    written: u64
+) -> u64
+    terminates?
+{
+    let is_done: bool8 = written >= output.length || offset >= template.length;
+    mutable next_offset: u64 = offset;
+    mutable next_written: u64 = written;
+    match is_done {
+        true -> {},
+        false -> {
+            let width: u64 = replacement_width(template, offset);
+            match width > 0 {
+                true -> {
+                    let available: u64 = output.length - written;
+                    let count: u64 = match matched.length < available {
+                        true -> matched.length,
+                        false -> available
+                    };
+                    _ = |slice|::copy_bytes_range(matched, output, 0, written, count);
+                    next_offset = offset +| width;
+                    next_written = written +| count;
+                },
+                false -> {
+                    let byte: u8 = template[offset];
+                    output[written] = byte;
+                    let escaped: bool8 = byte == 36 && |rtypes|::at(template, offset + 1) == 36;
+                    next_offset = match escaped {
+                        true -> offset +| 2,
+                        false -> offset + 1
+                    };
+                    next_written = written + 1;
+                }
+            };
+        }
+    };
+    transition is_done {
+        true -> (written),
+        false -> write_replacement(template, matched, output, next_offset, next_written)
+    }
+}
+
+public machine expand_replacement(
+    template: @[u8],
+    matched: @[u8],
+    output: @mutable [u8]
+) -> u64
+    terminates?
+{
+    write_replacement(template, matched, output, 0, 0)
+}

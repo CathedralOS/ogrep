@@ -1,0 +1,997 @@
+// Lazy 64-state DFA cache, Shift-Or bit-parallel filter/matcher, and prepared
+// line-match entrypoints.
+
+use source/foundation/types.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/regex/vm.omg;
+use source/subsystems/matching/unicode.omg;
+use {omega}/language/core/numeric/integer.omg;
+
+machine same_instruction(
+    current: @|rtypes|::Instruction,
+    cached: @|rtypes|::Instruction
+) -> bool8 {
+    transition current.op {
+        |rtypes|::Op::Byte -> ((cached.op in |rtypes|::Op::Byte) && current.byte == cached.byte),
+        |rtypes|::Op::ByteInsensitive -> ((cached.op in |rtypes|::Op::ByteInsensitive) && current.byte == cached.byte),
+        |rtypes|::Op::Class -> ((cached.op in |rtypes|::Op::Class) && current.byte == cached.byte),
+        |rtypes|::Op::Split -> ((cached.op in |rtypes|::Op::Split) && current.branch == cached.branch && current.lazy == cached.lazy),
+        |rtypes|::Op::Jump -> (cached.op in |rtypes|::Op::Jump),
+        |rtypes|::Op::AnyByteExceptNewline -> (cached.op in |rtypes|::Op::AnyByteExceptNewline),
+        |rtypes|::Op::AnyByte -> (cached.op in |rtypes|::Op::AnyByte),
+        |rtypes|::Op::AssertNoWordBefore -> (cached.op in |rtypes|::Op::AssertNoWordBefore),
+        |rtypes|::Op::AssertNoWordAfter -> (cached.op in |rtypes|::Op::AssertNoWordAfter),
+        |rtypes|::Op::AssertWordBoundary -> (cached.op in |rtypes|::Op::AssertWordBoundary),
+        |rtypes|::Op::AssertNonWordBoundary -> (cached.op in |rtypes|::Op::AssertNonWordBoundary),
+        |rtypes|::Op::UnicodeAnyCharExceptNewline -> (cached.op in |rtypes|::Op::UnicodeAnyCharExceptNewline),
+        |rtypes|::Op::UnicodeAnyChar -> (cached.op in |rtypes|::Op::UnicodeAnyChar),
+        |rtypes|::Op::UnicodeWord -> (cached.op in |rtypes|::Op::UnicodeWord),
+        |rtypes|::Op::UnicodeNonWord -> (cached.op in |rtypes|::Op::UnicodeNonWord),
+        |rtypes|::Op::UnicodeSpace -> (cached.op in |rtypes|::Op::UnicodeSpace),
+        |rtypes|::Op::UnicodeNonSpace -> (cached.op in |rtypes|::Op::UnicodeNonSpace),
+        |rtypes|::Op::UnicodeDigit -> (cached.op in |rtypes|::Op::UnicodeDigit),
+        |rtypes|::Op::UnicodeNonDigit -> (cached.op in |rtypes|::Op::UnicodeNonDigit),
+        |rtypes|::Op::UnicodeWordBoundary -> (cached.op in |rtypes|::Op::UnicodeWordBoundary),
+        |rtypes|::Op::UnicodeNonWordBoundary -> (cached.op in |rtypes|::Op::UnicodeNonWordBoundary),
+        |rtypes|::Op::UnicodeNoWordBefore -> (cached.op in |rtypes|::Op::UnicodeNoWordBefore),
+        |rtypes|::Op::UnicodeNoWordAfter -> (cached.op in |rtypes|::Op::UnicodeNoWordAfter),
+        |rtypes|::Op::UnicodeCharFold -> ((cached.op in |rtypes|::Op::UnicodeCharFold) && current.codepoint == cached.codepoint),
+        |rtypes|::Op::Match -> (cached.op in |rtypes|::Op::Match),
+        // Line and text assertions never have a cached program.
+        _ -> (false)
+    }
+}
+
+machine same_code(
+    program: @|rtypes|::RegexProgram,
+    cache: @|rtypes|::DfaCache,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let in_bounds: bool8 = index < program.count && index < 64;
+    let instruction_matches: bool8 = match in_bounds {
+        true -> program.code[index].next == cache.code[index].next && same_instruction(@program.code[index], @cache.code[index]),
+        false -> false
+    };
+    transition {
+        index >= program.count || index >= 64 -> (true),
+        instruction_matches -> same_code(program, cache, index + 1),
+        _ -> (false)
+    }
+}
+
+machine same_classes(
+    program: @|rtypes|::RegexProgram,
+    cache: @|rtypes|::DfaCache,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let in_bounds: bool8 = index < program.class_count && index < 32;
+    let class_matches_at_index: bool8 = match in_bounds {
+        true -> {
+            let left_class: @|rtypes|::ByteClass = @program.classes[index];
+            let right_class: @|rtypes|::ByteClass = @cache.classes[index];
+            left_class.bits[0] == right_class.bits[0] && left_class.bits[1] == right_class.bits[1] && left_class.bits[2] == right_class.bits[2]
+                && left_class.bits[3] == right_class.bits[3]
+        },
+        false -> false
+    };
+    transition {
+        index >= program.class_count || index >= 32 -> (true),
+        class_matches_at_index -> same_classes(program, cache, index + 1),
+        _ -> (false)
+    }
+}
+
+public machine bind_dfa(
+    program: @|rtypes|::RegexProgram,
+    cache: @mutable |rtypes|::DfaCache,
+    index: u64
+) -> bool8
+    terminates?
+{
+    let in_bounds: bool8 = index < program.count && index < 64;
+    mutable should_continue: bool8 = false;
+    mutable bind_succeeded: bool8 = false;
+    match in_bounds {
+        true -> {
+            let instruction: |rtypes|::Instruction = program.code[index];
+            cache.code[index] = instruction;
+            match |rtypes|::is_unicode_op(instruction.op) {
+                true -> {
+                    cache.uses_unicode = true;
+                },
+                false -> {}
+            };
+            match {
+                (instruction.op in |rtypes|::Op::AssertLineStart) || (instruction.op in |rtypes|::Op::AssertLineEnd) || (instruction.op in |rtypes|::Op::AssertTextStart) || (instruction.op in |rtypes|::Op::AssertTextEnd) -> {},
+                |rtypes|::is_word_boundary_op(instruction.op) || |rtypes|::is_non_word_boundary_op(instruction.op) || |rtypes|::is_no_word_before_op(instruction.op) || |rtypes|::is_no_word_after_op(instruction.op) -> {
+                    cache.has_boundary = true;
+                    should_continue = true;
+                },
+                _ -> {
+                    should_continue = true;
+                }
+            };
+        },
+        false -> {
+            cache.classes = program.classes;
+            cache.count = program.count;
+            cache.class_count = program.class_count;
+            cache.entry = program.entry;
+            bind_succeeded = true;
+        }
+    };
+    transition should_continue && index < 64 {
+        true -> bind_dfa(program, cache, index + 1),
+        false -> bind_succeeded
+    }
+}
+
+machine add_state(
+    cache: @mutable |rtypes|::DfaCache,
+    state: |rtypes|::DfaState
+) -> u8 {
+    let state_id: u64 = cache.used +| 1;
+    let result_state: u8 = match state_id < |rtypes|::MAX_DFA_STATES {
+        true -> {
+            mutable empty: [u8; 256];
+            cache.rows[state_id].bytes = empty;
+            cache.eof[state_id] = 0;
+            cache.states[state_id] = state;
+            cache.used = state_id;
+            state_id as u8
+        },
+        false -> |rtypes|::DFA_FULL
+    };
+    result_state
+}
+
+public machine dfa_ready(
+    program: @|rtypes|::RegexProgram,
+    cache: @mutable |rtypes|::DfaCache
+) -> bool8
+    terminates?
+{
+    let is_ready: bool8 = match {
+        program.count > 64 || program.class_count > 32 -> false,
+        cache.count == program.count && cache.entry == program.entry && cache.class_count == program.class_count && same_code(program, cache, 0) && same_classes(program, cache, 0) ->
+            true,
+        _ -> {
+            cache.count = 0;
+            cache.used = 0;
+            cache.has_boundary = false;
+            cache.uses_unicode = false;
+            match bind_dfa(program, cache, 0) {
+                true -> {
+                    cache.bits.accept = 0;
+                    mutable initial: |rtypes|::DfaState;
+                    _ = add_state(cache, initial);
+                    initial.previous_word = true;
+                    _ = add_state(cache, initial);
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    is_ready
+}
+
+machine same_roots(
+    left: @|rtypes|::DfaState,
+    right: @|rtypes|::DfaState,
+    index: u64
+) -> bool8
+    terminates?
+{
+    transition {
+        index >= left.count || index >= 64 -> (true),
+        left.roots[index] != right.roots[index] -> (false),
+        _ -> same_roots(left, right, index + 1)
+    }
+}
+
+machine intern_state(
+    cache: @mutable |rtypes|::DfaCache,
+    state: |rtypes|::DfaState,
+    state_id: u64
+) -> u8
+    terminates?
+{
+    let out_of_range: bool8 = state_id > cache.used || state_id >= |rtypes|::MAX_DFA_STATES;
+    let found_existing: bool8 = match out_of_range {
+        true -> false,
+        false ->
+            cache.states[state_id].previous_word == state.previous_word && cache.states[state_id].count == state.count && same_roots(
+                @cache.states[state_id],
+                @state,
+                0
+            )
+    };
+    transition {
+        state_id > cache.used || state_id >= |rtypes|::MAX_DFA_STATES -> add_state(cache, state),
+        found_existing -> (state_id as u8),
+        _ -> intern_state(cache, state, state_id + 1)
+    }
+}
+
+// Run the same priority |vm|::step as |vm|::scan, with symbolic starts A=0, B=1,
+// untracked=2 and fresh=3. Only |rtypes|::word assertions inspect context here.
+// The first two tags name runtime offsets, never cached input positions.
+machine unpack_roots(
+    state: @|rtypes|::DfaState,
+    list: @mutable |rtypes|::ThreadList,
+    index: u64
+)
+    terminates?
+{
+    let in_bounds: bool8 = index < state.count && index < 64;
+    match in_bounds {
+        true -> {
+            let root: u64 = state.roots[index] as u64;
+            list.dense[index] = |rtypes|::Thread { pc: (root & 63) as u32, skip: 0u32, start: root >> 6 };
+        },
+        false -> {
+            list.count = index;
+        }
+    };
+    transition in_bounds && index < 64 {
+        true -> unpack_roots(state, list, index + 1),
+        false -> {}
+    }
+}
+
+// :DfaEdgeEncoding
+// New starts form a suffix because |vm|::step tries the entry last. Reuse
+// a register only when no surviving root still references it.
+machine pack_roots(
+    list: @|rtypes|::ThreadList,
+    state: @mutable |rtypes|::DfaState,
+    index: u64,
+    live: u64,
+    action: u8
+) -> u8
+    terminates?
+{
+    let is_done: bool8 = index >= list.count;
+    let is_full: bool8 = !is_done && index >= 64;
+    mutable next_live: u64 = live;
+    mutable next_action: u8 = action;
+    match !is_done && !is_full {
+        true -> {
+            let thread: |rtypes|::Thread = list.dense[index];
+            let pc_u64: u64 = thread.pc as u64;
+            match thread.start == 3 {
+                true -> {
+                    let tag: u64 = match {
+                        (live & 1) == 0 -> 0u64,
+                        (live & 2) == 0 -> 1u64,
+                        _ -> 2u64
+                    };
+                    state.roots[index] = (((pc_u64 & 63) | (tag << 6)) & 255) as u8;
+                    next_action = match tag {
+                        0 -> |rtypes|::DFA_SET_A,
+                        1 -> |rtypes|::DFA_SET_B,
+                        _ -> 0
+                    };
+                },
+                false -> {
+                    let tag: u64 = thread.start & 3;
+                    state.roots[index] = (((pc_u64 & 63) | (tag << 6)) & 255) as u8;
+                    next_live = live | (1u64 << tag);
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        index >= list.count -> (action),
+        index >= 64 -> |rtypes|::DFA_FULL,
+        _ -> pack_roots(list, state, index + 1, next_live, next_action)
+    }
+}
+
+public machine build_edge(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    state_id: u64,
+    byte: u8,
+    eof: bool8
+) -> u8
+    terminates?
+{
+    let result_edge: u8 = match state_id < |rtypes|::MAX_DFA_STATES {
+        false -> |rtypes|::DFA_FULL,
+        true -> {
+            unpack_roots(@scratch.dfa.states[state_id], @mutable scratch.even, 0);
+            let previous: u8 = match scratch.dfa.states[state_id].previous_word {
+                true -> 97,
+                false -> 0
+            };
+            let position: |vm|::Position = |vm|::Position {
+                offset: 3,
+                previous: previous,
+                byte: byte,
+                eof: eof,
+                line_end: eof
+            };
+            scratch.closure.winner = |types|::FindSpanResult::NotFound;
+            _ = |vm|::transfer(program, @mutable scratch.closure, @scratch.even, @mutable scratch.odd, "", position, false);
+            match scratch.closure.winner {
+                |types|::FindSpanResult::Found { start, end } -> {
+                    // A higher priority continuation (e.g. greedy repeat)
+                    // or an untracked winning start needs exact VM spans.
+                    match {
+                        scratch.odd.count != 0 || start == 2 -> |rtypes|::DFA_REFINE,
+                        start == 0 -> |rtypes|::DFA_ACCEPT_A,
+                        start == 1 -> |rtypes|::DFA_ACCEPT_B,
+                        _ -> |rtypes|::DFA_ACCEPT_HERE
+                    }
+                },
+                |types|::FindSpanResult::NotFound -> {
+                    match eof {
+                        true -> |rtypes|::DFA_MISS,
+                        false -> {
+                            mutable state: |rtypes|::DfaState;
+                            state.previous_word = scratch.dfa.has_boundary && |rtypes|::word(byte);
+                            state.count = scratch.odd.count;
+                            let action: u8 = pack_roots(@scratch.odd, @mutable state, 0, 0, 0);
+                            match action == |rtypes|::DFA_FULL {
+                                true -> |rtypes|::DFA_FULL,
+                                false -> {
+                                    let target_state: u8 = intern_state(@mutable scratch.dfa, state, 1);
+                                    target_state | action
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result_edge
+}
+
+machine dfa_scan_fill(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8],
+    offset: u64,
+    row: u64,
+    start_a: u64,
+    start_b: u64
+) -> |rtypes|::DfaResult
+    requires row < |rtypes|::MAX_DFA_STATES
+    terminates?
+{
+    fill_edge(program, scratch, input, offset, row);
+    dfa_scan(program, scratch, input, offset, row, start_a, start_b)
+}
+
+machine dfa_scan(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8],
+    offset: u64,
+    state_id: u64,
+    start_a: u64,
+    start_b: u64
+) -> |rtypes|::DfaResult
+    terminates?
+{
+    let row: u64 = state_id & 63;
+    let edge: u8 = match offset < input.length {
+        true -> scratch.dfa.rows[row].bytes[input[offset] as u64],
+        false -> scratch.dfa.eof[row]
+    };
+    // EOF has only terminal edges. Every advancing edge consumed a byte.
+    transition {
+        (edge -% 1u8) < 63 -> dfa_scan(program, scratch, input, offset +% 1, edge as u64, start_a, start_b),
+        edge == 0 -> dfa_scan_fill(program, scratch, input, offset, row, start_a, start_b),
+        edge == |rtypes|::DFA_MISS -> |rtypes|::DfaResult::Miss,
+        edge < 128 -> dfa_scan(program, scratch, input, offset +% 1, edge as u64, offset, start_b),
+        edge < 192 -> dfa_scan(program, scratch, input, offset +% 1, edge as u64, start_a, offset),
+        edge == |rtypes|::DFA_ACCEPT_A -> |rtypes|::DfaResult::Hit { start: start_a, end: offset },
+        edge == |rtypes|::DFA_ACCEPT_B -> |rtypes|::DfaResult::Hit { start: start_b, end: offset },
+        edge == |rtypes|::DFA_ACCEPT_HERE -> |rtypes|::DfaResult::Hit { start: offset, end: offset },
+        edge == |rtypes|::DFA_REFINE -> |rtypes|::DfaResult::Refine,
+        _ -> |rtypes|::DfaResult::NeedsVm
+    }
+}
+
+machine fill_edge(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8],
+    offset: u64,
+    state_id: u64
+)
+    requires state_id < |rtypes|::MAX_DFA_STATES
+    terminates?
+{
+    match offset < input.length {
+        true -> {
+            let byte: u8 = input[offset];
+            // Any non-ASCII byte under a Unicode program hands off immediately
+            // to the UTF-8 VM, keeping ASCII lines |rtypes|::at zero extra cost.
+            let fresh: u8 = match scratch.dfa.uses_unicode && byte >= 128u8 {
+                true -> |rtypes|::DFA_FULL,
+                false -> build_edge(program, scratch, state_id, byte, false)
+            };
+            scratch.dfa.rows[state_id].bytes[byte as u64] = fresh;
+        },
+        false -> {
+            let fresh: u8 = build_edge(program, scratch, state_id, 0, true);
+            scratch.dfa.eof[state_id] = fresh;
+        }
+    };
+}
+
+public machine dfa_find(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8],
+    offset: u64
+) -> |rtypes|::DfaResult
+    terminates?
+{
+    let dfa_outcome: |rtypes|::DfaResult = match {
+        offset > input.length || program.entry >= program.count -> |rtypes|::DfaResult::Miss,
+        dfa_ready(program, @mutable scratch.dfa) -> {
+            match scratch.dfa.uses_unicode && offset > 0u64 && input[offset - 1u64] >= 128u8 {
+                true -> |rtypes|::DfaResult::NeedsVm,
+                false -> {
+                    let initial_state_id: u64 = match scratch.dfa.has_boundary && offset > 0 && |rtypes|::word(|rtypes|::at(input, offset - 1)) {
+                        true -> 2u64,
+                        false -> 1u64
+                    };
+                    dfa_scan(program, scratch, input, offset, initial_state_id, 0, 0)
+                }
+            }
+        },
+        _ -> |rtypes|::DfaResult::NeedsVm
+    };
+    dfa_outcome
+}
+
+// One generation per input position, including EOF. At most one
+// expansion per instruction per generation gives O((n + 1) * m) time.
+
+machine init_masks(
+    bits: @mutable |rtypes|::ShiftOr,
+    start: |rtypes|::Op,
+    first_word: bool8,
+    byte_index: u64
+)
+    terminates?
+{
+    match byte_index < 256 {
+        true -> {
+            let restart: bool8 = match {
+                start in |rtypes|::Op::AssertTextStart -> false,
+                start in |rtypes|::Op::AssertLineStart -> byte_index == 10,
+                |rtypes|::is_word_boundary_op(start) -> |rtypes|::word(byte_index as u8) != first_word,
+                _ -> true
+            };
+            bits.masks[byte_index] = match restart {
+                true -> |rtypes|::ALL_ONES - 1,
+                false -> |rtypes|::ALL_ONES
+            };
+        },
+        false -> {}
+    };
+    transition byte_index < 256 {
+        true -> init_masks(bits, start, first_word, byte_index + 1),
+        false -> {}
+    }
+}
+
+machine mask_atom(
+    program: @|rtypes|::RegexProgram,
+    bits: @mutable |rtypes|::ShiftOr,
+    instruction_index: u64,
+    bit: u64,
+    byte_index: u64
+)
+    terminates?
+{
+    let in_bounds: bool8 = byte_index < 256 && instruction_index < 64;
+    match in_bounds {
+        true -> {
+            match |vm|::consumes(program, program.code[instruction_index], byte_index as u8) {
+                true -> {
+                    bits.masks[byte_index] = bits.masks[byte_index] & (|rtypes|::ALL_ONES - bit);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition in_bounds && byte_index < 256 {
+        true -> mask_atom(program, bits, instruction_index, bit, byte_index + 1),
+        false -> {}
+    }
+}
+
+// Accept only a chain ending |rtypes|::at Match. A split back to the immediately
+// preceding atom implements a single-atom + (greedy and lazy are equivalent
+// for existence). Any other split, jump or assertion leaves accept unset.
+machine compile_chain(
+    program: @|rtypes|::RegexProgram,
+    bits: @mutable |rtypes|::ShiftOr,
+    instruction_index: u64,
+    bit: u64
+)
+    terminates?
+{
+    mutable should_continue: bool8 = false;
+    mutable next_instruction: u64 = 0u64;
+    mutable next_bit_value: u64 = 0u64;
+    match instruction_index < program.count && instruction_index < 64 && bit != 0 {
+        true -> {
+            let instruction: |rtypes|::Instruction = program.code[instruction_index];
+            let next: u64 = instruction.next;
+            match {
+                (instruction.op in |rtypes|::Op::Match) && bit > 1 -> {
+                    bits.accept = bit;
+                },
+                |rtypes|::is_ascii_consumable_op(instruction.op) && next < program.count && next < 64 -> {
+                    let next_bit: u64 = bit *% 2;
+                    match instruction.op in |rtypes|::Op::Byte {
+                        true -> {
+                            let byte: u64 = instruction.byte as u64;
+                            bits.masks[byte] = bits.masks[byte] & (|rtypes|::ALL_ONES - next_bit);
+                        },
+                        false -> mask_atom(program, bits, instruction_index, next_bit, 0)
+                    };
+                    let after: |rtypes|::Instruction = program.code[next];
+                    match (after.op in |rtypes|::Op::Split) && after.branch == instruction_index {
+                        true -> {
+                            bits.no_loop = bits.no_loop & (|rtypes|::ALL_ONES - next_bit);
+                            next_instruction = after.next;
+                        },
+                        false -> {
+                            next_instruction = next;
+                        }
+                    };
+                    next_bit_value = next_bit;
+                    should_continue = true;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition should_continue {
+        true -> compile_chain(program, bits, next_instruction, next_bit_value),
+        false -> {}
+    }
+}
+
+machine empty_shift_or_filter(
+) -> |rtypes|::ShiftOrFilter
+    reaches none
+{
+    |rtypes|::ShiftOrFilter {
+        active: false,
+        min_match_len: 0u64,
+        has_motif: false,
+        run_a: 0u64,
+        min_count: 0u64,
+        a_bits0: 0u64,
+        a_bits1: 0u64,
+        b_bits0: 0u64,
+        b_bits1: 0u64
+    }
+}
+
+public machine shift_or_filter(
+    scratch: @|rtypes|::RegexScratch
+) -> |rtypes|::ShiftOrFilter
+    reaches none
+{
+    scratch.dfa.bits.filter
+}
+
+// Extract exact minimum match length (`trailing_zeros_u64(bits.accept)`) and
+// the strongest disjoint ASCII `(ClassA{run_a}, ClassB)` motif repeated across
+// the mandatory |rtypes|::ShiftOr chain (`run_a` in 1..=8, `ClassA ∩ ClassB == ∅`).
+// Sound for single-line ASCII matching: every |rtypes|::ShiftOr atom |vm|::consumes >= 1 byte
+// strictly in sequence, so `K` disjoint motif transitions guarantee >= `K`
+// distinct `ClassB` indices preceded by >= `run_a` `ClassA` bytes on the line.
+machine extract_shift_or_filter(
+    bits: @|rtypes|::ShiftOr
+) -> |rtypes|::ShiftOrFilter
+    reaches none
+{
+    let min_len: u64 = match bits.accept != 0u64 {
+        true -> |integer|::trailing_zeros_u64(bits.accept) as u64,
+        false -> 0u64
+    };
+    let result_filter: |rtypes|::ShiftOrFilter = match min_len == 0u64 || min_len > 63u64 {
+        true -> empty_shift_or_filter(),
+        false -> {
+            mutable c0: [u64; 64];
+            mutable c1: [u64; 64];
+            fill_pos_classes(bits, 1u64, min_len, @mutable c0, @mutable c1);
+            mutable best: |rtypes|::ShiftOrFilter = |rtypes|::ShiftOrFilter {
+                active: true,
+                min_match_len: min_len,
+                has_motif: false,
+                run_a: 0u64,
+                min_count: 0u64,
+                a_bits0: 0u64,
+                a_bits1: 0u64,
+                b_bits0: 0u64,
+                b_bits1: 0u64
+            };
+            search_motifs(@c0, @c1, min_len, 2u64, 0u64, @mutable best);
+            best
+        }
+    };
+    result_filter
+
+    machine fill_pos_classes(
+        bits: @|rtypes|::ShiftOr,
+        pos: u64,
+        min_len: u64,
+        c0: @mutable [u64; 64],
+        c1: @mutable [u64; 64]
+    )
+        requires pos <= 64u64 && min_len <= 63u64
+        terminates by 64u64 - pos
+        reaches none
+    {
+        match pos <= min_len && pos < 64u64 {
+            false -> {},
+            true -> {
+                let bit: u64 = 1u64 << pos;
+                let lo: u64 = collect_half(bits, bit, 0u64, 0u64, 0u64);
+                let hi: u64 = collect_half(bits, bit, 64u64, 0u64, 0u64);
+                // Exclude LF (10) from both halves so motifs stay strictly intra-line.
+                c0[pos] = lo & (|rtypes|::ALL_ONES ^ (1u64 << 10u64));
+                c1[pos] = hi;
+                fill_pos_classes(bits, pos + 1u64, min_len, c0, c1)
+            }
+        };
+    }
+
+    machine collect_half(
+        bits: @|rtypes|::ShiftOr,
+        bit: u64,
+        base: u64,
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires base <= 64u64 && idx <= 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        let at_end: bool8 = idx >= 64u64;
+        let next_acc: u64 = match at_end {
+            true -> acc,
+            false -> {
+                let b: u64 = base + idx;
+                match (bits.masks[b] & bit) == 0u64 {
+                    true -> acc | (1u64 << idx),
+                    false -> acc
+                }
+            }
+        };
+        transition at_end {
+            true -> acc,
+            false -> collect_half(bits, bit, base, idx + 1u64, next_acc)
+        }
+    }
+
+    machine measure_run(
+        c0: @[u64; 64],
+        c1: @[u64; 64],
+        pos: u64,
+        a0: u64,
+        a1: u64,
+        acc: u64
+    ) -> u64
+        requires pos < 64u64 && acc <= 8u64
+        terminates by 8u64 - acc
+        reaches none
+    {
+        let ok: bool8 = acc < 8u64 && pos >= 1u64 && c0[pos] == a0 && c1[pos] == a1;
+        transition {
+            !ok -> acc,
+            pos == 1u64 -> acc + 1u64,
+            _ -> measure_run(c0, c1, pos - 1u64, a0, a1, acc + 1u64)
+        }
+    }
+
+    machine has_pred_run(
+        c0: @[u64; 64],
+        c1: @[u64; 64],
+        pos: u64,
+        a0: u64,
+        a1: u64,
+        remaining: u64
+    ) -> bool8
+        requires pos < 64u64 && remaining <= 8u64
+        terminates by remaining
+        reaches none
+    {
+        let done: bool8 = remaining == 0u64;
+        let valid: bool8 = !done && pos >= 1u64 && (c0[pos] | c1[pos]) != 0u64 && (c0[pos] & (|rtypes|::ALL_ONES ^ a0)) == 0u64 && (c1[pos] & (|rtypes|::ALL_ONES ^ a1)) == 0u64;
+        transition {
+            done -> true,
+            !valid -> false,
+            pos == 1u64 -> remaining == 1u64,
+            _ -> has_pred_run(c0, c1, pos - 1u64, a0, a1, remaining - 1u64)
+        }
+    }
+
+    machine count_motif_occ(
+        c0: @[u64; 64],
+        c1: @[u64; 64],
+        min_len: u64,
+        pos: u64,
+        run_a: u64,
+        a0: u64,
+        a1: u64,
+        b0: u64,
+        b1: u64,
+        acc: u64
+    ) -> u64
+        requires pos <= 64u64 && min_len <= 63u64 && run_a >= 1u64 && run_a <= 8u64
+        terminates by 64u64 - pos
+        reaches none
+    {
+        let at_end: bool8 = pos > min_len || pos >= 64u64;
+        let next_acc: u64 = match at_end {
+            true -> acc,
+            false -> {
+                let is_b: bool8 = (c0[pos] | c1[pos]) != 0u64 && (c0[pos] & (|rtypes|::ALL_ONES ^ b0)) == 0u64 && (c1[pos] & (|rtypes|::ALL_ONES ^ b1)) == 0u64;
+                let hit: bool8 = is_b && pos > run_a && has_pred_run(c0, c1, pos - 1u64, a0, a1, run_a);
+                match hit {
+                    true -> acc +| 1u64,
+                    false -> acc
+                }
+            }
+        };
+        transition at_end {
+            true -> acc,
+            false -> count_motif_occ(c0, c1, min_len, pos + 1u64, run_a, a0, a1, b0, b1, next_acc)
+        }
+    }
+
+    machine search_motifs(
+        c0: @[u64; 64],
+        c1: @[u64; 64],
+        min_len: u64,
+        pos: u64,
+        best_score: u64,
+        best: @mutable |rtypes|::ShiftOrFilter
+    )
+        requires pos >= 2u64 && pos <= 64u64 && min_len <= 63u64
+        terminates by 64u64 - pos
+        reaches none
+    {
+        match pos > min_len || pos >= 64u64 {
+            true -> {},
+            false -> {
+                let b0: u64 = c0[pos];
+                let b1: u64 = c1[pos];
+                let a0: u64 = c0[pos - 1u64];
+                let a1: u64 = c1[pos - 1u64];
+                let b_pop: u64 = |rtypes|::popcount_u64(b0) +% |rtypes|::popcount_u64(b1);
+                let a_pop: u64 = |rtypes|::popcount_u64(a0) +% |rtypes|::popcount_u64(a1);
+                let disjoint: bool8 = a_pop > 0u64 && b_pop > 0u64 && a_pop < 96u64 && b_pop <= 32u64 && (a0 & b0) == 0u64 && (a1 & b1) == 0u64;
+                mutable next_best_score: u64 = best_score;
+                match disjoint {
+                    true -> {
+                        let run_a: u64 = measure_run(c0, c1, pos - 1u64, a0, a1, 0u64);
+                        match run_a >= 2u64 && run_a <= 8u64 {
+                            true -> {
+                                let occ: u64 = count_motif_occ(c0, c1, min_len, run_a + 1u64, run_a, a0, a1, b0, b1, 0u64);
+                                // Favor high selectivity: long run_a + multiple occurrences + narrow ClassB.
+                                let selectivity: u64 = (occ *| run_a *| 64u64) +| (32u64 -| b_pop);
+                                match occ >= 1u64 && (run_a >= 3u64 || occ >= 2u64) && selectivity > best_score {
+                                    true -> {
+                                        next_best_score = selectivity;
+                                        best.has_motif = true;
+                                        best.run_a = run_a;
+                                        best.min_count = occ;
+                                        best.a_bits0 = a0;
+                                        best.a_bits1 = a1;
+                                        best.b_bits0 = b0;
+                                        best.b_bits1 = b1;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                search_motifs(c0, c1, min_len, pos + 1u64, next_best_score, best)
+            }
+        };
+    }
+}
+
+public machine prepare_shift_or(
+    program: @|rtypes|::RegexProgram,
+    bits: @mutable |rtypes|::ShiftOr
+)
+    terminates?
+{
+    bits.accept = 0;
+    bits.initial = |rtypes|::ALL_ONES - 1;
+    bits.no_loop = |rtypes|::ALL_ONES;
+    bits.filter = empty_shift_or_filter();
+    let entry: u64 = program.entry;
+    match entry < 64 {
+        true -> {
+            let first: |rtypes|::Instruction = program.code[entry];
+            let next: u64 = first.next;
+            match {
+                !|rtypes|::is_word_boundary_op(first.op) -> {
+                    init_masks(bits, first.op, false, 0);
+                    let anchored: bool8 = (first.op in |rtypes|::Op::AssertLineStart) || (first.op in |rtypes|::Op::AssertTextStart);
+                    compile_chain(
+                        program,
+                        bits,
+                        match anchored {
+                            true -> next,
+                            false -> entry
+                        },
+                        1
+                    );
+                },
+                next < 64 && ((program.code[next].op in |rtypes|::Op::Byte) || (program.code[next].op in |rtypes|::Op::ByteInsensitive)) -> {
+                    // A literal has fixed wordness, even with ASCII folding.
+                    // At line start the previous character is non-|rtypes|::word.
+                    let first_word: bool8 = |rtypes|::word(program.code[next].byte);
+                    bits.initial = match first_word {
+                        true -> |rtypes|::ALL_ONES - 1,
+                        false -> |rtypes|::ALL_ONES
+                    };
+                    init_masks(bits, first.op, first_word, 0);
+                    compile_chain(program, bits, next, 1);
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    bits.filter = extract_shift_or_filter(bits);
+}
+
+// Shift to advance, keep active + loops, then reject positions that
+// cannot consume this byte. Test all four accept bits before continuing.
+public machine shift_or_match(
+    bits: @|rtypes|::ShiftOr,
+    input: @[u8],
+    offset: u64,
+    state: u64,
+    no_loop: u64,
+    accept: u64
+) -> bool8
+    terminates?
+{
+    let can_unroll_4: bool8 = input.length >= 4 && offset <= input.length - 4;
+    let has_byte: bool8 = !can_unroll_4 && offset < input.length;
+    mutable matched: bool8 = false;
+    mutable next_offset: u64 = offset;
+    mutable next_state: u64 = state;
+    match {
+        can_unroll_4 -> {
+            let state_after_1: u64 = ((state *% 2) & (state | no_loop)) | bits.masks[input[offset] as u64];
+            let state_after_2: u64 = ((state_after_1 *% 2) & (state_after_1 | no_loop)) | bits.masks[input[offset + 1] as u64];
+            let state_after_3: u64 = ((state_after_2 *% 2) & (state_after_2 | no_loop)) | bits.masks[input[offset + 2] as u64];
+            let state_after_4: u64 = ((state_after_3 *% 2) & (state_after_3 | no_loop)) | bits.masks[input[offset + 3] as u64];
+            matched = (state_after_1 & state_after_2 & state_after_3 & state_after_4 & accept) == 0;
+            next_offset = offset +% 4;
+            next_state = state_after_4;
+        },
+        has_byte -> {
+            let mask: u64 = bits.masks[input[offset] as u64];
+            let stepped: u64 = ((state *% 2) & (state | no_loop)) | mask;
+            matched = (stepped & accept) == 0;
+            next_offset = offset +% 1;
+            next_state = stepped;
+        },
+        _ -> {}
+    };
+    transition {
+        matched -> (true),
+        can_unroll_4 || has_byte -> shift_or_match(bits, input, next_offset, next_state, no_loop, accept),
+        _ -> (false)
+    }
+}
+
+// The literal hint can be an interior run, an alternation's common bytes,
+// or a folded superset of a mixed-case prefix. Verify the actual entry path
+
+// :DfaEdgeEncoding
+// Boolean-only DFA loop: skips start-register tracking (a/b) and per-line
+// program validation when the caller initialized the cache via prepare_dfa.
+// Returns 0 = Miss, 1 = Hit (accept or refine), 2 = NeedsVm.
+machine dfa_is_match_fill(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8],
+    offset: u64,
+    row: u64
+) -> u8
+    requires row < |rtypes|::MAX_DFA_STATES
+    terminates?
+{
+    fill_edge(program, scratch, input, offset, row);
+    dfa_is_match(program, scratch, input, offset, row)
+}
+
+machine dfa_is_match(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    input: @[u8],
+    offset: u64,
+    state_id: u64
+) -> u8
+    terminates?
+{
+    let row: u64 = state_id & 63;
+    let is_in_bounds: bool8 = offset < input.length;
+    let edge: u8 = match is_in_bounds {
+        true -> scratch.dfa.rows[row].bytes[input[offset] as u64],
+        false -> scratch.dfa.eof[row]
+    };
+    let next_id: u64 = (edge & 63u8) as u64;
+    transition {
+        is_in_bounds && next_id != 0u64 && edge < 192u8 -> dfa_is_match(program, scratch, input, offset +% 1, next_id),
+        edge == 0u8 -> dfa_is_match_fill(program, scratch, input, offset, row),
+        edge == |rtypes|::DFA_MISS -> 0u8,
+        edge >= 192u8 && edge < |rtypes|::DFA_FULL -> 1u8,
+        _ -> 2u8
+    }
+}
+
+public machine is_match_line_prepared_ascii(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    line: @[u8],
+    dfa_ok: bool8,
+    known_ascii: bool8
+) -> bool8
+    terminates?
+{
+    let matched: bool8 = match {
+        dfa_ok && scratch.dfa.bits.accept != 0 -> {
+            match !known_ascii && scratch.dfa.uses_unicode && !|unicode|::is_pure_ascii(line) {
+                true -> |vm|::vm_is_match(program, scratch, line),
+                false -> shift_or_match(@scratch.dfa.bits, line, 0, scratch.dfa.bits.initial, scratch.dfa.bits.no_loop, scratch.dfa.bits.accept)
+            }
+        },
+        // Row 1 is the empty frontier with a non-|rtypes|::word predecessor.
+        dfa_ok -> {
+            match dfa_is_match(program, scratch, line, 0u64, 1u64) {
+                0u8 -> false,
+                1u8 -> true,
+                _ -> |vm|::vm_is_match(program, scratch, line)
+            }
+        },
+        _ -> |vm|::vm_is_match(program, scratch, line)
+    };
+    matched
+}
+
+public machine is_match_line_prepared(
+    program: @|rtypes|::RegexProgram,
+    scratch: @mutable |rtypes|::RegexScratch,
+    line: @[u8],
+    dfa_ok: bool8
+) -> bool8
+    terminates?
+{
+    is_match_line_prepared_ascii(program, scratch, line, dfa_ok, false)
+}
