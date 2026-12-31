@@ -1,0 +1,840 @@
+// Benchmark execution engine: per-tool CLI argument builder, warmup + streaming
+// output parity verification against ripgrep, and interleaved round-robin timing
+// with median and interquartile range (IQR) dispersion tracking.
+
+use support.omg;
+use bench/types.omg;
+use {omega}/language/core/process/program_launch.omg as launch_auth;
+use {system}/time/time_host.omg;
+
+const MAX_ARGS: u64 = 28u64;
+
+// Check whether `tool_id` supports the feature flags requested by `spec`.
+machine tool_supports_case(
+    tool_id: u64,
+    spec: @|types|::CaseSpec
+) -> bool8
+    reaches none
+{
+    let flags: u32 = spec.flags;
+    transition tool_id == |types|::TOOL_RAWGREP {
+        true ->
+            spec.glob.length == 0u64 && (flags & (|types|::FLAG_COUNT_MATCHES | |types|::FLAG_ONLY_MATCHES | |types|::FLAG_PATTERN_FILE | |types|::FLAG_LIST_FILES | |types|::FLAG_CONTEXT_2)) == 0u32,
+        false -> true
+    }
+}
+
+// Build per-tool command arguments into `args_out` and return argument count.
+public machine build_tool_args(
+    tool_id: u64,
+    spec: @|types|::CaseSpec,
+    target_path: @[u8],
+    single_thread: bool8,
+    args_out: @mutable [@[u8]; 28]
+) -> u64
+    ensures result <= MAX_ARGS
+    reaches none
+{
+    mutable count: u64 = 0u64;
+    let flags: u32 = spec.flags;
+    let is_list: bool8 = (flags & |types|::FLAG_LIST_FILES) != 0u32;
+    let is_patfile: bool8 = (flags & |types|::FLAG_PATTERN_FILE) != 0u32;
+    match tool_id {
+        0u64 -> {
+            // ogrep: full-word flags only.
+            count = push_arg(args_out, count, "--color=never");
+            count = push_arg(args_out, count, "--no-heading");
+            match single_thread {
+                true -> {
+                    count = push_arg(args_out, count, "--threads");
+                    count = push_arg(args_out, count, "1");
+                },
+                false -> {}
+            };
+            match spec.glob.length > 0u64 {
+                true -> {
+                    count = push_arg(args_out, count, "--glob");
+                    count = push_arg(args_out, count, spec.glob);
+                },
+                false -> {}
+            };
+            match is_list {
+                true -> {
+                    count = push_arg(args_out, count, "--list-files");
+                    count = push_arg(args_out, count, target_path);
+                },
+                false -> {
+                    match (flags & |types|::FLAG_LINE_NUMBER) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--show-line-numbers");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_IGNORE_CASE) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--ignore-case");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_WORD) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--whole-word");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_LITERAL) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--literal");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_COUNT_LINES) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--count-lines");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_COUNT_MATCHES) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--count-matches");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_ONLY_MATCHES) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--only-matches");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_FILES_MATCH) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--list-matching-files");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_CONTEXT_2) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--context");
+                            count = push_arg(args_out, count, "2");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_NO_UNICODE) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--no-unicode");
+                        },
+                        false -> {}
+                    };
+                    match is_patfile {
+                        true -> {
+                            count = push_arg(args_out, count, "--pattern-file");
+                            count = push_arg(args_out, count, spec.pattern);
+                            count = push_arg(args_out, count, "--");
+                            count = push_arg(args_out, count, target_path);
+                        },
+                        false -> {
+                            count = push_arg(args_out, count, "--");
+                            count = push_arg(args_out, count, spec.pattern);
+                            count = push_arg(args_out, count, target_path);
+                        }
+                    };
+                }
+            };
+        },
+        1u64 -> {
+            // bgrep: ripgrep-compatible flags + --no-cache for fair uncached comparisons.
+            count = push_arg(args_out, count, "--no-config");
+            count = push_arg(args_out, count, "--no-cache");
+            count = push_arg(args_out, count, "--color=never");
+            count = push_arg(args_out, count, "--no-heading");
+            match single_thread {
+                true -> {
+                    count = push_arg(args_out, count, "-j");
+                    count = push_arg(args_out, count, "1");
+                },
+                false -> {}
+            };
+            count = push_rg_style_flags(args_out, count, spec, target_path, is_list, is_patfile);
+        },
+        2u64 -> {
+            // ripgrep
+            count = push_arg(args_out, count, "--no-config");
+            count = push_arg(args_out, count, "--color=never");
+            count = push_arg(args_out, count, "--no-heading");
+            match single_thread {
+                true -> {
+                    count = push_arg(args_out, count, "-j");
+                    count = push_arg(args_out, count, "1");
+                },
+                false -> {}
+            };
+            count = push_rg_style_flags(args_out, count, spec, target_path, is_list, is_patfile);
+        },
+        3u64 -> {
+            // ugrep
+            count = push_arg(args_out, count, "--color=never");
+            count = push_arg(args_out, count, "--no-heading");
+            match spec.is_dir {
+                true -> {
+                    count = push_arg(args_out, count, "-r");
+                    match (flags & |types|::FLAG_RESPECT_GITIGNORE) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "--ignore-files");
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match single_thread {
+                true -> {
+                    count = push_arg(args_out, count, "-J");
+                    count = push_arg(args_out, count, "1");
+                },
+                false -> {}
+            };
+            match spec.glob.length > 0u64 {
+                true -> {
+                    count = push_arg(args_out, count, "--include");
+                    count = push_arg(args_out, count, spec.glob);
+                },
+                false -> {}
+            };
+            match is_list {
+                true -> {
+                    count = push_arg(args_out, count, "-l");
+                    count = push_arg(args_out, count, "");
+                    count = push_arg(args_out, count, target_path);
+                },
+                false -> {
+                    match (flags & |types|::FLAG_LINE_NUMBER) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-n");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_IGNORE_CASE) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-i");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_WORD) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-w");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_LITERAL) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-F");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_COUNT_LINES) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-c");
+                            match spec.is_dir {
+                                true -> {
+                                    count = push_arg(args_out, count, "--min-count=1");
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_COUNT_MATCHES) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-co");
+                            match spec.is_dir {
+                                true -> {
+                                    count = push_arg(args_out, count, "--min-count=1");
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_ONLY_MATCHES) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-o");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_FILES_MATCH) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-l");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_CONTEXT_2) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-C");
+                            count = push_arg(args_out, count, "2");
+                        },
+                        false -> {}
+                    };
+                    match (flags & |types|::FLAG_NO_UNICODE) != 0u32 {
+                        true -> {
+                            count = push_arg(args_out, count, "-U");
+                        },
+                        false -> {}
+                    };
+                    match is_patfile {
+                        true -> {
+                            count = push_arg(args_out, count, "-f");
+                            count = push_arg(args_out, count, spec.pattern);
+                            count = push_arg(args_out, count, target_path);
+                        },
+                        false -> {
+                            count = push_arg(args_out, count, "-e");
+                            count = push_arg(args_out, count, spec.pattern);
+                            count = push_arg(args_out, count, target_path);
+                        }
+                    };
+                }
+            };
+        },
+        _ -> {
+            // rawgrep
+            match (flags & |types|::FLAG_IGNORE_CASE) != 0u32 {
+                true -> {
+                    count = push_arg(args_out, count, "-i");
+                },
+                false -> {}
+            };
+            match (flags & |types|::FLAG_LITERAL) != 0u32 {
+                true -> {
+                    count = push_arg(args_out, count, "-F");
+                },
+                false -> {}
+            };
+            count = push_arg(args_out, count, spec.pattern);
+            count = push_arg(args_out, count, target_path);
+        }
+    };
+    |support|::min_u64(count, MAX_ARGS)
+
+    machine push_arg(
+        args: @mutable [@[u8]; 28],
+        count: u64,
+        val: @[u8]
+    ) -> u64
+        ensures result <= MAX_ARGS
+        reaches none
+    {
+        let result_value: u64 = match count < MAX_ARGS {
+            true -> {
+                args[count] = val;
+                count + 1u64
+            },
+            false -> MAX_ARGS
+        };
+        result_value
+    }
+
+    machine push_rg_style_flags(
+        args: @mutable [@[u8]; 28],
+        start_count: u64,
+        spec: @|types|::CaseSpec,
+        target_path: @[u8],
+        is_list: bool8,
+        is_patfile: bool8
+    ) -> u64
+        ensures result <= MAX_ARGS
+        reaches none
+    {
+        mutable count: u64 = |support|::min_u64(start_count, MAX_ARGS);
+        let flags: u32 = spec.flags;
+        match spec.glob.length > 0u64 {
+            true -> {
+                count = push_arg(args, count, "-g");
+                count = push_arg(args, count, spec.glob);
+            },
+            false -> {}
+        };
+        match is_list {
+            true -> {
+                count = push_arg(args, count, "--files");
+                count = push_arg(args, count, target_path);
+            },
+            false -> {
+                match (flags & |types|::FLAG_LINE_NUMBER) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "-n");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_IGNORE_CASE) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "-i");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_WORD) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "-w");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_LITERAL) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "-F");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_COUNT_LINES) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "-c");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_COUNT_MATCHES) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "--count-matches");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_ONLY_MATCHES) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "-o");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_FILES_MATCH) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "-l");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_CONTEXT_2) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "-C");
+                        count = push_arg(args, count, "2");
+                    },
+                    false -> {}
+                };
+                match (flags & |types|::FLAG_NO_UNICODE) != 0u32 {
+                    true -> {
+                        count = push_arg(args, count, "--no-unicode");
+                    },
+                    false -> {}
+                };
+                match is_patfile {
+                    true -> {
+                        count = push_arg(args, count, "-f");
+                        count = push_arg(args, count, spec.pattern);
+                        count = push_arg(args, count, "--");
+                        count = push_arg(args, count, target_path);
+                    },
+                    false -> {
+                        count = push_arg(args, count, "--");
+                        count = push_arg(args, count, spec.pattern);
+                        count = push_arg(args, count, target_path);
+                    }
+                };
+            }
+        };
+        |support|::min_u64(count, MAX_ARGS)
+    }
+}
+
+machine sort_times_u64(
+    samples: @mutable [u64; 25],
+    sample_count: u64
+)
+    requires sample_count <= 25u64
+    reaches none
+{
+    outer(samples, sample_count, 1u64);
+
+    machine outer(
+        array: @mutable [u64; 25],
+        sample_count: u64,
+        entry_index: u64
+    )
+        requires sample_count <= 25u64 && entry_index <= 25u64
+        reaches none
+        terminates by 25u64 - entry_index
+    {
+        match entry_index >= sample_count {
+            true -> {},
+            false -> {
+                let key_value: u64 = array[entry_index];
+                insert_down(array, entry_index, key_value);
+                outer(array, sample_count, entry_index + 1u64)
+            }
+        };
+    }
+
+    machine insert_down(
+        array: @mutable [u64; 25],
+        position: u64,
+        key_value: u64
+    )
+        requires position < 25u64
+        reaches none
+        terminates by position
+    {
+        match position == 0u64 {
+            true -> {
+                array[0u64] = key_value;
+            },
+            false -> {
+                let prev_value: u64 = array[position - 1u64];
+                match prev_value > key_value {
+                    true -> {
+                        array[position] = prev_value;
+                        insert_down(array, position - 1u64, key_value)
+                    },
+                    false -> {
+                        array[position] = key_value;
+                    }
+                }
+            }
+        };
+    }
+}
+
+machine record_quartiles(
+    samples: @mutable [u64; 25],
+    rounds: u64,
+    tool_id: u64,
+    out: @mutable |types|::CaseMeasurement
+)
+    requires rounds <= 25u64 && tool_id < |types|::TOOL_COUNT
+    reaches none
+{
+    match out.valid[tool_id] && rounds > 0u64 {
+        true -> {
+            sort_times_u64(samples, rounds);
+            let last_index: u64 = rounds - 1u64;
+            let p25_index: u64 = rounds / 4u64;
+            let mid_index: u64 = rounds / 2u64;
+            let p75_index: u64 = (rounds * 3u64) / 4u64;
+            out.min_ns[tool_id] = samples[0u64];
+            out.p25_ns[tool_id] = samples[p25_index];
+            out.median_ns[tool_id] = samples[mid_index];
+            out.p75_ns[tool_id] = samples[p75_index];
+            out.max_ns[tool_id] = samples[last_index];
+        },
+        false -> {}
+    };
+}
+
+// Run warmup + parity check + interleaved timed rounds for one case.
+public machine benchmark_single_case(
+    spec: @|types|::CaseSpec,
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    target_path: @[u8],
+    single_thread: bool8
+) -> |types|::CaseMeasurement
+    blocks?
+    terminates?
+    reaches |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    mutable out: |types|::CaseMeasurement;
+    blocks? warmup_pass(0u64, spec, reg, target_path, single_thread, @mutable out);
+
+    mutable samples_0: [u64; 25];
+    mutable samples_1: [u64; 25];
+    mutable samples_2: [u64; 25];
+    mutable samples_3: [u64; 25];
+    mutable samples_4: [u64; 25];
+    let rounds: u64 = |support|::min_u64(cfg.rounds, |types|::MAX_ROUNDS);
+    blocks? run_rounds(
+        0u64,
+        rounds,
+        spec,
+        reg,
+        target_path,
+        single_thread,
+        @out,
+        @mutable samples_0,
+        @mutable samples_1,
+        @mutable samples_2,
+        @mutable samples_3,
+        @mutable samples_4
+    );
+
+    record_quartiles(@mutable samples_0, rounds, |types|::TOOL_OGREP, @mutable out);
+    record_quartiles(@mutable samples_1, rounds, |types|::TOOL_BGREP, @mutable out);
+    record_quartiles(@mutable samples_2, rounds, |types|::TOOL_RG, @mutable out);
+    record_quartiles(@mutable samples_3, rounds, |types|::TOOL_UGREP, @mutable out);
+    record_quartiles(@mutable samples_4, rounds, |types|::TOOL_RAWGREP, @mutable out);
+
+    // Verify parity: ogrep vs rg (primary oracle), falling back to bgrep if rg unavailable.
+    let ref_id: u64 = match {
+        out.valid[|types|::TOOL_RG] -> |types|::TOOL_RG,
+        out.valid[|types|::TOOL_BGREP] -> |types|::TOOL_BGREP,
+        _ -> |types|::TOOL_COUNT
+    };
+    match out.valid[|types|::TOOL_OGREP] && ref_id < |types|::TOOL_COUNT {
+        true -> {
+            out.parity_checked = true;
+            let rc_ok: bool8 = out.exit_codes[|types|::TOOL_OGREP] == out.exit_codes[ref_id];
+            let og_content: u64 = match spec.is_dir && (spec.flags & |types|::FLAG_CONTEXT_2) != 0u32 {
+                true -> out.out_lines[|types|::TOOL_OGREP] -| out.out_sep_lines[|types|::TOOL_OGREP],
+                false -> out.out_lines[|types|::TOOL_OGREP]
+            };
+            let ref_content: u64 = match spec.is_dir && (spec.flags & |types|::FLAG_CONTEXT_2) != 0u32 {
+                true -> out.out_lines[ref_id] -| out.out_sep_lines[ref_id],
+                false -> out.out_lines[ref_id]
+            };
+            let lines_ok: bool8 = og_content == ref_content;
+            let exact_ok: bool8 = out.out_bytes[|types|::TOOL_OGREP] == out.out_bytes[ref_id] && out.out_hash[|types|::TOOL_OGREP] == out.out_hash[ref_id];
+            out.parity_ok = match spec.is_dir {
+                true -> rc_ok && lines_ok,
+                false -> rc_ok && lines_ok && exact_ok
+            };
+        },
+        false -> {
+            out.parity_checked = false;
+            out.parity_ok = true;
+        }
+    };
+    out
+
+    machine copy_wrapped_args(
+        source: @[@[u8]; 28],
+        argc: u64,
+        entry_index: u64,
+        destination: @mutable [@[u8]; 30]
+    )
+        requires argc <= MAX_ARGS && entry_index <= argc
+        reaches none
+        terminates by argc - entry_index
+    {
+        match entry_index == argc {
+            true -> {},
+            false -> {
+                destination[entry_index + 2u64] = source[entry_index];
+                copy_wrapped_args(source, argc, entry_index + 1u64, destination)
+            }
+        };
+    }
+
+    machine warmup_pass(
+        tool_id: u64,
+        spec: @|types|::CaseSpec,
+        reg: @|types|::ToolRegistry,
+        target_path: @[u8],
+        single_thread: bool8,
+        out: @mutable |types|::CaseMeasurement
+    )
+        requires tool_id <= |types|::TOOL_COUNT
+        blocks?
+        terminates?
+        reaches |launch_auth|::ProgramLaunch
+    {
+        match tool_id == |types|::TOOL_COUNT {
+            true -> {},
+            false -> {
+                let slot: @|types|::ToolSlot = @reg.slots[tool_id];
+                let can_run: bool8 = slot.active && slot.path_len > 0u64 && tool_supports_case(tool_id, spec);
+                match can_run {
+                    true -> {
+                        let exe: @[u8] = @slot.path_buf[0u64..|support|::min_u64(slot.path_len, |types|::PATH_BUF_CAP)];
+                        mutable args: [@[u8]; 28] = [
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            "",
+                            ""
+                        ];
+                        let argc: u64 = build_tool_args(tool_id, spec, target_path, single_thread, @mutable args);
+                        let run: |support|::HashRun = match reg.timeout_len > 0u64 {
+                            true -> {
+                                let timeout_exe: @[u8] = @reg.timeout_buf[0u64..|support|::min_u64(reg.timeout_len, |types|::PATH_BUF_CAP)];
+                                mutable wrapped: [@[u8]; 30] = [
+                                    "20",
+                                    exe,
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    ""
+                                ];
+                                copy_wrapped_args(@args, argc, 0u64, @mutable wrapped);
+                                blocks? |support|::run_hash_stream(timeout_exe, @wrapped[0u64..(argc + 2u64)], ".")
+                            },
+                            false -> blocks? |support|::run_hash_stream(exe, @args[0u64..argc], ".")
+                        };
+                        match {
+                            run.spawned && run.exit_code <= 1u32 -> {
+                                out.valid[tool_id] = true;
+                                out.timed_out[tool_id] = false;
+                                out.exit_codes[tool_id] = run.exit_code;
+                                out.out_bytes[tool_id] = run.stdout_bytes;
+                                out.out_lines[tool_id] = run.stdout_lines;
+                                out.out_sep_lines[tool_id] = run.sep_lines;
+                                out.out_hash[tool_id] = run.fnv1a_hash;
+                            },
+                            run.spawned && run.exit_code == 124u32 -> {
+                                out.valid[tool_id] = false;
+                                out.timed_out[tool_id] = true;
+                            },
+                            _ -> {
+                                out.valid[tool_id] = false;
+                                out.timed_out[tool_id] = false;
+                            }
+                        };
+                    },
+                    false -> {
+                        out.valid[tool_id] = false;
+                        out.timed_out[tool_id] = false;
+                    }
+                };
+                blocks? warmup_pass(tool_id + 1u64, spec, reg, target_path, single_thread, out)
+            }
+        };
+    }
+
+    machine run_rounds(
+        round_index: u64,
+        rounds: u64,
+        spec: @|types|::CaseSpec,
+        reg: @|types|::ToolRegistry,
+        target_path: @[u8],
+        single_thread: bool8,
+        out: @|types|::CaseMeasurement,
+        samples_0: @mutable [u64; 25],
+        samples_1: @mutable [u64; 25],
+        samples_2: @mutable [u64; 25],
+        samples_3: @mutable [u64; 25],
+        samples_4: @mutable [u64; 25]
+    )
+        requires rounds <= |types|::MAX_ROUNDS && round_index <= rounds
+        blocks?
+        terminates?
+        reaches |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+    {
+        match round_index == rounds {
+            true -> {},
+            false -> {
+                samples_0[round_index] = blocks? time_one_tool(|types|::TOOL_OGREP, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_OGREP]);
+                samples_1[round_index] = blocks? time_one_tool(|types|::TOOL_BGREP, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_BGREP]);
+                samples_2[round_index] = blocks? time_one_tool(|types|::TOOL_RG, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_RG]);
+                samples_3[round_index] = blocks? time_one_tool(|types|::TOOL_UGREP, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_UGREP]);
+                samples_4[round_index] = blocks? time_one_tool(|types|::TOOL_RAWGREP, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_RAWGREP]);
+                blocks? run_rounds(
+                    round_index + 1u64,
+                    rounds,
+                    spec,
+                    reg,
+                    target_path,
+                    single_thread,
+                    out,
+                    samples_0,
+                    samples_1,
+                    samples_2,
+                    samples_3,
+                    samples_4
+                )
+            }
+        };
+    }
+
+    machine time_one_tool(
+        tool_id: u64,
+        spec: @|types|::CaseSpec,
+        reg: @|types|::ToolRegistry,
+        target_path: @[u8],
+        single_thread: bool8,
+        enabled: bool8
+    ) -> u64
+        requires tool_id < |types|::TOOL_COUNT
+        blocks?
+        terminates?
+        reaches |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+    {
+        let result_value: u64 = match !enabled {
+            true -> 0u64,
+            false -> {
+                let slot: @|types|::ToolSlot = @reg.slots[tool_id];
+                let exe: @[u8] = @slot.path_buf[0u64..|support|::min_u64(slot.path_len, |types|::PATH_BUF_CAP)];
+                mutable args: [@[u8]; 28] = [
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    ""
+                ];
+                let argc: u64 = build_tool_args(tool_id, spec, target_path, single_thread, @mutable args);
+                let run: |support|::TimedRun = blocks? |support|::run_timed_pipe(exe, @args[0u64..argc], ".");
+                run.elapsed_ns
+            }
+        };
+        result_value
+    }
+}

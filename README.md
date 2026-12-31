@@ -376,13 +376,26 @@ export PATH="$HOME/.local/bin:$PATH"
 ogrep --version
 ```
 
-## Testing
+## Testing & Multi-Corpus Benchmark Suite
 
-Run all `7` registered Omega Psi unit test suites (`cli`, `output`, `literal`, `regex`+`unicode`, `walker`, `glob`, `teddy`) and the pure-Omega differential oracle against `ripgrep 16.0.0`:
+Run all `8` registered Omega Psi unit test suites (`cli`, `output`, `literal`, `regex`+`unicode`, `walker`, `glob`, `teddy`, `scan_dispatcher`) and the pure-Omega differential oracle against `ripgrep 16.0.0`:
 
-```powershell
-& $env:OMEGA_COMPILER run --tests build.omg
-.\target\release\tools\omega-program.exe oracle --ogrep .\dist\windows_x86_64\ogrep.exe --rg rg
+```sh
+"$OMEGA_COMPILER" run --tests build.omg
+./target/release/tools/ogrep_tools oracle --ogrep ./dist/linux_x86_64/ogrep --rg rg
+```
+
+Run the pure-Omega multi-corpus benchmark suite (`ogrep_tools suite`), which downloads pinned real codebases (`torvalds/linux v6.12`, `python/cpython v3.13.1`, `golang/go go1.23.4`, `microsoft/TypeScript v5.7.2`, `rust-lang/rust 1.84.0`) and competitor releases (`ripgrep`, `bgrep`, `ugrep`, `rawgrep`) into gitignored `.bench_cache/`, generates deterministic synthetic log/stress corpora on demand, verifies streaming `rg` parity on every case, and reports separate **Real-World Headline** vs **Diagnostic & Stress** rollups (median + IQR + geometric mean):
+
+```sh
+# Fast offline self-test exercising all 6 suites (zero downloads, < 20s):
+./target/release/tools/ogrep_tools suite --ogrep ./dist/linux_x86_64/ogrep --smoke --rounds 3
+
+# Real-world headline suites (Linux C + Polyglot + 1.05 GB Single-File + 256 MiB NDJSON Logs):
+./target/release/tools/ogrep_tools suite --ogrep ./dist/linux_x86_64/ogrep --suite headline --rounds 5 --markdown bench.md --json bench.json
+
+# Full 98-case suite (Headline + SIMD Kernels + Minified/UTF-8/Adversarial/.gitignore/-f Stress):
+./target/release/tools/ogrep_tools suite --ogrep ./dist/linux_x86_64/ogrep --suite all --ephemeral --rounds 5
 ```
 
 ## Implementation
@@ -409,11 +422,12 @@ See [source/README.md](source/README.md) for the layered subsystem map and depen
 | `source/subsystems/platform/threads.omg` | Anchor | Windows L3-CCD affinity pinning, Linux pthreads, and Darwin P-core QoS worker pools |
 | `source/subsystems/platform/windows_io.omg` | Support | Windows `CreateFileW`/`NtOpenFile`/`NtReadFile`/`NtQueryDirectoryFile` backend |
 | `source/subsystems/platform/posix_io.omg` | Support | Linux/macOS 64 KiB `getdents64`/`getdirentries64` batching and zero-`memset` relative `openat` |
-| `source/tests.omg` | Support | Registered Omega Psi unit test suites (`7/7`) |
+| `source/tests.omg` | Support | Registered Omega Psi unit test suites (`8/8`) |
 | `tools/build.omg` | Tool | Build plan for pure-safe `ogrep_tools` (zero `Unsafe`, zero Python) |
-| `tools/tools.omg` | Tool | Subcommand router (`build-all`, `oracle`, `bench`) |
+| `tools/tools.omg` | Tool | Subcommand router (`build-all`, `oracle`, `bench`, `suite`) |
 | `tools/build_all.omg` | Tool | 6-target cross-platform build packager |
 | `tools/oracle.omg` | Tool | Pure-Omega differential test suite and `hyperfine` benchmark runner against `ripgrep 16.0.0` |
+| `tools/bench_suite.omg` + `tools/bench/` | Tool | Modular multi-corpus benchmark suite (`types`, `corpora`, `synth`, `catalog`, `runner`, `report`) |
 
 ## License
 

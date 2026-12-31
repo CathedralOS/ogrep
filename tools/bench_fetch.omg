@@ -175,7 +175,7 @@ machine fetch_url_text(
     }
 }
 
-machine download_to_file(
+public machine download_to_file(
     curl_exe: @[u8],
     url: @[u8],
     dest_path: @[u8]

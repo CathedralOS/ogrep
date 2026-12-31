@@ -1,0 +1,565 @@
+// Markdown + JSON reporting with IQR dispersion, per-section geometric means,
+// and separate Real-World Headline vs Diagnostic/Stress rollups.
+
+use platform.omg as host_platform;
+use support.omg;
+use bench/types.omg;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {system}/console/console.omg;
+
+public machine emit_line(
+    line: @[u8],
+    md_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+)
+    reaches |proc_auth|::StandardOutput
+{
+    |console|::Console::write_line(line);
+    let current: u64 = |support|::min_u64(rep.md_len, md_buf.length);
+    let pos1: u64 = |support|::push_bytes(md_buf, current, line);
+    rep.md_len = |support|::push_byte(md_buf, pos1, 10u8);
+}
+
+public machine write_report_header(
+    cfg: @|types|::SuiteConfig,
+    reg: @|types|::ToolRegistry,
+    corpora: @|types|::CorpusSet,
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable line: [u8; 512];
+    let h0: u64 = |support|::copy_slice(@mutable line[..], "# ogrep-tools Multi-Corpus Benchmark Profile (");
+    let h1: u64 = |support|::push_bytes(@mutable line[..], h0, |host_platform|::HostPlatform::platform_label());
+    let h2: u64 = |support|::push_bytes(@mutable line[..], h1, ", ");
+    let h3: u64 = |support|::push_u64(@mutable line[..], h2, cfg.rounds);
+    let h4: u64 = |support|::push_bytes(@mutable line[..], h3, " interleaved rounds, median + IQR)");
+    emit_line(@line[0u64..h4], md_buf, rep);
+    emit_line("", md_buf, rep);
+
+    emit_tool_line("ogrep", @reg.slots[|types|::TOOL_OGREP], md_buf, rep);
+    emit_tool_line("bgrep", @reg.slots[|types|::TOOL_BGREP], md_buf, rep);
+    emit_tool_line("rg", @reg.slots[|types|::TOOL_RG], md_buf, rep);
+    emit_tool_line("ugrep", @reg.slots[|types|::TOOL_UGREP], md_buf, rep);
+    emit_tool_line("rawgrep", @reg.slots[|types|::TOOL_RAWGREP], md_buf, rep);
+
+    match corpora.linux_single_bytes > 0u64 {
+        true -> {
+            let mib: u64 = corpora.linux_single_bytes / 0x0010_0000u64;
+            let c0: u64 = |support|::copy_slice(@mutable line[..], "- Single-file Linux C corpus: ");
+            let c1: u64 = |support|::push_u64(@mutable line[..], c0, mib);
+            let c2: u64 = |support|::push_bytes(@mutable line[..], c1, " MiB (");
+            let c3: u64 = |support|::push_u64(@mutable line[..], c2, corpora.linux_single_bytes);
+            let c4: u64 = |support|::push_bytes(@mutable line[..], c3, " bytes)");
+            emit_line(@line[0u64..c4], md_buf, rep);
+        },
+        false -> {}
+    };
+    match corpora.logs_bytes > 0u64 {
+        true -> {
+            let mib: u64 = corpora.logs_bytes / 0x0010_0000u64;
+            let c0: u64 = |support|::copy_slice(@mutable line[..], "- Structured NDJSON logs corpus: ");
+            let c1: u64 = |support|::push_u64(@mutable line[..], c0, mib);
+            let c2: u64 = |support|::push_bytes(@mutable line[..], c1, " MiB");
+            emit_line(@line[0u64..c2], md_buf, rep);
+        },
+        false -> {}
+    };
+    emit_line("", md_buf, rep);
+
+    let j0: u64 = |support|::copy_slice(json_buf, "{\n  \"platform\": \"");
+    let j1: u64 = |support|::push_bytes(json_buf, j0, |host_platform|::HostPlatform::platform_label());
+    let j2: u64 = |support|::push_bytes(json_buf, j1, "\",\n  \"rounds\": ");
+    let j3: u64 = |support|::push_u64(json_buf, j2, cfg.rounds);
+    let j4: u64 = |support|::push_bytes(json_buf, j3, ",\n  \"single_bytes\": ");
+    let j5: u64 = |support|::push_u64(json_buf, j4, corpora.linux_single_bytes);
+    let j6: u64 = |support|::push_bytes(json_buf, j5, ",\n  \"logs_bytes\": ");
+    let j7: u64 = |support|::push_u64(json_buf, j6, corpora.logs_bytes);
+    let j8: u64 = |support|::push_bytes(json_buf, j7, ",\n  \"results\": [\n");
+    rep.json_len = j8;
+
+    machine emit_tool_line(
+        label: @[u8],
+        slot: @|types|::ToolSlot,
+        md_buf: @mutable [u8],
+        rep: @mutable |types|::ReportBuffers
+    )
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable buf: [u8; 384];
+        let p0: u64 = |support|::copy_slice(@mutable buf[..], "- **");
+        let p1: u64 = |support|::push_bytes(@mutable buf[..], p0, label);
+        let p2: u64 = |support|::push_bytes(@mutable buf[..], p1, "**: ");
+        let p_end: u64 = match slot.active {
+            true -> {
+                let a0: u64 = |support|::push_bytes(@mutable buf[..], p2, @slot.ver_buf[0u64..|support|::min_u64(slot.ver_len, 64u64)]);
+                let a1: u64 = |support|::push_bytes(@mutable buf[..], a0, " (`");
+                let a2: u64 = |support|::push_bytes(@mutable buf[..], a1, @slot.path_buf[0u64..|support|::min_u64(slot.path_len, |types|::PATH_BUF_CAP)]);
+                |support|::push_bytes(@mutable buf[..], a2, "`)")
+            },
+            false ->
+                match slot.note_len > 0u64 {
+                    true -> {
+                        let n0: u64 = |support|::push_bytes(@mutable buf[..], p2, @slot.ver_buf[0u64..|support|::min_u64(slot.ver_len, 64u64)]);
+                        let n1: u64 = |support|::push_bytes(@mutable buf[..], n0, " - ");
+                        |support|::push_bytes(@mutable buf[..], n1, @slot.note_buf[0u64..|support|::min_u64(slot.note_len, 128u64)])
+                    },
+                    false -> |support|::push_bytes(@mutable buf[..], p2, "not installed / unavailable")
+                }
+        };
+        emit_line(@buf[0u64..p_end], md_buf, rep);
+    }
+}
+
+public machine print_table_header(
+    title: @[u8],
+    show_gbs: bool8,
+    md_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable hdr: [u8; 256];
+    let h0: u64 = |support|::copy_slice(@mutable hdr[..], "## ");
+    let h1: u64 = |support|::push_bytes(@mutable hdr[..], h0, title);
+    emit_line(@hdr[0u64..h1], md_buf, rep);
+    emit_line("", md_buf, rep);
+    match show_gbs {
+        true -> {
+            emit_line("| Case | ogrep (ms) | IQR | ogrep (GB/s) | bgrep (ms) | rg (ms) | ugrep (ms) | vs bgrep | vs rg | vs ugrep | Parity |", md_buf, rep);
+            emit_line("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|", md_buf, rep);
+        },
+        false -> {
+            emit_line("| Case | ogrep (ms) | IQR | bgrep (ms) | rg (ms) | ugrep (ms) | vs bgrep | vs rg | vs ugrep | Parity |", md_buf, rep);
+            emit_line("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|", md_buf, rep);
+        }
+    };
+}
+
+machine append_geomean_label(
+    dst: @mutable [u8],
+    offset: u64,
+    log2_sum: i64,
+    cmp_count: u64
+) -> u64
+    requires offset <= dst.length
+    ensures result <= dst.length
+    reaches none
+{
+    let result_pos: u64 = match cmp_count == 0u64 {
+        true -> |support|::push_bytes(dst, offset, "N/A"),
+        false -> {
+            let safe_count: u64 = |support|::min_u64(cmp_count, 0x00FF_FFFFu64);
+            let denom_i64: i64 = match safe_count > 0u64 && safe_count <= 0x00FF_FFFFu64 {
+                true -> safe_count as i64,
+                false -> 1i64
+            };
+            let avg_q16: i64 = log2_sum / denom_i64;
+            let hundredths: u64 = |types|::exp2_q16_to_hundredths(avg_q16);
+            let p1: u64 = |support|::append_fixed2(dst, offset, hundredths);
+            |support|::push_byte(dst, p1, 120u8)
+        }
+    };
+    result_pos
+}
+
+public machine print_section_footer(
+    stats: @|types|::SectionStats,
+    md_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable line: [u8; 384];
+    let p0: u64 = |support|::copy_slice(@mutable line[..], "*Section summary: ogrep beat rg ");
+    let p1: u64 = |support|::push_u64(@mutable line[..], p0, stats.beat_rg);
+    let p2: u64 = |support|::push_byte(@mutable line[..], p1, 47u8);
+    let p3: u64 = |support|::push_u64(@mutable line[..], p2, stats.cmp_rg);
+    let p4: u64 = |support|::push_bytes(@mutable line[..], p3, " (geomean ");
+    let p5: u64 = append_geomean_label(@mutable line[..], p4, stats.log2_rg_sum, stats.cmp_rg);
+    let p6: u64 = |support|::push_bytes(@mutable line[..], p5, "), bgrep ");
+    let p7: u64 = |support|::push_u64(@mutable line[..], p6, stats.beat_bgrep);
+    let p8: u64 = |support|::push_byte(@mutable line[..], p7, 47u8);
+    let p9: u64 = |support|::push_u64(@mutable line[..], p8, stats.cmp_bgrep);
+    let p10: u64 = |support|::push_bytes(@mutable line[..], p9, " (geomean ");
+    let p11: u64 = append_geomean_label(@mutable line[..], p10, stats.log2_bgrep_sum, stats.cmp_bgrep);
+    let p12: u64 = |support|::push_bytes(@mutable line[..], p11, "), ugrep ");
+    let p13: u64 = |support|::push_u64(@mutable line[..], p12, stats.beat_ugrep);
+    let p14: u64 = |support|::push_byte(@mutable line[..], p13, 47u8);
+    let p15: u64 = |support|::push_u64(@mutable line[..], p14, stats.cmp_ugrep);
+    let p16: u64 = |support|::push_bytes(@mutable line[..], p15, " (geomean ");
+    let p17: u64 = append_geomean_label(@mutable line[..], p16, stats.log2_ugrep_sum, stats.cmp_ugrep);
+    let p18: u64 = |support|::push_bytes(@mutable line[..], p17, ").*");
+    emit_line("", md_buf, rep);
+    emit_line(@line[0u64..p18], md_buf, rep);
+    emit_line("", md_buf, rep);
+}
+
+machine append_ms_cell(
+    dst: @mutable [u8],
+    offset: u64,
+    valid: bool8,
+    timed_out: bool8,
+    elapsed_ns: u64
+) -> u64
+    requires offset <= dst.length
+    ensures result <= dst.length
+    reaches none
+{
+    let result_pos: u64 = match {
+        timed_out -> |support|::push_bytes(dst, offset, " >20s |"),
+        !valid -> |support|::push_bytes(dst, offset, " N/A |"),
+        _ -> {
+            let hundredths_ms: u64 = (elapsed_ns +| 5000u64) / 10000u64;
+            let pos1: u64 = |support|::push_byte(dst, offset, 32u8);
+            let pos2: u64 = |support|::append_fixed2(dst, pos1, hundredths_ms);
+            |support|::push_bytes(dst, pos2, " |")
+        }
+    };
+    result_pos
+}
+
+machine append_iqr_cell(
+    dst: @mutable [u8],
+    offset: u64,
+    valid: bool8,
+    median_ns: u64,
+    p25_ns: u64,
+    p75_ns: u64
+) -> u64
+    requires offset <= dst.length
+    ensures result <= dst.length
+    reaches none
+{
+    let result_pos: u64 = match !valid || median_ns == 0u64 {
+        true -> |support|::push_bytes(dst, offset, " - |"),
+        false -> {
+            let iqr_ns: u64 = p75_ns -| p25_ns;
+            let pct_tenths: u64 = match iqr_ns <= 18446744073709551u64 {
+                true -> (iqr_ns *| 1000u64) / median_ns,
+                false -> (iqr_ns / median_ns) *| 1000u64
+            };
+            let whole_pct: u64 = (pct_tenths +| 5u64) / 10u64;
+            let pos1: u64 = |support|::push_byte(dst, offset, 32u8);
+            let pos2: u64 = |support|::push_u64(dst, pos1, whole_pct);
+            |support|::push_bytes(dst, pos2, "% |")
+        }
+    };
+    result_pos
+}
+
+machine append_gbs_cell(
+    dst: @mutable [u8],
+    offset: u64,
+    valid: bool8,
+    byte_count: u64,
+    elapsed_ns: u64
+) -> u64
+    requires offset <= dst.length
+    ensures result <= dst.length
+    reaches none
+{
+    let result_pos: u64 = match !valid || elapsed_ns == 0u64 || byte_count == 0u64 {
+        true -> |support|::push_bytes(dst, offset, " N/A |"),
+        false -> {
+            let hundredths_gbs: u64 = match byte_count <= 184467440737095516u64 {
+                true -> (byte_count *| 100u64) / elapsed_ns,
+                false -> (byte_count / elapsed_ns) *| 100u64
+            };
+            let pos1: u64 = |support|::push_byte(dst, offset, 32u8);
+            let pos2: u64 = |support|::append_fixed2(dst, pos1, hundredths_gbs);
+            |support|::push_bytes(dst, pos2, " |")
+        }
+    };
+    result_pos
+}
+
+machine append_ratio_cell(
+    dst: @mutable [u8],
+    offset: u64,
+    og_valid: bool8,
+    og_ns: u64,
+    ref_valid: bool8,
+    ref_ns: u64
+) -> u64
+    requires offset <= dst.length
+    ensures result <= dst.length
+    reaches none
+{
+    let result_pos: u64 = match !og_valid || !ref_valid || og_ns == 0u64 {
+        true -> |support|::push_bytes(dst, offset, " N/A |"),
+        false -> {
+            let hundredths_x: u64 = match ref_ns <= 184467440737095516u64 {
+                true -> (ref_ns *| 100u64) / og_ns,
+                false -> (ref_ns / og_ns) *| 100u64
+            };
+            let pos1: u64 = |support|::push_byte(dst, offset, 32u8);
+            let pos2: u64 = |support|::append_fixed2(dst, pos1, hundredths_x);
+            |support|::push_bytes(dst, pos2, "x |")
+        }
+    };
+    result_pos
+}
+
+public machine record_and_emit_row(
+    spec: @|types|::CaseSpec,
+    meas: @|types|::CaseMeasurement,
+    corpus_bytes: u64,
+    mode_tag: @[u8],
+    category_tag: @[u8],
+    show_gbs: bool8,
+    stats: @mutable |types|::SectionStats,
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+)
+    reaches |proc_auth|::StandardOutput
+{
+    stats.total = stats.total +| 1u64;
+    let og_valid: bool8 = meas.valid[|types|::TOOL_OGREP];
+    let og_ns: u64 = meas.median_ns[|types|::TOOL_OGREP];
+
+    match (og_valid || meas.timed_out[|types|::TOOL_OGREP]) && meas.valid[|types|::TOOL_RG] {
+        true -> {
+            stats.cmp_rg = stats.cmp_rg +| 1u64;
+            match og_valid && og_ns > 0u64 {
+                true -> {
+                    let ref_ns: u64 = meas.median_ns[|types|::TOOL_RG];
+                    stats.log2_rg_sum = stats.log2_rg_sum +| |types|::log2_ratio_q16(ref_ns, og_ns);
+                    match og_ns < ref_ns {
+                        true -> {
+                            stats.beat_rg = stats.beat_rg +| 1u64;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    match (og_valid || meas.timed_out[|types|::TOOL_OGREP]) && meas.valid[|types|::TOOL_BGREP] {
+        true -> {
+            stats.cmp_bgrep = stats.cmp_bgrep +| 1u64;
+            match og_valid && og_ns > 0u64 {
+                true -> {
+                    let ref_ns: u64 = meas.median_ns[|types|::TOOL_BGREP];
+                    stats.log2_bgrep_sum = stats.log2_bgrep_sum +| |types|::log2_ratio_q16(ref_ns, og_ns);
+                    match og_ns < ref_ns {
+                        true -> {
+                            stats.beat_bgrep = stats.beat_bgrep +| 1u64;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    match (og_valid || meas.timed_out[|types|::TOOL_OGREP]) && meas.valid[|types|::TOOL_UGREP] {
+        true -> {
+            stats.cmp_ugrep = stats.cmp_ugrep +| 1u64;
+            match og_valid && og_ns > 0u64 {
+                true -> {
+                    let ref_ns: u64 = meas.median_ns[|types|::TOOL_UGREP];
+                    stats.log2_ugrep_sum = stats.log2_ugrep_sum +| |types|::log2_ratio_q16(ref_ns, og_ns);
+                    match og_ns < ref_ns {
+                        true -> {
+                            stats.beat_ugrep = stats.beat_ugrep +| 1u64;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+
+    match meas.parity_checked && !meas.parity_ok {
+        true -> {
+            stats.parity_failures = stats.parity_failures +| 1u64;
+        },
+        false -> {}
+    };
+
+    mutable row: [u8; 512];
+    let r0: u64 = |support|::copy_slice(@mutable row[..], "| `");
+    let r1: u64 = |support|::push_bytes(@mutable row[..], r0, spec.id);
+    let r2: u64 = |support|::push_bytes(@mutable row[..], r1, "` |");
+    let r3: u64 = append_ms_cell(@mutable row[..], r2, og_valid, meas.timed_out[|types|::TOOL_OGREP], og_ns);
+    let r4: u64 = append_iqr_cell(@mutable row[..], r3, og_valid, og_ns, meas.p25_ns[|types|::TOOL_OGREP], meas.p75_ns[|types|::TOOL_OGREP]);
+    let r5: u64 = match show_gbs {
+        true -> append_gbs_cell(@mutable row[..], r4, og_valid, corpus_bytes, og_ns),
+        false -> r4
+    };
+    let r6: u64 = append_ms_cell(
+        @mutable row[..],
+        r5,
+        meas.valid[|types|::TOOL_BGREP],
+        meas.timed_out[|types|::TOOL_BGREP],
+        meas.median_ns[|types|::TOOL_BGREP]
+    );
+    let r7: u64 = append_ms_cell(@mutable row[..], r6, meas.valid[|types|::TOOL_RG], meas.timed_out[|types|::TOOL_RG], meas.median_ns[|types|::TOOL_RG]);
+    let r8: u64 = append_ms_cell(
+        @mutable row[..],
+        r7,
+        meas.valid[|types|::TOOL_UGREP],
+        meas.timed_out[|types|::TOOL_UGREP],
+        meas.median_ns[|types|::TOOL_UGREP]
+    );
+    let r9: u64 = append_ratio_cell(@mutable row[..], r8, og_valid, og_ns, meas.valid[|types|::TOOL_BGREP], meas.median_ns[|types|::TOOL_BGREP]);
+    let r10: u64 = append_ratio_cell(@mutable row[..], r9, og_valid, og_ns, meas.valid[|types|::TOOL_RG], meas.median_ns[|types|::TOOL_RG]);
+    let r11: u64 = append_ratio_cell(@mutable row[..], r10, og_valid, og_ns, meas.valid[|types|::TOOL_UGREP], meas.median_ns[|types|::TOOL_UGREP]);
+    let parity_str: @[u8] = match {
+        meas.timed_out[|types|::TOOL_OGREP] -> " T/O |",
+        !meas.parity_checked -> " - |",
+        meas.parity_ok && !spec.is_dir -> " EXACT |",
+        meas.parity_ok -> " OK |",
+        _ -> " DIFF |"
+    };
+    let r12: u64 = |support|::push_bytes(@mutable row[..], r11, parity_str);
+    emit_line(@row[0u64..r12], md_buf, rep);
+
+    // Append JSON record with median + IQR bounds and category tag.
+    let jcur: u64 = |support|::min_u64(rep.json_len, json_buf.length);
+    let j0: u64 = match rep.json_rows > 0u64 {
+        true -> |support|::push_bytes(json_buf, jcur, ",\n    {\"category\": \""),
+        false -> |support|::push_bytes(json_buf, jcur, "    {\"category\": \"")
+    };
+    let j1: u64 = |support|::push_bytes(json_buf, j0, category_tag);
+    let j2: u64 = |support|::push_bytes(json_buf, j1, "\", \"mode\": \"");
+    let j3: u64 = |support|::push_bytes(json_buf, j2, mode_tag);
+    let j4: u64 = |support|::push_bytes(json_buf, j3, "\", \"id\": \"");
+    let j5: u64 = |support|::push_bytes(json_buf, j4, spec.id);
+    let j6: u64 = |support|::push_bytes(json_buf, j5, "\", \"ogrep_ns\": ");
+    let j7: u64 = |support|::push_u64(json_buf, j6, og_ns);
+    let j8: u64 = |support|::push_bytes(json_buf, j7, ", \"ogrep_p25_ns\": ");
+    let j9: u64 = |support|::push_u64(json_buf, j8, meas.p25_ns[|types|::TOOL_OGREP]);
+    let j10: u64 = |support|::push_bytes(json_buf, j9, ", \"ogrep_p75_ns\": ");
+    let j11: u64 = |support|::push_u64(json_buf, j10, meas.p75_ns[|types|::TOOL_OGREP]);
+    let j12: u64 = |support|::push_bytes(json_buf, j11, ", \"bgrep_ns\": ");
+    let j13: u64 = |support|::push_u64(json_buf, j12, meas.median_ns[|types|::TOOL_BGREP]);
+    let j14: u64 = |support|::push_bytes(json_buf, j13, ", \"rg_ns\": ");
+    let j15: u64 = |support|::push_u64(json_buf, j14, meas.median_ns[|types|::TOOL_RG]);
+    let j16: u64 = |support|::push_bytes(json_buf, j15, ", \"ugrep_ns\": ");
+    let j17: u64 = |support|::push_u64(json_buf, j16, meas.median_ns[|types|::TOOL_UGREP]);
+    let j18: u64 = |support|::push_bytes(json_buf, j17, ", \"lines\": ");
+    let j19: u64 = |support|::push_u64(json_buf, j18, meas.out_lines[|types|::TOOL_OGREP]);
+    let j20: u64 = |support|::push_bytes(json_buf, j19, ", \"parity\": \"");
+    let j21: u64 = match {
+        meas.timed_out[|types|::TOOL_OGREP] -> |support|::push_bytes(json_buf, j20, "timeout"),
+        !meas.parity_checked -> |support|::push_bytes(json_buf, j20, "unchecked"),
+        meas.parity_ok -> |support|::push_bytes(json_buf, j20, "ok"),
+        _ -> |support|::push_bytes(json_buf, j20, "diff")
+    };
+    let j22: u64 = |support|::push_bytes(json_buf, j21, "\"}");
+    rep.json_len = j22;
+    rep.json_rows = rep.json_rows +| 1u64;
+}
+
+machine emit_rollup_line(
+    label: @[u8],
+    stats: @|types|::SectionStats,
+    md_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+)
+    reaches |proc_auth|::StandardOutput
+{
+    mutable line: [u8; 512];
+    let p0: u64 = |support|::copy_slice(@mutable line[..], "- **");
+    let p1: u64 = |support|::push_bytes(@mutable line[..], p0, label);
+    let p2: u64 = |support|::push_bytes(@mutable line[..], p1, "** (");
+    let p3: u64 = |support|::push_u64(@mutable line[..], p2, stats.total);
+    let p4: u64 = |support|::push_bytes(@mutable line[..], p3, " cases): vs rg **");
+    let p5: u64 = append_geomean_label(@mutable line[..], p4, stats.log2_rg_sum, stats.cmp_rg);
+    let p6: u64 = |support|::push_bytes(@mutable line[..], p5, "** (");
+    let p7: u64 = |support|::push_u64(@mutable line[..], p6, stats.beat_rg);
+    let p8: u64 = |support|::push_byte(@mutable line[..], p7, 47u8);
+    let p9: u64 = |support|::push_u64(@mutable line[..], p8, stats.cmp_rg);
+    let p10: u64 = |support|::push_bytes(@mutable line[..], p9, ") | vs bgrep **");
+    let p11: u64 = append_geomean_label(@mutable line[..], p10, stats.log2_bgrep_sum, stats.cmp_bgrep);
+    let p12: u64 = |support|::push_bytes(@mutable line[..], p11, "** (");
+    let p13: u64 = |support|::push_u64(@mutable line[..], p12, stats.beat_bgrep);
+    let p14: u64 = |support|::push_byte(@mutable line[..], p13, 47u8);
+    let p15: u64 = |support|::push_u64(@mutable line[..], p14, stats.cmp_bgrep);
+    let p16: u64 = |support|::push_bytes(@mutable line[..], p15, ") | vs ugrep **");
+    let p17: u64 = append_geomean_label(@mutable line[..], p16, stats.log2_ugrep_sum, stats.cmp_ugrep);
+    let p18: u64 = |support|::push_bytes(@mutable line[..], p17, "** (");
+    let p19: u64 = |support|::push_u64(@mutable line[..], p18, stats.beat_ugrep);
+    let p20: u64 = |support|::push_byte(@mutable line[..], p19, 47u8);
+    let p21: u64 = |support|::push_u64(@mutable line[..], p20, stats.cmp_ugrep);
+    let p22: u64 = |support|::push_bytes(@mutable line[..], p21, ") | parity failures: ");
+    let p23: u64 = |support|::push_u64(@mutable line[..], p22, stats.parity_failures);
+    emit_line(@line[0u64..p23], md_buf, rep);
+}
+
+machine append_json_summary_obj(
+    json_buf: @mutable [u8],
+    offset: u64,
+    stats: @|types|::SectionStats
+) -> u64
+    requires offset <= json_buf.length
+    ensures result <= json_buf.length
+    reaches none
+{
+    let j0: u64 = |support|::push_bytes(json_buf, offset, "{\"total\": ");
+    let j1: u64 = |support|::push_u64(json_buf, j0, stats.total);
+    let j2: u64 = |support|::push_bytes(json_buf, j1, ", \"beat_rg\": ");
+    let j3: u64 = |support|::push_u64(json_buf, j2, stats.beat_rg);
+    let j4: u64 = |support|::push_bytes(json_buf, j3, ", \"cmp_rg\": ");
+    let j5: u64 = |support|::push_u64(json_buf, j4, stats.cmp_rg);
+    let j6: u64 = |support|::push_bytes(json_buf, j5, ", \"beat_bgrep\": ");
+    let j7: u64 = |support|::push_u64(json_buf, j6, stats.beat_bgrep);
+    let j8: u64 = |support|::push_bytes(json_buf, j7, ", \"cmp_bgrep\": ");
+    let j9: u64 = |support|::push_u64(json_buf, j8, stats.cmp_bgrep);
+    let j10: u64 = |support|::push_bytes(json_buf, j9, ", \"beat_ugrep\": ");
+    let j11: u64 = |support|::push_u64(json_buf, j10, stats.beat_ugrep);
+    let j12: u64 = |support|::push_bytes(json_buf, j11, ", \"cmp_ugrep\": ");
+    let j13: u64 = |support|::push_u64(json_buf, j12, stats.cmp_ugrep);
+    let j14: u64 = |support|::push_bytes(json_buf, j13, ", \"parity_failures\": ");
+    let j15: u64 = |support|::push_u64(json_buf, j14, stats.parity_failures);
+    |support|::push_byte(json_buf, j15, 125u8)
+}
+
+public machine finish_reports(
+    headline: @|types|::SectionStats,
+    diagnostic: @|types|::SectionStats,
+    overall: @|types|::SectionStats,
+    md_buf: @mutable [u8],
+    json_buf: @mutable [u8],
+    rep: @mutable |types|::ReportBuffers
+)
+    reaches |proc_auth|::StandardOutput
+{
+    emit_line("## Executive Summary", md_buf, rep);
+    emit_line("", md_buf, rep);
+    match headline.total > 0u64 {
+        true -> {
+            emit_rollup_line("Real-World Headline (Linux + Polyglot + Single + Logs)", headline, md_buf, rep);
+        },
+        false -> {}
+    };
+    match diagnostic.total > 0u64 {
+        true -> {
+            emit_rollup_line("Diagnostic & Stress (Kernels + Adversarial/UTF-8/Minified/Gitignore/-f)", diagnostic, md_buf, rep);
+        },
+        false -> {}
+    };
+    emit_rollup_line("Combined Overall", overall, md_buf, rep);
+
+    let jcur: u64 = |support|::min_u64(rep.json_len, json_buf.length);
+    let j1: u64 = |support|::push_bytes(json_buf, jcur, "\n  ],\n  \"headline_summary\": ");
+    let j2: u64 = append_json_summary_obj(json_buf, j1, headline);
+    let j3: u64 = |support|::push_bytes(json_buf, j2, ",\n  \"diagnostic_summary\": ");
+    let j4: u64 = append_json_summary_obj(json_buf, j3, diagnostic);
+    let j5: u64 = |support|::push_bytes(json_buf, j4, ",\n  \"summary\": ");
+    let j6: u64 = append_json_summary_obj(json_buf, j5, overall);
+    let j7: u64 = |support|::push_bytes(json_buf, j6, "\n}\n");
+    rep.json_len = j7;
+}
