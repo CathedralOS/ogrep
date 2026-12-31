@@ -6128,6 +6128,419 @@ machine shufti_mask64(
     m0 | (m1 << 32u64)
 }
 
+// L2-window Stage 1 SIMD candidate filter for direct ShiftOr regexes.
+// Precomputes shared Shufti nibble LUTs for a disjoint `(ClassA{run_a}, ClassB)`
+// motif so a single 32-byte AVX2 pass computes newlines, ClassA, and ClassB
+// from one load and emits only surviving candidate lines to Stage 2 DFA.
+public data MotifFilterPlan [copy] {
+    ready: bool8;
+    run_a: u64;
+    min_count: u64;
+    min_match_len: u64;
+    a_bits0: u64;
+    a_bits1: u64;
+    b_bits0: u64;
+    b_bits1: u64;
+    lo_a: |simd|::Lanes<u8, 32>;
+    lo_b: |simd|::Lanes<u8, 32>;
+    hi: |simd|::Lanes<u8, 32>;
+    nibble_mask: |simd|::Lanes<u8, 32>;
+    zero_vec: |simd|::Lanes<u8, 32>;
+    delim_vec: |simd|::Lanes<u8, 32>;
+}
+
+public data CandidateSpan [copy] {
+    start: u64;
+    end: u64;
+    line_num: u64;
+}
+
+public data CandidateBatchResult [copy] {
+    count: u64;
+    next_offset: u64;
+    next_line_num: u64;
+}
+
+public machine empty_motif_filter_plan(
+) -> MotifFilterPlan
+    reaches none
+{
+    let z: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    MotifFilterPlan {
+        ready: false,
+        run_a: 0u64,
+        min_count: 0u64,
+        min_match_len: 0u64,
+        a_bits0: 0u64,
+        a_bits1: 0u64,
+        b_bits0: 0u64,
+        b_bits1: 0u64,
+        lo_a: z,
+        lo_b: z,
+        hi: z,
+        nibble_mask: z,
+        zero_vec: z,
+        delim_vec: z
+    }
+}
+
+public machine prepare_motif_filter_plan(
+    run_a: u64,
+    min_count: u64,
+    min_match_len: u64,
+    a_bits0: u64,
+    a_bits1: u64,
+    b_bits0: u64,
+    b_bits1: u64
+) -> MotifFilterPlan
+    reaches none
+{
+    let plan: MotifFilterPlan = match run_a >= 2u64 && run_a <= 8u64 && min_count >= 1u64 {
+        false -> empty_motif_filter_plan(),
+        true -> {
+            // Strip LF (10) defensively so motifs never cross a line boundary.
+            let lf_clear: u64 = 18446744073709551615u64 ^ (1u64 << 10u64);
+            let a0: u64 = a_bits0 & lf_clear;
+            let b0: u64 = b_bits0 & lf_clear;
+            MotifFilterPlan {
+                ready: true,
+                run_a: run_a,
+                min_count: min_count,
+                min_match_len: min_match_len,
+                a_bits0: a0,
+                a_bits1: a_bits1,
+                b_bits0: b0,
+                b_bits1: b_bits1,
+                lo_a: build_shufti_lo_table(a0, a_bits1),
+                lo_b: build_shufti_lo_table(b0, b_bits1),
+                hi: build_shufti_hi_table(),
+                nibble_mask: |u8x32|::splat(15u8),
+                zero_vec: |u8x32|::splat(0u8),
+                delim_vec: |u8x32|::splat(10u8)
+            }
+        }
+    };
+    plan
+}
+
+machine preceding_run_mask(
+    a64: u64,
+    run_a: u64
+) -> u64
+    reaches none
+{
+    let r2: u64 = (a64 >> 7u64) & (a64 >> 6u64);
+    transition run_a {
+        2u64 -> r2,
+        3u64 -> r2 & (a64 >> 5u64),
+        4u64 -> r2 & (a64 >> 5u64) & (a64 >> 4u64),
+        5u64 -> r2 & (a64 >> 5u64) & (a64 >> 4u64) & (a64 >> 3u64),
+        6u64 -> r2 & (a64 >> 5u64) & (a64 >> 4u64) & (a64 >> 3u64) & (a64 >> 2u64),
+        7u64 -> r2 & (a64 >> 5u64) & (a64 >> 4u64) & (a64 >> 3u64) & (a64 >> 2u64) & (a64 >> 1u64),
+        _ -> r2 & (a64 >> 5u64) & (a64 >> 4u64) & (a64 >> 3u64) & (a64 >> 2u64) & (a64 >> 1u64) & a64
+    }
+}
+
+machine trailing_run_from_prev_a(
+    prev_a: u64
+) -> u64
+    reaches none
+{
+    transition {
+        (prev_a & 128u64) == 0u64 -> 0u64,
+        (prev_a & 64u64) == 0u64 -> 1u64,
+        (prev_a & 32u64) == 0u64 -> 2u64,
+        (prev_a & 16u64) == 0u64 -> 3u64,
+        (prev_a & 8u64) == 0u64 -> 4u64,
+        (prev_a & 4u64) == 0u64 -> 5u64,
+        (prev_a & 2u64) == 0u64 -> 6u64,
+        (prev_a & 1u64) == 0u64 -> 7u64,
+        _ -> 8u64
+    }
+}
+
+machine ascii_in_bits(
+    byte_val: u8,
+    bits0: u64,
+    bits1: u64
+) -> bool8
+    reaches none
+{
+    transition {
+        byte_val < 64u8 -> (bits0 & (1u64 << (byte_val as u64))) != 0u64,
+        byte_val < 128u8 -> (bits1 & (1u64 << ((byte_val - 64u8) as u64))) != 0u64,
+        _ -> false
+    }
+}
+
+// Single-pass AVX2 Stage 1 filter: scans `content[start_offset..]` in 32-byte
+// chunks and writes surviving `(start, end, line_num)` spans into `out_candidates`.
+// Caller must pass `start_offset` aligned to a line start (0 or right after LF).
+public machine collect_motif_candidates_avx2(
+    content: @[u8],
+    start_offset: u64,
+    start_line_num: u64,
+    plan: @MotifFilterPlan,
+    out_candidates: @mutable [CandidateSpan]
+) -> CandidateBatchResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires start_offset <= content.length
+    terminates?
+    reaches none
+{
+    scan_blocks(content, start_offset, start_offset, start_line_num, 0u64, 0u64, 0u64, plan, out_candidates)
+
+    machine scan_blocks(
+        content: @[u8],
+        offset: u64,
+        line_start: u64,
+        line_num: u64,
+        prev_a: u64,
+        cur_motifs: u64,
+        cand_count: u64,
+        plan: @MotifFilterPlan,
+        out_candidates: @mutable [CandidateSpan]
+    ) -> CandidateBatchResult
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= content.length && cand_count <= out_candidates.length
+        terminates?
+        reaches none
+    {
+        let can_vec: bool8 = content.length >= 32u64 && offset <= content.length - 32u64 && cand_count < out_candidates.length;
+        mutable nl_bits: u32 = 0u32;
+        mutable motif_bits: u32 = 0u32;
+        mutable next_prev_a: u64 = prev_a;
+        mutable next_line_start: u64 = line_start;
+        mutable next_line_num: u64 = line_num;
+        mutable next_motifs: u64 = cur_motifs;
+        mutable stay_in_blocks: bool8 = false;
+        match can_vec {
+            false -> {},
+            true -> {
+                let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, offset);
+                let nl_vec: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@chunk, @plan.delim_vec);
+                nl_bits = to_bitmask_u8x32_fast(@nl_vec);
+                let low_nibbles: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@chunk, @plan.nibble_mask);
+                let shifted: |simd|::Lanes<u8, 32> = |u8x32|::shift_right_words::<4u64>(@chunk);
+                let high_nibbles: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@shifted, @plan.nibble_mask);
+                let high_bits: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(@plan.hi, @high_nibbles);
+                let raw_a: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::shuffle_bytes(@plan.lo_a, @low_nibbles), @high_bits);
+                let raw_b: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::shuffle_bytes(@plan.lo_b, @low_nibbles), @high_bits);
+                let miss_a: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@raw_a, @plan.zero_vec);
+                let miss_b: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@raw_b, @plan.zero_vec);
+                let a32: u64 = ((to_bitmask_u8x32_fast(@miss_a) as u64) ^ 0xffffffffu64) & 0xffffffffu64;
+                let b32: u64 = ((to_bitmask_u8x32_fast(@miss_b) as u64) ^ 0xffffffffu64) & 0xffffffffu64;
+                let a64: u64 = (a32 << 8u64) | (prev_a & 0xffu64);
+                motif_bits = (preceding_run_mask(a64, plan.run_a) & b32) as u32;
+                next_prev_a = a32 >> 24u64;
+                let chunk_motifs: u64 = match motif_bits == 0u32 {
+                    true -> 0u64,
+                    false -> |integer|::count_ones_u32(motif_bits) as u64
+                };
+                match {
+                    nl_bits == 0u32 -> {
+                        next_motifs = cur_motifs +| chunk_motifs;
+                        stay_in_blocks = true;
+                    },
+                    (cur_motifs +| chunk_motifs) < plan.min_count -> {
+                        // Bulk-skip every newline in this 32-byte chunk: total open+chunk
+                        // motifs cannot reach plan.min_count for any line ending here.
+                        let lz: u32 = |integer|::leading_zeros_u32(nl_bits) & 31u32;
+                        let last_nl: u32 = 31u32 -| lz;
+                        next_line_start = (offset +| (last_nl as u64)) +| 1u64;
+                        next_line_num = line_num +| (|integer|::count_ones_u32(nl_bits) as u64);
+                        next_motifs = match motif_bits != 0u32 && last_nl < 31u32 {
+                            true -> |integer|::count_ones_u32(motif_bits >>((last_nl +| 1u32) & 31u32)) as u64,
+                            false -> 0u64
+                        };
+                        stay_in_blocks = true;
+                    },
+                    _ -> {}
+                };
+            }
+        };
+        let tail_run: u64 = match can_vec {
+            true -> 0u64,
+            false -> trailing_run_from_prev_a(prev_a)
+        };
+        transition {
+            !can_vec -> scan_tail(content, offset, line_start, line_num, tail_run, cur_motifs, cand_count, plan, out_candidates),
+            stay_in_blocks -> scan_blocks(content, offset + 32u64, next_line_start, next_line_num, next_prev_a, next_motifs, cand_count, plan, out_candidates),
+            _ -> peel_newlines(content, offset, nl_bits, motif_bits, line_start, line_num, cur_motifs, cand_count, next_prev_a, plan, out_candidates)
+        }
+    }
+
+    machine peel_newlines(
+        content: @[u8],
+        chunk_offset: u64,
+        rem_nl: u32,
+        rem_motif: u32,
+        line_start: u64,
+        line_num: u64,
+        cur_motifs: u64,
+        cand_count: u64,
+        next_prev_a: u64,
+        plan: @MotifFilterPlan,
+        out_candidates: @mutable [CandidateSpan]
+    ) -> CandidateBatchResult
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires chunk_offset <= content.length && cand_count <= out_candidates.length
+        terminates?
+        reaches none
+    {
+        mutable tail_motifs: u64 = 0u64;
+        mutable next_off: u64 = content.length;
+        mutable next_nl: u32 = 0u32;
+        mutable next_motif: u32 = 0u32;
+        mutable next_line_start: u64 = line_start;
+        mutable next_line_num: u64 = line_num;
+        mutable next_cand: u64 = cand_count;
+        mutable batch_full: bool8 = false;
+        match rem_nl == 0u32 {
+            true -> {
+                tail_motifs = match rem_motif == 0u32 {
+                    true -> 0u64,
+                    false -> |integer|::count_ones_u32(rem_motif) as u64
+                };
+                next_off = match chunk_offset +| 32u64 <= content.length {
+                    true -> chunk_offset +| 32u64,
+                    false -> content.length
+                };
+            },
+            false -> {
+                let tz: u32 = |integer|::trailing_zeros_u32(rem_nl) & 31u32;
+                let before_mask: u32 = (1u32 << tz) -% 1u32;
+                let seg_motifs: u32 = rem_motif & before_mask;
+                let line_motifs: u64 = match seg_motifs == 0u32 {
+                    true -> cur_motifs,
+                    false -> cur_motifs +| (|integer|::count_ones_u32(seg_motifs) as u64)
+                };
+                let line_end: u64 = chunk_offset +| (tz as u64);
+                next_line_start = match line_end < content.length {
+                    true -> line_end +| 1u64,
+                    false -> content.length
+                };
+                next_line_num = line_num +| 1u64;
+                let kept: bool8 = line_end >= line_start && (line_end -| line_start) >= plan.min_match_len && line_motifs >= plan.min_count;
+                next_cand = match kept && cand_count < out_candidates.length {
+                    true -> {
+                        out_candidates[cand_count] = CandidateSpan { start: line_start, end: line_end, line_num: line_num };
+                        cand_count +| 1u64
+                    },
+                    false -> cand_count
+                };
+                batch_full = next_cand >= out_candidates.length;
+                next_nl = rem_nl & (rem_nl -% 1u32);
+                next_motif = rem_motif & (0xffffffffu32 ^ before_mask);
+            }
+        };
+        transition {
+            rem_nl == 0u32 && next_off <= content.length ->
+                scan_blocks(content, next_off, line_start, line_num, next_prev_a, tail_motifs, cand_count, plan, out_candidates),
+            rem_nl == 0u32 -> CandidateBatchResult {
+                    count: cand_count,
+                    next_offset: content.length,
+                    next_line_num: line_num
+                },
+            batch_full || next_cand > out_candidates.length ->
+                CandidateBatchResult {
+                    count: next_cand,
+                    next_offset: next_line_start,
+                    next_line_num: next_line_num
+                },
+            _ -> peel_newlines(content, chunk_offset, next_nl, next_motif, next_line_start, next_line_num, 0u64, next_cand, next_prev_a, plan, out_candidates)
+        }
+    }
+
+    machine scan_tail(
+        content: @[u8],
+        offset: u64,
+        line_start: u64,
+        line_num: u64,
+        run_len: u64,
+        cur_motifs: u64,
+        cand_count: u64,
+        plan: @MotifFilterPlan,
+        out_candidates: @mutable [CandidateSpan]
+    ) -> CandidateBatchResult
+        requires offset <= content.length && cand_count <= out_candidates.length
+        terminates?
+        reaches none
+    {
+        let at_end: bool8 = offset >= content.length;
+        mutable final_cand: u64 = cand_count;
+        mutable next_off: u64 = offset;
+        mutable next_line_start: u64 = line_start;
+        mutable next_line_num: u64 = line_num;
+        mutable next_run: u64 = run_len;
+        mutable next_motifs: u64 = cur_motifs;
+        mutable batch_full: bool8 = false;
+        match at_end {
+            true -> {
+                final_cand = match line_start < content.length && (content.length -| line_start) >= plan.min_match_len && cur_motifs >= plan.min_count
+                        && cand_count < out_candidates.length {
+                    true -> {
+                        out_candidates[cand_count] = CandidateSpan { start: line_start, end: content.length, line_num: line_num };
+                        cand_count +| 1u64
+                    },
+                    false -> cand_count
+                };
+            },
+            false -> {
+                let b: u8 = content[offset];
+                next_off = offset +| 1u64;
+                match b == 10u8 {
+                    true -> {
+                        let kept: bool8 = offset >= line_start && (offset -| line_start) >= plan.min_match_len && cur_motifs >= plan.min_count;
+                        final_cand = match kept && cand_count < out_candidates.length {
+                            true -> {
+                                out_candidates[cand_count] = CandidateSpan { start: line_start, end: offset, line_num: line_num };
+                                cand_count +| 1u64
+                            },
+                            false -> cand_count
+                        };
+                        next_line_start = next_off;
+                        next_line_num = line_num +| 1u64;
+                        next_run = 0u64;
+                        next_motifs = 0u64;
+                        batch_full = final_cand >= out_candidates.length;
+                    },
+                    false -> {
+                        let is_b: bool8 = ascii_in_bits(b, plan.b_bits0, plan.b_bits1);
+                        let is_a: bool8 = ascii_in_bits(b, plan.a_bits0, plan.a_bits1);
+                        next_motifs = match is_b && run_len >= plan.run_a {
+                            true -> cur_motifs +| 1u64,
+                            false -> cur_motifs
+                        };
+                        next_run = match is_a {
+                            true ->
+                                match run_len < 8u64 {
+                                    true -> run_len +| 1u64,
+                                    false -> 8u64
+                                },
+                            false -> 0u64
+                        };
+                    }
+                };
+            }
+        };
+        transition {
+            at_end -> CandidateBatchResult {
+                    count: final_cand,
+                    next_offset: content.length,
+                    next_line_num: line_num
+                },
+            batch_full || next_off > content.length || final_cand > out_candidates.length ->
+                CandidateBatchResult {
+                    count: final_cand,
+                    next_offset: next_off,
+                    next_line_num: next_line_num
+                },
+            _ -> scan_tail(content, next_off, next_line_start, next_line_num, next_run, next_motifs, final_cand, plan, out_candidates)
+        }
+    }
+}
+
 machine scan_shufti_swar64_step(
     haystack: @[u8],
     limit: u64,

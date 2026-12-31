@@ -8541,7 +8541,12 @@ machine process_target_path(
                             _ = |output|::flush_buffer(@mutable writer.buffer_pos, output_buffer);
                             let literal_length: u64 = min_u64(matcher.literal_len, 64u64);
                             let parallel_result: |parallel_directory|::ParallelOutcome = match run_state.detailed || |encoding|::requires_explicit_transcode(config.input_encoding) {
-                                true -> |parallel_directory|::ParallelOutcome { had_match: false, had_error: false, seeded: false },
+                                true -> |parallel_directory|::ParallelOutcome {
+                                        had_match: false,
+                                        had_error: false,
+                                        seeded: false,
+                                        deferred_count: 0u64
+                                    },
                                 false ->
                                     blocks? |parallel_directory|::run_parallel_directory(
                                         target_path,
@@ -8557,7 +8562,9 @@ machine process_target_path(
                                         writer.show_line_number,
                                         writer.use_color,
                                         @parsed.glob_filters,
-                                        @parsed.type_filters
+                                        @parsed.type_filters,
+                                        path_storage,
+                                        file_spans
                                     )
                             };
                             match parallel_result.seeded {
@@ -8577,6 +8584,25 @@ machine process_target_path(
                                     match config.quiet && parallel_result.had_match {
                                         true -> {
                                             run_state.stop_early = true;
+                                        },
+                                        false -> {}
+                                    };
+                                    match !run_state.stop_early && parallel_result.deferred_count > 0u64 {
+                                        true -> {
+                                            blocks? process_file_list(
+                                                path_storage,
+                                                file_spans,
+                                                0u64,
+                                                parallel_result.deferred_count,
+                                                read_buffer,
+                                                config,
+                                                pattern,
+                                                template,
+                                                matcher,
+                                                writer,
+                                                output_buffer,
+                                                run_state
+                                            );
                                         },
                                         false -> {}
                                     };

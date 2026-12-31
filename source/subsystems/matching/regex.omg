@@ -4074,11 +4074,24 @@ const ALL_ONES: u64 = 18446744073709551615u64;
 // A clear bit denotes a reachable position. Bit zero permits a new start,
 // and each consuming instruction gets one more bit. A zero accept mask
 // disables Shift-Or for programs that need the general DFA or VM.
+public data ShiftOrFilter [copy] {
+    active: bool8;
+    min_match_len: u64;
+    has_motif: bool8;
+    run_a: u64;
+    min_count: u64;
+    a_bits0: u64;
+    a_bits1: u64;
+    b_bits0: u64;
+    b_bits1: u64;
+}
+
 data ShiftOr {
     masks: [u64; 256];
     initial: u64;
     no_loop: u64;
     accept: u64;
+    filter: ShiftOrFilter;
 }
 
 public data DfaCache {
@@ -5288,6 +5301,254 @@ machine compile_chain(
     }
 }
 
+machine empty_shift_or_filter(
+) -> ShiftOrFilter
+    reaches none
+{
+    ShiftOrFilter {
+        active: false,
+        min_match_len: 0u64,
+        has_motif: false,
+        run_a: 0u64,
+        min_count: 0u64,
+        a_bits0: 0u64,
+        a_bits1: 0u64,
+        b_bits0: 0u64,
+        b_bits1: 0u64
+    }
+}
+
+public machine shift_or_filter(
+    scratch: @RegexScratch
+) -> ShiftOrFilter
+    reaches none
+{
+    scratch.dfa.bits.filter
+}
+
+// Extract exact minimum match length (`trailing_zeros_u64(bits.accept)`) and
+// the strongest disjoint ASCII `(ClassA{run_a}, ClassB)` motif repeated across
+// the mandatory ShiftOr chain (`run_a` in 1..=8, `ClassA ∩ ClassB == ∅`).
+// Sound for single-line ASCII matching: every ShiftOr atom consumes >= 1 byte
+// strictly in sequence, so `K` disjoint motif transitions guarantee >= `K`
+// distinct `ClassB` indices preceded by >= `run_a` `ClassA` bytes on the line.
+machine extract_shift_or_filter(
+    bits: @ShiftOr
+) -> ShiftOrFilter
+    reaches none
+{
+    let min_len: u64 = match bits.accept != 0u64 {
+        true -> |integer|::trailing_zeros_u64(bits.accept) as u64,
+        false -> 0u64
+    };
+    let result_filter: ShiftOrFilter = match min_len == 0u64 || min_len > 63u64 {
+        true -> empty_shift_or_filter(),
+        false -> {
+            mutable c0: [u64; 64];
+            mutable c1: [u64; 64];
+            fill_pos_classes(bits, 1u64, min_len, @mutable c0, @mutable c1);
+            mutable best: ShiftOrFilter = ShiftOrFilter {
+                active: true,
+                min_match_len: min_len,
+                has_motif: false,
+                run_a: 0u64,
+                min_count: 0u64,
+                a_bits0: 0u64,
+                a_bits1: 0u64,
+                b_bits0: 0u64,
+                b_bits1: 0u64
+            };
+            search_motifs(@c0, @c1, min_len, 2u64, 0u64, @mutable best);
+            best
+        }
+    };
+    result_filter
+
+    machine fill_pos_classes(
+        bits: @ShiftOr,
+        pos: u64,
+        min_len: u64,
+        c0: @mutable [u64; 64],
+        c1: @mutable [u64; 64]
+    )
+        requires pos <= 64u64 && min_len <= 63u64
+        terminates by 64u64 - pos
+        reaches none
+    {
+        match pos <= min_len && pos < 64u64 {
+            false -> {},
+            true -> {
+                let bit: u64 = 1u64 << pos;
+                let lo: u64 = collect_half(bits, bit, 0u64, 0u64, 0u64);
+                let hi: u64 = collect_half(bits, bit, 64u64, 0u64, 0u64);
+                // Exclude LF (10) from both halves so motifs stay strictly intra-line.
+                c0[pos] = lo & (ALL_ONES ^ (1u64 << 10u64));
+                c1[pos] = hi;
+                fill_pos_classes(bits, pos + 1u64, min_len, c0, c1)
+            }
+        };
+    }
+
+    machine collect_half(
+        bits: @ShiftOr,
+        bit: u64,
+        base: u64,
+        idx: u64,
+        acc: u64
+    ) -> u64
+        requires base <= 64u64 && idx <= 64u64
+        terminates by 64u64 - idx
+        reaches none
+    {
+        let at_end: bool8 = idx >= 64u64;
+        let next_acc: u64 = match at_end {
+            true -> acc,
+            false -> {
+                let b: u64 = base + idx;
+                match (bits.masks[b] & bit) == 0u64 {
+                    true -> acc | (1u64 << idx),
+                    false -> acc
+                }
+            }
+        };
+        transition at_end {
+            true -> acc,
+            false -> collect_half(bits, bit, base, idx + 1u64, next_acc)
+        }
+    }
+
+    machine measure_run(
+        c0: @[u64; 64],
+        c1: @[u64; 64],
+        pos: u64,
+        a0: u64,
+        a1: u64,
+        acc: u64
+    ) -> u64
+        requires pos < 64u64 && acc <= 8u64
+        terminates by 8u64 - acc
+        reaches none
+    {
+        let ok: bool8 = acc < 8u64 && pos >= 1u64 && c0[pos] == a0 && c1[pos] == a1;
+        transition {
+            !ok -> acc,
+            pos == 1u64 -> acc + 1u64,
+            _ -> measure_run(c0, c1, pos - 1u64, a0, a1, acc + 1u64)
+        }
+    }
+
+    machine has_pred_run(
+        c0: @[u64; 64],
+        c1: @[u64; 64],
+        pos: u64,
+        a0: u64,
+        a1: u64,
+        remaining: u64
+    ) -> bool8
+        requires pos < 64u64 && remaining <= 8u64
+        terminates by remaining
+        reaches none
+    {
+        let done: bool8 = remaining == 0u64;
+        let valid: bool8 = !done && pos >= 1u64 && (c0[pos] | c1[pos]) != 0u64 && (c0[pos] & (ALL_ONES ^ a0)) == 0u64 && (c1[pos] & (ALL_ONES ^ a1)) == 0u64;
+        transition {
+            done -> true,
+            !valid -> false,
+            pos == 1u64 -> remaining == 1u64,
+            _ -> has_pred_run(c0, c1, pos - 1u64, a0, a1, remaining - 1u64)
+        }
+    }
+
+    machine count_motif_occ(
+        c0: @[u64; 64],
+        c1: @[u64; 64],
+        min_len: u64,
+        pos: u64,
+        run_a: u64,
+        a0: u64,
+        a1: u64,
+        b0: u64,
+        b1: u64,
+        acc: u64
+    ) -> u64
+        requires pos <= 64u64 && min_len <= 63u64 && run_a >= 1u64 && run_a <= 8u64
+        terminates by 64u64 - pos
+        reaches none
+    {
+        let at_end: bool8 = pos > min_len || pos >= 64u64;
+        let next_acc: u64 = match at_end {
+            true -> acc,
+            false -> {
+                let is_b: bool8 = (c0[pos] | c1[pos]) != 0u64 && (c0[pos] & (ALL_ONES ^ b0)) == 0u64 && (c1[pos] & (ALL_ONES ^ b1)) == 0u64;
+                let hit: bool8 = is_b && pos > run_a && has_pred_run(c0, c1, pos - 1u64, a0, a1, run_a);
+                match hit {
+                    true -> acc +| 1u64,
+                    false -> acc
+                }
+            }
+        };
+        transition at_end {
+            true -> acc,
+            false -> count_motif_occ(c0, c1, min_len, pos + 1u64, run_a, a0, a1, b0, b1, next_acc)
+        }
+    }
+
+    machine search_motifs(
+        c0: @[u64; 64],
+        c1: @[u64; 64],
+        min_len: u64,
+        pos: u64,
+        best_score: u64,
+        best: @mutable ShiftOrFilter
+    )
+        requires pos >= 2u64 && pos <= 64u64 && min_len <= 63u64
+        terminates by 64u64 - pos
+        reaches none
+    {
+        match pos > min_len || pos >= 64u64 {
+            true -> {},
+            false -> {
+                let b0: u64 = c0[pos];
+                let b1: u64 = c1[pos];
+                let a0: u64 = c0[pos - 1u64];
+                let a1: u64 = c1[pos - 1u64];
+                let b_pop: u64 = popcount_u64(b0) +% popcount_u64(b1);
+                let a_pop: u64 = popcount_u64(a0) +% popcount_u64(a1);
+                let disjoint: bool8 = a_pop > 0u64 && b_pop > 0u64 && a_pop < 96u64 && b_pop <= 32u64 && (a0 & b0) == 0u64 && (a1 & b1) == 0u64;
+                mutable next_best_score: u64 = best_score;
+                match disjoint {
+                    true -> {
+                        let run_a: u64 = measure_run(c0, c1, pos - 1u64, a0, a1, 0u64);
+                        match run_a >= 2u64 && run_a <= 8u64 {
+                            true -> {
+                                let occ: u64 = count_motif_occ(c0, c1, min_len, run_a + 1u64, run_a, a0, a1, b0, b1, 0u64);
+                                // Favor high selectivity: long run_a + multiple occurrences + narrow ClassB.
+                                let selectivity: u64 = (occ *| run_a *| 64u64) +| (32u64 -| b_pop);
+                                match occ >= 1u64 && (run_a >= 3u64 || occ >= 2u64) && selectivity > best_score {
+                                    true -> {
+                                        next_best_score = selectivity;
+                                        best.has_motif = true;
+                                        best.run_a = run_a;
+                                        best.min_count = occ;
+                                        best.a_bits0 = a0;
+                                        best.a_bits1 = a1;
+                                        best.b_bits0 = b0;
+                                        best.b_bits1 = b1;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                search_motifs(c0, c1, min_len, pos + 1u64, next_best_score, best)
+            }
+        };
+    }
+}
+
 machine prepare_shift_or(
     program: @RegexProgram,
     bits: @mutable ShiftOr
@@ -5297,6 +5558,7 @@ machine prepare_shift_or(
     bits.accept = 0;
     bits.initial = ALL_ONES - 1;
     bits.no_loop = ALL_ONES;
+    bits.filter = empty_shift_or_filter();
     let entry: u64 = program.entry;
     match entry < 64 {
         true -> {
@@ -5332,6 +5594,7 @@ machine prepare_shift_or(
         },
         false -> {}
     };
+    bits.filter = extract_shift_or_filter(bits);
 }
 
 // Shift to advance, keep active + loops, then reject positions that
