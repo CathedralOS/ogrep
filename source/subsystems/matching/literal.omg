@@ -801,6 +801,159 @@ public machine find_literal_precomputed_avx2(
                 },
                 _ -> search_run_avx2(haystack, (haystack.length - searcher.needle_len) + 1u64, start_offset, searcher.needle_len, searcher)
             },
+        LiteralScanKind::AsciiShuftiRun ->
+            match {
+                start_offset > haystack.length || searcher.needle_len < 2u64 || searcher.needle_len > haystack.length - start_offset ->
+                    |types|::FindOffsetResult::NotFound,
+                _ -> {
+                    let limit: u64 = (haystack.length - searcher.needle_len) + 1u64;
+                    let stride: u64 = searcher.needle_len - 1u64;
+                    let stream2: @[u8] = @haystack[stride..];
+                    let found: LiteralCursor = ShuftiPairKernel::next_hit(
+                        haystack,
+                        needle,
+                        haystack,
+                        stream2,
+                        limit,
+                        start_offset,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        searcher
+                    );
+                    match found.hit != VERIFY_NOT_FOUND {
+                        true -> |types|::FindOffsetResult::Found { offset: found.hit },
+                        false -> |types|::FindOffsetResult::NotFound
+                    }
+                }
+            },
+        LiteralScanKind::SparseAnchors ->
+            match {
+                start_offset > haystack.length || searcher.needle_len < 2u64 || searcher.needle_len > haystack.length - start_offset || searcher.rare1_index >= searcher.needle_len || searcher.rare2_index >= searcher.needle_len ->
+                    |types|::FindOffsetResult::NotFound,
+                _ -> {
+                    let limit: u64 = (haystack.length - searcher.needle_len) + 1u64;
+                    let stream1: @[u8] = @haystack[searcher.rare1_index..];
+                    let stream2: @[u8] = @haystack[searcher.rare2_index..];
+                    let found: LiteralCursor = SparseAnchorKernel::next_hit(
+                        haystack,
+                        needle,
+                        stream1,
+                        stream2,
+                        limit,
+                        start_offset,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        searcher
+                    );
+                    match found.hit != VERIFY_NOT_FOUND {
+                        true -> |types|::FindOffsetResult::Found { offset: found.hit },
+                        false -> |types|::FindOffsetResult::NotFound
+                    }
+                }
+            },
+        LiteralScanKind::LineAnchoredLit ->
+            match {
+                start_offset > haystack.length || searcher.needle_len == 0u64 || searcher.needle_len > haystack.length - start_offset || searcher.rare2_index >= searcher.needle_len ->
+                    |types|::FindOffsetResult::NotFound,
+                _ -> {
+                    let limit: u64 = (haystack.length - searcher.needle_len) + 1u64;
+                    let stream2: @[u8] = @haystack[searcher.rare2_index..];
+                    let found: LiteralCursor = LineAnchoredLitKernel::next_hit(
+                        haystack,
+                        needle,
+                        haystack,
+                        stream2,
+                        limit,
+                        start_offset,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        searcher
+                    );
+                    match found.hit != VERIFY_NOT_FOUND {
+                        true -> |types|::FindOffsetResult::Found { offset: found.hit },
+                        false -> |types|::FindOffsetResult::NotFound
+                    }
+                }
+            },
+        LiteralScanKind::LineAnchoredClass ->
+            match start_offset >= haystack.length {
+                true -> |types|::FindOffsetResult::NotFound,
+                false -> {
+                    let found: LiteralCursor = LineAnchoredClassKernel::next_hit(
+                        haystack,
+                        needle,
+                        haystack,
+                        haystack,
+                        haystack.length,
+                        start_offset,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        searcher
+                    );
+                    match found.hit != VERIFY_NOT_FOUND {
+                        true -> |types|::FindOffsetResult::Found { offset: found.hit },
+                        false -> |types|::FindOffsetResult::NotFound
+                    }
+                }
+            },
+        LiteralScanKind::LiteralClassPair ->
+            match {
+                start_offset > haystack.length || searcher.needle_len < 2u64 || searcher.needle_len > haystack.length - start_offset || searcher.rare1_index >= searcher.needle_len || searcher.rare2_index >= searcher.needle_len ->
+                    |types|::FindOffsetResult::NotFound,
+                _ -> {
+                    let limit: u64 = (haystack.length - searcher.needle_len) + 1u64;
+                    let stream1: @[u8] = @haystack[searcher.rare1_index..];
+                    let stream2: @[u8] = @haystack[searcher.rare2_index..];
+                    let found: LiteralCursor = LiteralClassPairKernel::next_hit(
+                        haystack,
+                        needle,
+                        stream1,
+                        stream2,
+                        limit,
+                        start_offset,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        searcher
+                    );
+                    match found.hit != VERIFY_NOT_FOUND {
+                        true -> |types|::FindOffsetResult::Found { offset: found.hit },
+                        false -> |types|::FindOffsetResult::NotFound
+                    }
+                }
+            },
+        LiteralScanKind::NonAscii ->
+            match start_offset >= haystack.length {
+                true -> |types|::FindOffsetResult::NotFound,
+                false -> {
+                    let found: LiteralCursor = NonAsciiKernel::next_hit(
+                        haystack,
+                        needle,
+                        haystack,
+                        haystack,
+                        haystack.length,
+                        start_offset,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        searcher
+                    );
+                    match found.hit != VERIFY_NOT_FOUND {
+                        true -> |types|::FindOffsetResult::Found { offset: found.hit },
+                        false -> |types|::FindOffsetResult::NotFound
+                    }
+                }
+            },
         LiteralScanKind::Empty ->
             match start_offset <= haystack.length && needle.length == 0u64 {
                 true -> |types|::FindOffsetResult::Found { offset: start_offset },
@@ -1450,31 +1603,75 @@ public data LiteralScanKind [copy] {
     case ExactBytesFolded;
     case GeneralPair;
     case AsciiRangeRun;
+    case AsciiShuftiRun;
+    case SparseAnchors;
+    case LineAnchoredLit;
+    case LineAnchoredClass;
+    case LiteralClassPair;
+    case NonAscii;
+}
+
+public machine is_special_prefilter(
+    kind: LiteralScanKind
+) -> bool8
+    reaches none
+{
+    transition kind {
+        LiteralScanKind::AsciiRangeRun -> true,
+        LiteralScanKind::AsciiShuftiRun -> true,
+        LiteralScanKind::SparseAnchors -> true,
+        LiteralScanKind::LineAnchoredLit -> true,
+        LiteralScanKind::LineAnchoredClass -> true,
+        LiteralScanKind::LiteralClassPair -> true,
+        LiteralScanKind::NonAscii -> true,
+        _ -> false
+    }
+}
+
+public machine allows_quick_prefix_check(
+    kind: LiteralScanKind
+) -> bool8
+    reaches none
+{
+    transition kind {
+        LiteralScanKind::AsciiRangeRun -> false,
+        LiteralScanKind::AsciiShuftiRun -> false,
+        LiteralScanKind::LineAnchoredLit -> false,
+        LiteralScanKind::LineAnchoredClass -> false,
+        LiteralScanKind::NonAscii -> false,
+        _ -> true
+    }
 }
 
 public data LiteralSearcher [copy] {
-    // Needle geometry selected by prepare_literal_searcher / prepare_range_searcher.
+    // Needle geometry selected by prepare_literal_searcher / prepare_*_searcher.
     rare1_index: u64; // Rarest byte position in needle (< needle_len when needle_len > 0).
     rare2_index: u64; // Second rarest (non-adjacent when needle_len >= 4); equals rare1_index for 1-byte needles.
-    needle_len: u64; // Length of the needle (or min_run for AsciiRangeRun); checked at search time.
+    needle_len: u64; // Length of the needle (or min_run / min_span for specialized prefilter modes).
 
     // Compile-time scan plan and scalar rare-byte / range variants.
     scan_kind: LiteralScanKind; // Planned SIMD strategy selected once at prepare time.
-    rare1_lo: u8; // Primary byte (lowercase if folded ASCII letter, else exact byte).
+    rare1_lo: u8; // Primary byte (lowercase if folded ASCII letter, delimiter for LineAnchored*, else exact byte).
     rare1_hi: u8; // Alternate case byte (uppercase if folded ASCII letter, else equals rare1_lo).
     rare2_lo: u8; // Primary byte at rare2_index.
     rare2_hi: u8; // Alternate case byte at rare2_index.
     range_lo: u8; // Inclusive ASCII lower bound for AsciiRangeRun.
     range_hi: u8; // Inclusive ASCII upper bound for AsciiRangeRun.
-    range_fold_ascii: bool8; // True iff AsciiRangeRun folds ASCII letters via | 32 before range check.
+    range_fold_ascii: bool8; // True iff AsciiRangeRun / LiteralClassPair folds ASCII letters via | 32.
     case_insensitive: bool8; // ASCII A..Z <-> a..z folding enabled.
     is_single_byte: bool8; // True iff needle_len == 1; routes directly to single/two-byte scan.
     has_avx2: bool8; // Cached wide-SIMD capability from prepare_literal_searcher.
 
+    // Generalized Shufti class bitset and fixed-gap concrete anchor tables.
+    class_bits0: u64;
+    class_bits1: u64;
+    class_offset: u64; // 0xffffffffffffffffu64 when unused.
+    anchor_count: u64;
+    anchor_offsets: [u8; 8];
+    anchor_bytes: [u8; 8];
+    anchor_folds: [u8; 8];
+
     // Precomputed 32-byte SIMD broadcasts (low 16 lanes also serve pair16).
-    // For AsciiRangeRun: rare1.first = splat(range_lo), rare1.second = splat(32),
-    // rare2.first = splat(range_hi - range_lo), aux_vec = splat(0).
-    // For folded literal modes: aux_vec = splat(32).
     rare1: Broadcast;
     rare2: Broadcast;
     aux_vec: |simd|::Lanes<u8, 32>;
@@ -1523,6 +1720,97 @@ machine rank(
     BYTE_RANK[key as u64]
 }
 
+machine build_shufti_lo_table(
+    bits0: u64,
+    bits1: u64
+) -> |simd|::Lanes<u8, 32>
+    reaches none
+{
+    mutable table: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    fill_lo_nibble(@mutable table, bits0, bits1, 0u64);
+    table
+
+    machine fill_lo_nibble(
+        table: @mutable |simd|::Lanes<u8, 32>,
+        bits0: u64,
+        bits1: u64,
+        lo: u64
+    )
+        requires lo <= 16u64
+        reaches none
+        terminates by 16u64 - lo
+    {
+        match lo < 16u64 {
+            true -> {
+                let b0: u8 = match ((bits0 >> lo) & 1u64) != 0u64 {
+                    true -> 1u8,
+                    false -> 0u8
+                };
+                let b1: u8 = match ((bits0 >>(16u64 + lo)) & 1u64) != 0u64 {
+                    true -> 2u8,
+                    false -> 0u8
+                };
+                let b2: u8 = match ((bits0 >>(32u64 + lo)) & 1u64) != 0u64 {
+                    true -> 4u8,
+                    false -> 0u8
+                };
+                let b3: u8 = match ((bits0 >>(48u64 + lo)) & 1u64) != 0u64 {
+                    true -> 8u8,
+                    false -> 0u8
+                };
+                let b4: u8 = match ((bits1 >> lo) & 1u64) != 0u64 {
+                    true -> 16u8,
+                    false -> 0u8
+                };
+                let b5: u8 = match ((bits1 >>(16u64 + lo)) & 1u64) != 0u64 {
+                    true -> 32u8,
+                    false -> 0u8
+                };
+                let b6: u8 = match ((bits1 >>(32u64 + lo)) & 1u64) != 0u64 {
+                    true -> 64u8,
+                    false -> 0u8
+                };
+                let b7: u8 = match ((bits1 >>(48u64 + lo)) & 1u64) != 0u64 {
+                    true -> 128u8,
+                    false -> 0u8
+                };
+                let mask: u8 = b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7;
+                table.values[lo] = mask;
+                table.values[lo + 16u64] = mask;
+            },
+            false -> {}
+        };
+        transition lo < 16u64 {
+            true -> fill_lo_nibble(table, bits0, bits1, lo + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine build_shufti_hi_table(
+) -> |simd|::Lanes<u8, 32>
+    reaches none
+{
+    mutable table: |simd|::Lanes<u8, 32> = |u8x32|::splat(0u8);
+    table.values[0u64] = 1u8;
+    table.values[1u64] = 2u8;
+    table.values[2u64] = 4u8;
+    table.values[3u64] = 8u8;
+    table.values[4u64] = 16u8;
+    table.values[5u64] = 32u8;
+    table.values[6u64] = 64u8;
+    table.values[7u64] = 128u8;
+    table.values[16u64] = 1u8;
+    table.values[17u64] = 2u8;
+    table.values[18u64] = 4u8;
+    table.values[19u64] = 8u8;
+    table.values[20u64] = 16u8;
+    table.values[21u64] = 32u8;
+    table.values[22u64] = 64u8;
+    table.values[23u64] = 128u8;
+    table
+}
+
 public machine prepare_range_searcher(
     range_lo: u8,
     range_hi: u8,
@@ -1543,7 +1831,7 @@ public machine prepare_range_searcher(
     };
     LiteralSearcher {
         rare1_index: 0u64,
-        rare2_index: 0u64,
+        rare2_index: safe_run - 1u64,
         needle_len: safe_run,
         scan_kind: LiteralScanKind::AsciiRangeRun,
         rare1_lo: range_lo,
@@ -1556,6 +1844,13 @@ public machine prepare_range_searcher(
         case_insensitive: fold_ascii,
         is_single_byte: false,
         has_avx2: avx2_ok,
+        class_bits0: 0u64,
+        class_bits1: 0u64,
+        class_offset: 0xffffffffffffffffu64,
+        anchor_count: 0u64,
+        anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
         rare1: Broadcast {
             first: |u8x32|::splat(range_lo),
             second: |u8x32|::splat(32u8),
@@ -1567,6 +1862,373 @@ public machine prepare_range_searcher(
             either: false
         },
         aux_vec: |u8x32|::splat(0u8)
+    }
+}
+
+public machine prepare_shufti_searcher(
+    bits0: u64,
+    bits1: u64,
+    min_run: u64
+) -> LiteralSearcher
+    reaches none
+{
+    let avx2_ok: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    let safe_run: u64 = match min_run >= 2u64 {
+        true -> min_run,
+        false -> 2u64
+    };
+    LiteralSearcher {
+        rare1_index: 0u64,
+        rare2_index: safe_run - 1u64,
+        needle_len: safe_run,
+        scan_kind: LiteralScanKind::AsciiShuftiRun,
+        rare1_lo: 0u8,
+        rare1_hi: 0u8,
+        rare2_lo: 0u8,
+        rare2_hi: 0u8,
+        range_lo: 0u8,
+        range_hi: 0u8,
+        range_fold_ascii: false,
+        case_insensitive: false,
+        is_single_byte: false,
+        has_avx2: avx2_ok,
+        class_bits0: bits0,
+        class_bits1: bits1,
+        class_offset: 0xffffffffffffffffu64,
+        anchor_count: 0u64,
+        anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        rare1: Broadcast {
+            first: build_shufti_lo_table(bits0, bits1),
+            second: build_shufti_hi_table(),
+            either: false
+        },
+        rare2: Broadcast {
+            first: |u8x32|::splat(15u8),
+            second: |u8x32|::splat(15u8),
+            either: false
+        },
+        aux_vec: |u8x32|::splat(0u8)
+    }
+}
+
+public machine prepare_sparse_anchors_searcher(
+    min_span: u64,
+    anchor_count: u64,
+    anchor_offsets: @[u8; 8],
+    anchor_bytes: @[u8; 8],
+    anchor_folds: @[u8; 8],
+    class_offset: u64,
+    class_bits0: u64,
+    class_bits1: u64
+) -> LiteralSearcher
+    reaches none
+{
+    let avx2_ok: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    let clamped_count: u64 = match anchor_count <= 8u64 {
+        true -> anchor_count,
+        false -> 8u64
+    };
+    let safe_span: u64 = match min_span >= 2u64 {
+        true -> min_span,
+        false -> 2u64
+    };
+    let best_pair: [u64; 2] = pick_two_rarest_anchors(clamped_count, anchor_bytes, anchor_folds, 0u64, 0u64, 0u64);
+    let i1: u64 = best_pair[0u64];
+    let i2: u64 = best_pair[1u64];
+    let off1: u64 = match i1 < 8u64 {
+        true -> anchor_offsets[i1] as u64,
+        false -> 0u64
+    };
+    let off2: u64 = match i2 < 8u64 {
+        true -> anchor_offsets[i2] as u64,
+        false -> 0u64
+    };
+    let b1: u8 = match i1 < 8u64 {
+        true -> anchor_bytes[i1],
+        false -> 0u8
+    };
+    let f1: bool8 = match i1 < 8u64 {
+        true -> anchor_folds[i1] != 0u8,
+        false -> false
+    };
+    let b2: u8 = match i2 < 8u64 {
+        true -> anchor_bytes[i2],
+        false -> 0u8
+    };
+    let f2: bool8 = match i2 < 8u64 {
+        true -> anchor_folds[i2] != 0u8,
+        false -> false
+    };
+    let set1: ByteSet = variants(b1, f1);
+    let set2: ByteSet = variants(b2, f2);
+    LiteralSearcher {
+        rare1_index: off1,
+        rare2_index: off2,
+        needle_len: safe_span,
+        scan_kind: LiteralScanKind::SparseAnchors,
+        rare1_lo: set1.first,
+        rare1_hi: set1.second,
+        rare2_lo: set2.first,
+        rare2_hi: set2.second,
+        range_lo: 0u8,
+        range_hi: 0u8,
+        range_fold_ascii: false,
+        case_insensitive: f1 || f2,
+        is_single_byte: false,
+        has_avx2: avx2_ok,
+        class_bits0: class_bits0,
+        class_bits1: class_bits1,
+        class_offset: class_offset,
+        anchor_count: clamped_count,
+        anchor_offsets: $anchor_offsets,
+        anchor_bytes: $anchor_bytes,
+        anchor_folds: $anchor_folds,
+        rare1: broadcast(set1),
+        rare2: broadcast(set2),
+        aux_vec: |u8x32|::splat(32u8)
+    }
+
+    machine pick_two_rarest_anchors(
+        count: u64,
+        bytes: @[u8; 8],
+        folds: @[u8; 8],
+        index: u64,
+        best: u64,
+        runner: u64
+    ) -> [u64; 2]
+        requires count <= 8u64 && index <= count && best < 8u64 && runner < 8u64
+        reaches none
+        terminates by count - index
+    {
+        let beats_best: bool8 = match index < count {
+            true -> index == 0u64 || rank(bytes[index], folds[index] != 0u8) < rank(bytes[best], folds[best] != 0u8),
+            false -> false
+        };
+        let beats_runner: bool8 = match index < count {
+            true -> index != best && (runner == best || rank(bytes[index], folds[index] != 0u8) <= rank(bytes[runner], folds[runner] != 0u8)),
+            false -> false
+        };
+        transition {
+            index == count -> [best, runner],
+            beats_best -> pick_two_rarest_anchors(count, bytes, folds, index + 1u64, index, best),
+            beats_runner -> pick_two_rarest_anchors(count, bytes, folds, index + 1u64, best, index),
+            _ -> pick_two_rarest_anchors(count, bytes, folds, index + 1u64, best, runner)
+        }
+    }
+}
+
+public machine prepare_line_anchored_lit_searcher(
+    delimiter: u8,
+    anchor_count: u64,
+    anchor_bytes: @[u8; 8],
+    anchor_folds: @[u8; 8]
+) -> LiteralSearcher
+    reaches none
+{
+    let avx2_ok: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    let clamped_count: u64 = match anchor_count > 0u64 && anchor_count <= 8u64 {
+        true -> anchor_count,
+        false -> 1u64
+    };
+    let best_idx: u64 = pick_rarest_anchor(clamped_count, anchor_bytes, anchor_folds, 1u64, 0u64);
+    let best_b: u8 = match best_idx < 8u64 {
+        true -> anchor_bytes[best_idx],
+        false -> 0u8
+    };
+    let best_f: bool8 = match best_idx < 8u64 {
+        true -> anchor_folds[best_idx] != 0u8,
+        false -> false
+    };
+    let delim_set: ByteSet = ByteSet { first: delimiter, second: delimiter };
+    let lit_set: ByteSet = variants(best_b, best_f);
+    LiteralSearcher {
+        rare1_index: 0u64,
+        rare2_index: best_idx,
+        needle_len: clamped_count,
+        scan_kind: LiteralScanKind::LineAnchoredLit,
+        rare1_lo: delimiter,
+        rare1_hi: delimiter,
+        rare2_lo: lit_set.first,
+        rare2_hi: lit_set.second,
+        range_lo: 0u8,
+        range_hi: 0u8,
+        range_fold_ascii: false,
+        case_insensitive: best_f,
+        is_single_byte: false,
+        has_avx2: avx2_ok,
+        class_bits0: 0u64,
+        class_bits1: 0u64,
+        class_offset: 0xffffffffffffffffu64,
+        anchor_count: clamped_count,
+        anchor_offsets: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+        anchor_bytes: $anchor_bytes,
+        anchor_folds: $anchor_folds,
+        rare1: broadcast(delim_set),
+        rare2: broadcast(lit_set),
+        aux_vec: |u8x32|::splat(32u8)
+    }
+
+    machine pick_rarest_anchor(
+        count: u64,
+        bytes: @[u8; 8],
+        folds: @[u8; 8],
+        index: u64,
+        best: u64
+    ) -> u64
+        requires count <= 8u64 && index <= count && best < 8u64
+        reaches none
+        terminates by count - index
+    {
+        let beats_best: bool8 = match index < count {
+            true -> rank(bytes[index], folds[index] != 0u8) < rank(bytes[best], folds[best] != 0u8),
+            false -> false
+        };
+        transition {
+            index == count -> best,
+            beats_best -> pick_rarest_anchor(count, bytes, folds, index + 1u64, index),
+            _ -> pick_rarest_anchor(count, bytes, folds, index + 1u64, best)
+        }
+    }
+}
+
+public machine prepare_line_anchored_class_searcher(
+    delimiter: u8,
+    bits0: u64,
+    bits1: u64
+) -> LiteralSearcher
+    reaches none
+{
+    let avx2_ok: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    LiteralSearcher {
+        rare1_index: 0u64,
+        rare2_index: 0u64,
+        needle_len: 1u64,
+        scan_kind: LiteralScanKind::LineAnchoredClass,
+        rare1_lo: delimiter,
+        rare1_hi: delimiter,
+        rare2_lo: 0u8,
+        rare2_hi: 0u8,
+        range_lo: 0u8,
+        range_hi: 0u8,
+        range_fold_ascii: false,
+        case_insensitive: false,
+        is_single_byte: false,
+        has_avx2: avx2_ok,
+        class_bits0: bits0,
+        class_bits1: bits1,
+        class_offset: 0xffffffffffffffffu64,
+        anchor_count: 0u64,
+        anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        rare1: Broadcast {
+            first: build_shufti_lo_table(bits0, bits1),
+            second: build_shufti_hi_table(),
+            either: false
+        },
+        rare2: Broadcast {
+            first: |u8x32|::splat(delimiter),
+            second: |u8x32|::splat(15u8),
+            either: false
+        },
+        aux_vec: |u8x32|::splat(0u8)
+    }
+}
+
+public machine prepare_literal_class_pair_searcher(
+    min_span: u64,
+    lit_byte: u8,
+    lit_fold: bool8,
+    lit_offset: u64,
+    class_offset: u64,
+    bits0: u64,
+    bits1: u64,
+    anchor_count: u64,
+    anchor_offsets: @[u8; 8],
+    anchor_bytes: @[u8; 8],
+    anchor_folds: @[u8; 8]
+) -> LiteralSearcher
+    reaches none
+{
+    let avx2_ok: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    let lit_set: ByteSet = variants(lit_byte, lit_fold);
+    let is_fold: bool8 = lit_set.first != lit_set.second;
+    let safe_span: u64 = match min_span >= 2u64 {
+        true -> min_span,
+        false -> 2u64
+    };
+    let clamped_count: u64 = match anchor_count <= 8u64 {
+        true -> anchor_count,
+        false -> 8u64
+    };
+    LiteralSearcher {
+        rare1_index: lit_offset,
+        rare2_index: class_offset,
+        needle_len: safe_span,
+        scan_kind: LiteralScanKind::LiteralClassPair,
+        rare1_lo: lit_set.first,
+        rare1_hi: lit_set.second,
+        rare2_lo: 0u8,
+        rare2_hi: 0u8,
+        range_lo: 0u8,
+        range_hi: 0u8,
+        range_fold_ascii: is_fold,
+        case_insensitive: is_fold,
+        is_single_byte: false,
+        has_avx2: avx2_ok,
+        class_bits0: bits0,
+        class_bits1: bits1,
+        class_offset: 0xffffffffffffffffu64,
+        anchor_count: clamped_count,
+        anchor_offsets: $anchor_offsets,
+        anchor_bytes: $anchor_bytes,
+        anchor_folds: $anchor_folds,
+        rare1: Broadcast {
+            first: build_shufti_lo_table(bits0, bits1),
+            second: build_shufti_hi_table(),
+            either: false
+        },
+        rare2: Broadcast {
+            first: |u8x32|::splat(lit_set.first),
+            second: |u8x32|::splat(15u8),
+            either: is_fold
+        },
+        aux_vec: |u8x32|::splat(0u8)
+    }
+}
+
+public machine prepare_non_ascii_searcher(
+) -> LiteralSearcher
+    reaches none
+{
+    let avx2_ok: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2);
+    LiteralSearcher {
+        rare1_index: 0u64,
+        rare2_index: 0u64,
+        needle_len: 1u64,
+        scan_kind: LiteralScanKind::NonAscii,
+        rare1_lo: 128u8,
+        rare1_hi: 255u8,
+        rare2_lo: 0u8,
+        rare2_hi: 0u8,
+        range_lo: 128u8,
+        range_hi: 255u8,
+        range_fold_ascii: false,
+        case_insensitive: false,
+        is_single_byte: false,
+        has_avx2: avx2_ok,
+        class_bits0: 0u64,
+        class_bits1: 0u64,
+        class_offset: 0xffffffffffffffffu64,
+        anchor_count: 0u64,
+        anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        rare1: broadcast(ByteSet { first: 0u8, second: 0u8 }),
+        rare2: broadcast(ByteSet { first: 0u8, second: 0u8 }),
+        aux_vec: |u8x32|::splat(128u8)
     }
 }
 
@@ -1604,6 +2266,13 @@ machine prepare_with_features(
                 case_insensitive: case_insensitive,
                 is_single_byte: false,
                 has_avx2: avx2_ok,
+                class_bits0: 0u64,
+                class_bits1: 0u64,
+                class_offset: 0xffffffffffffffffu64,
+                anchor_count: 0u64,
+                anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
                 rare1: broadcast(ByteSet { first: 0u8, second: 0u8 }),
                 rare2: broadcast(ByteSet { first: 0u8, second: 0u8 }),
                 aux_vec: |u8x32|::splat(32u8)
@@ -1665,6 +2334,13 @@ machine prepare_with_features(
             case_insensitive: fold,
             is_single_byte: needle.length == 1u64,
             has_avx2: avx2_ok,
+            class_bits0: 0u64,
+            class_bits1: 0u64,
+            class_offset: 0xffffffffffffffffu64,
+            anchor_count: 0u64,
+            anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
             rare1: broadcast(first),
             rare2: broadcast(second),
             aux_vec: |u8x32|::splat(32u8)
@@ -1761,6 +2437,256 @@ public machine find_literal_precomputed(
     find_literal_precomputed_ref(haystack, needle, start_offset, @searcher)
 }
 
+machine ascii_class_contains(
+    byte_value: u8,
+    bits0: u64,
+    bits1: u64
+) -> bool8
+    reaches none
+{
+    let in_class: bool8 = match {
+        byte_value < 64u8 -> ((bits0 >>(byte_value as u64)) & 1u64) != 0u64,
+        byte_value < 128u8 -> ((bits1 >>((byte_value - 64u8) as u64)) & 1u64) != 0u64,
+        _ -> false
+    };
+    in_class
+}
+
+machine matches_anchors_at(
+    haystack: @[u8],
+    base: u64,
+    searcher: @LiteralSearcher
+) -> bool8
+    reaches none
+{
+    let class_ok: bool8 = match searcher.class_offset == 0xffffffffffffffffu64 {
+        true -> true,
+        false -> {
+            let class_pos: u64 = base +| searcher.class_offset;
+            match class_pos < haystack.length {
+                true -> ascii_class_contains(haystack[class_pos], searcher.class_bits0, searcher.class_bits1),
+                false -> false
+            }
+        }
+    };
+    transition class_ok {
+        false -> false,
+        true -> check_anchor_step(haystack, base, searcher, 0u64)
+    }
+
+    machine check_anchor_step(
+        haystack: @[u8],
+        base: u64,
+        searcher: @LiteralSearcher,
+        index: u64
+    ) -> bool8
+        requires index <= 8u64
+        reaches none
+        terminates by 8u64 - index
+    {
+        let done: bool8 = index >= searcher.anchor_count || index >= 8u64;
+        let step_ok: bool8 = match done {
+            true -> true,
+            false -> {
+                let pos: u64 = base +| (searcher.anchor_offsets[index] as u64);
+                match pos < haystack.length {
+                    true -> {
+                        let actual: u8 = haystack[pos];
+                        let expected: u8 = searcher.anchor_bytes[index];
+                        match searcher.anchor_folds[index] != 0u8 {
+                            true -> (actual | 32u8) == expected,
+                            false -> actual == expected
+                        }
+                    },
+                    false -> false
+                }
+            }
+        };
+        transition {
+            done -> true,
+            !step_ok -> false,
+            _ -> check_anchor_step(haystack, base, searcher, index + 1u64)
+        }
+    }
+}
+
+machine scan_shufti_scalar_result(
+    haystack: @[u8],
+    limit: u64,
+    offset: u64,
+    min_run: u64,
+    bits0: u64,
+    bits1: u64
+) -> |types|::FindOffsetResult
+    requires offset <= limit && limit <= haystack.length
+    reaches none
+    terminates by limit - offset
+{
+    let at_end: bool8 = offset == limit || min_run == 0u64;
+    let matched: bool8 = match !at_end && min_run <= haystack.length - offset {
+        true -> check_shufti_run(haystack, offset, offset + min_run, bits0, bits1),
+        false -> false
+    };
+    transition {
+        at_end -> |types|::FindOffsetResult::NotFound,
+        matched -> |types|::FindOffsetResult::Found { offset: offset },
+        _ -> scan_shufti_scalar_result(haystack, limit, offset + 1u64, min_run, bits0, bits1)
+    }
+
+    machine check_shufti_run(
+        haystack: @[u8],
+        pos: u64,
+        end_pos: u64,
+        bits0: u64,
+        bits1: u64
+    ) -> bool8
+        requires pos <= end_pos && end_pos <= haystack.length
+        reaches none
+        terminates by end_pos - pos
+    {
+        let in_bounds: bool8 = pos < end_pos;
+        let ok: bool8 = match in_bounds {
+            true -> ascii_class_contains(haystack[pos], bits0, bits1),
+            false -> true
+        };
+        transition {
+            !in_bounds -> true,
+            !ok -> false,
+            _ -> check_shufti_run(haystack, pos + 1u64, end_pos, bits0, bits1)
+        }
+    }
+}
+
+machine scan_anchors_scalar_result(
+    haystack: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires offset <= limit && limit <= haystack.length
+    reaches none
+    terminates by limit - offset
+{
+    let at_end: bool8 = offset == limit;
+    let matched: bool8 = match !at_end {
+        true -> matches_anchors_at(haystack, offset, searcher),
+        false -> false
+    };
+    transition {
+        at_end -> |types|::FindOffsetResult::NotFound,
+        matched -> |types|::FindOffsetResult::Found { offset: offset },
+        _ -> scan_anchors_scalar_result(haystack, limit, offset + 1u64, searcher)
+    }
+}
+
+machine scan_line_lit_scalar_result(
+    haystack: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires offset <= limit && limit <= haystack.length
+    reaches none
+    terminates by limit - offset
+{
+    let at_end: bool8 = offset == limit;
+    let is_line_start: bool8 = match !at_end {
+        true -> offset == 0u64 || haystack[offset - 1u64] == searcher.rare1_lo,
+        false -> false
+    };
+    let matched: bool8 = match is_line_start {
+        true -> matches_anchors_at(haystack, offset, searcher),
+        false -> false
+    };
+    transition {
+        at_end -> |types|::FindOffsetResult::NotFound,
+        matched -> |types|::FindOffsetResult::Found { offset: offset },
+        _ -> scan_line_lit_scalar_result(haystack, limit, offset + 1u64, searcher)
+    }
+}
+
+machine scan_line_cls_scalar_result(
+    haystack: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires offset <= limit && limit <= haystack.length
+    reaches none
+    terminates by limit - offset
+{
+    let at_end: bool8 = offset == limit;
+    let is_line_start: bool8 = match !at_end {
+        true -> offset == 0u64 || haystack[offset - 1u64] == searcher.rare1_lo,
+        false -> false
+    };
+    let matched: bool8 = match is_line_start {
+        true -> ascii_class_contains(haystack[offset], searcher.class_bits0, searcher.class_bits1),
+        false -> false
+    };
+    transition {
+        at_end -> |types|::FindOffsetResult::NotFound,
+        matched -> |types|::FindOffsetResult::Found { offset: offset },
+        _ -> scan_line_cls_scalar_result(haystack, limit, offset + 1u64, searcher)
+    }
+}
+
+machine scan_lit_cls_scalar_result(
+    haystack: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @LiteralSearcher
+) -> |types|::FindOffsetResult
+    requires offset <= limit && limit <= haystack.length
+    reaches none
+    terminates by limit - offset
+{
+    let at_end: bool8 = offset == limit;
+    let lit_pos: u64 = offset +| searcher.rare1_index;
+    let cls_pos: u64 = offset +| searcher.rare2_index;
+    let matched: bool8 = match !at_end && lit_pos < haystack.length && cls_pos < haystack.length {
+        true -> {
+            let actual: u8 = haystack[lit_pos];
+            let lit_ok: bool8 = match searcher.range_fold_ascii {
+                true -> (actual | 32u8) == searcher.rare1_lo,
+                false -> actual == searcher.rare1_lo
+            };
+            lit_ok && ascii_class_contains(haystack[cls_pos], searcher.class_bits0, searcher.class_bits1) && (searcher.anchor_count <= 1u64 || matches_anchors_at(
+                haystack,
+                offset,
+                searcher
+            ))
+        },
+        false -> false
+    };
+    transition {
+        at_end -> |types|::FindOffsetResult::NotFound,
+        matched -> |types|::FindOffsetResult::Found { offset: offset },
+        _ -> scan_lit_cls_scalar_result(haystack, limit, offset + 1u64, searcher)
+    }
+}
+
+machine scan_non_ascii_scalar_result(
+    haystack: @[u8],
+    limit: u64,
+    offset: u64
+) -> |types|::FindOffsetResult
+    requires offset <= limit && limit <= haystack.length
+    reaches none
+    terminates by limit - offset
+{
+    let at_end: bool8 = offset == limit;
+    let matched: bool8 = match !at_end {
+        true -> haystack[offset] >= 128u8,
+        false -> false
+    };
+    transition {
+        at_end -> |types|::FindOffsetResult::NotFound,
+        matched -> |types|::FindOffsetResult::Found { offset: offset },
+        _ -> scan_non_ascii_scalar_result(haystack, limit, offset + 1u64)
+    }
+}
+
 public machine find_literal_precomputed_ref(
     haystack: @[u8],
     needle: @[u8],
@@ -1769,21 +2695,68 @@ public machine find_literal_precomputed_ref(
 ) -> |types|::FindOffsetResult
     reaches none
 {
+    let wide_ok: bool8 = searcher.has_avx2 && (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2));
     let result_value: |types|::FindOffsetResult = match {
         searcher.scan_kind in LiteralScanKind::AsciiRangeRun ->
             match {
                 start_offset > haystack.length || searcher.needle_len == 0u64 || searcher.needle_len > haystack.length - start_offset ->
                     |types|::FindOffsetResult::NotFound,
-                haystack.length - start_offset >= 128u64 && searcher.has_avx2 && (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2)) ->
-                    find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+                haystack.length - start_offset >= 128u64 && wide_ok -> find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
                 _ -> scan_run_scalar_result(haystack, (haystack.length - searcher.needle_len) + 1u64, start_offset, searcher.needle_len, searcher)
+            },
+        searcher.scan_kind in LiteralScanKind::AsciiShuftiRun ->
+            match {
+                start_offset > haystack.length || searcher.needle_len == 0u64 || searcher.needle_len > haystack.length - start_offset ->
+                    |types|::FindOffsetResult::NotFound,
+                haystack.length - start_offset >= 128u64 && wide_ok -> find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+                _ ->
+                    scan_shufti_scalar_result(
+                        haystack,
+                        (haystack.length - searcher.needle_len) + 1u64,
+                        start_offset,
+                        searcher.needle_len,
+                        searcher.class_bits0,
+                        searcher.class_bits1
+                    )
+            },
+        searcher.scan_kind in LiteralScanKind::SparseAnchors ->
+            match {
+                start_offset > haystack.length || searcher.needle_len == 0u64 || searcher.needle_len > haystack.length - start_offset ->
+                    |types|::FindOffsetResult::NotFound,
+                haystack.length - start_offset >= 128u64 && wide_ok -> find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+                _ -> scan_anchors_scalar_result(haystack, (haystack.length - searcher.needle_len) + 1u64, start_offset, searcher)
+            },
+        searcher.scan_kind in LiteralScanKind::LineAnchoredLit ->
+            match {
+                start_offset > haystack.length || searcher.needle_len == 0u64 || searcher.needle_len > haystack.length - start_offset ->
+                    |types|::FindOffsetResult::NotFound,
+                haystack.length - start_offset >= 128u64 && wide_ok -> find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+                _ -> scan_line_lit_scalar_result(haystack, (haystack.length - searcher.needle_len) + 1u64, start_offset, searcher)
+            },
+        searcher.scan_kind in LiteralScanKind::LineAnchoredClass ->
+            match {
+                start_offset >= haystack.length -> |types|::FindOffsetResult::NotFound,
+                haystack.length - start_offset >= 128u64 && wide_ok -> find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+                _ -> scan_line_cls_scalar_result(haystack, haystack.length, start_offset, searcher)
+            },
+        searcher.scan_kind in LiteralScanKind::LiteralClassPair ->
+            match {
+                start_offset > haystack.length || searcher.needle_len == 0u64 || searcher.needle_len > haystack.length - start_offset ->
+                    |types|::FindOffsetResult::NotFound,
+                haystack.length - start_offset >= 128u64 && wide_ok -> find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+                _ -> scan_lit_cls_scalar_result(haystack, (haystack.length - searcher.needle_len) + 1u64, start_offset, searcher)
+            },
+        searcher.scan_kind in LiteralScanKind::NonAscii ->
+            match {
+                start_offset >= haystack.length -> |types|::FindOffsetResult::NotFound,
+                haystack.length - start_offset >= 128u64 && wide_ok -> find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+                _ -> scan_non_ascii_scalar_result(haystack, haystack.length, start_offset)
             },
         start_offset > haystack.length || needle.length > haystack.length - start_offset -> |types|::FindOffsetResult::NotFound,
         needle.length == 0u64 -> |types|::FindOffsetResult::Found { offset: start_offset },
         // Most same-record retries need only a few baseline vectors.
         // Avoid serializing CPU feature queries on each short remainder.
-        haystack.length - start_offset >= 256u64 && searcher.has_avx2 && (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2)) ->
-            find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
+        haystack.length - start_offset >= 256u64 && wide_ok -> find_literal_precomputed_avx2(haystack, needle, start_offset, searcher),
         searcher.needle_len != needle.length || searcher.rare1_index >= needle.length || searcher.rare2_index >= needle.length ->
             |types|::FindOffsetResult::NotFound,
         searcher.is_single_byte -> {
@@ -3932,7 +4905,7 @@ public RangePairKernel satisfies PairCursorKernel {
         reaches none
     {
         let min_run: u64 = searcher.needle_len;
-        let in_range: bool8 = cursor < limit && min_run >= 2u64;
+        let in_range: bool8 = cursor < limit && min_run >= 1u64;
         let has_cached: bool8 = in_range && cursor < block_next && block_base <= cursor && block_next - block_base <= 128u64 && block_next <= limit;
         let cached_hit: u64 = match has_cached {
             false -> VERIFY_NOT_FOUND,
@@ -4004,12 +4977,13 @@ public RangePairKernel satisfies PairCursorKernel {
             min_run: u64,
             searcher: @LiteralSearcher
         ) -> u64
-            requires bits != 0u64 && min_run >= 2u64
+            requires bits != 0u64 && min_run >= 1u64
             reaches none
         {
-            let hit: u64 = match searcher.range_fold_ascii {
-                true -> verify_lanes_range_folded_nonzero(haystack, base, bits, min_run, searcher.range_lo, searcher.range_hi),
-                false -> verify_lanes_range_exact_nonzero(haystack, base, bits, min_run, searcher.range_lo, searcher.range_hi)
+            let hit: u64 = match {
+                min_run == 1u64 -> base +% |integer|::trailing_zeros_u64(bits),
+                searcher.range_fold_ascii -> verify_lanes_range_folded_nonzero(haystack, base, bits, min_run, searcher.range_lo, searcher.range_hi),
+                _ -> verify_lanes_range_exact_nonzero(haystack, base, bits, min_run, searcher.range_lo, searcher.range_hi)
             };
             hit
         }
@@ -4024,7 +4998,7 @@ public RangePairKernel satisfies PairCursorKernel {
             searcher: @LiteralSearcher
         ) -> LiteralCursor
             requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
-            requires min_run >= 2u64 && offset <= limit && limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+            requires min_run >= 1u64 && offset <= limit && limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
             reaches none
             terminates by limit - offset
         {
@@ -4092,6 +5066,1789 @@ public RangePairKernel satisfies PairCursorKernel {
                         block_high: block.high
                     },
                 next > offset -> scan_new_range_blocks(haystack, stream1, stream2, limit, next, min_run, searcher),
+                _ -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    }
+            }
+        }
+    }
+}
+
+machine shufti_lookup32(
+    bytes: @[u8],
+    offset: u64,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires bytes.length >= 32u64 && offset <= bytes.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    let low_nibbles: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@chunk, nibble_mask);
+    let shifted: |simd|::Lanes<u8, 32> = |u8x32|::shift_right_words::<4u64>(@chunk);
+    let high_nibbles: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@shifted, nibble_mask);
+    let low_bits: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(lo_table, @low_nibbles);
+    let high_bits: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(hi_table, @high_nibbles);
+    |u8x32|::bit_and(@low_bits, @high_bits)
+}
+
+machine shufti_pair_mask32(
+    stream1: @[u8],
+    stream2: @[u8],
+    offset: u64,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream1.length >= 32u64 && offset <= stream1.length - 32u64
+    requires stream2.length >= 32u64 && offset <= stream2.length - 32u64
+    reaches none
+{
+    let hit1: |simd|::Lanes<u8, 32> = shufti_lookup32(stream1, offset, lo_table, hi_table, nibble_mask);
+    let hit2: |simd|::Lanes<u8, 32> = shufti_lookup32(stream2, offset, lo_table, hi_table, nibble_mask);
+    let miss1: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@hit1, zero_vec);
+    let miss2: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@hit2, zero_vec);
+    let either_miss: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@miss1, @miss2);
+    |u8x32|::equal_mask(@either_miss, zero_vec)
+}
+
+machine scan_shufti_pair_blocks_128(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let block0: |simd|::Lanes<u8, 32> = shufti_pair_mask32(stream1, stream2, offset, lo_table, hi_table, nibble_mask, zero_vec);
+    let block1: |simd|::Lanes<u8, 32> = shufti_pair_mask32(stream1, stream2, offset + 32u64, lo_table, hi_table, nibble_mask, zero_vec);
+    let block2: |simd|::Lanes<u8, 32> = shufti_pair_mask32(stream1, stream2, offset + 64u64, lo_table, hi_table, nibble_mask, zero_vec);
+    let block3: |simd|::Lanes<u8, 32> = shufti_pair_mask32(stream1, stream2, offset + 96u64, lo_table, hi_table, nibble_mask, zero_vec);
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block0, @block1);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block2, @block3);
+    let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+    let is_miss: bool8 = is_zero_u8x32(@any);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        is_miss && next_offset <= end_128 ->
+            scan_shufti_pair_blocks_128(stream1, stream2, limit, end_128, next_offset, lo_table, hi_table, nibble_mask, zero_vec),
+        is_miss -> scan_shufti_pair_tail32(stream1, stream2, limit, next_offset, lo_table, hi_table, nibble_mask, zero_vec),
+        _ -> finish_pair_hit_128(offset, next_offset, @block0, @block1, @block2, @block3)
+    }
+}
+
+machine scan_shufti_pair_tail32(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+{
+    transition limit >= 32u64 && offset <= limit - 32u64 {
+        true -> scan_shufti_pair_tail32_step(stream1, stream2, limit, limit - 32u64, offset, lo_table, hi_table, nibble_mask, zero_vec),
+        false -> PairBlock { base: offset, next: offset, low: 0u64, high: 0u64 }
+    }
+}
+
+machine scan_shufti_pair_tail32_step(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    end_32: u64,
+    offset: u64,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 32u64 && end_32 == limit - 32u64 && offset <= end_32
+    requires limit <= stream1.length && limit <= stream2.length
+    reaches none
+    terminates by limit - offset
+{
+    let lanes: |simd|::Lanes<u8, 32> = shufti_pair_mask32(stream1, stream2, offset, lo_table, hi_table, nibble_mask, zero_vec);
+    let is_miss: bool8 = is_zero_u8x32(@lanes);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 ->
+            scan_shufti_pair_tail32_step(stream1, stream2, limit, end_32, next_offset, lo_table, hi_table, nibble_mask, zero_vec),
+        is_miss -> PairBlock { base: next_offset, next: next_offset, low: 0u64, high: 0u64 },
+        _ -> finish_pair_hit_32(offset, next_offset, @lanes)
+    }
+}
+
+machine scan_shufti_pair_blocks(
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+    reaches none
+{
+    transition limit >= 128u64 && offset <= limit - 128u64 {
+        true -> scan_shufti_pair_blocks_128(stream1, stream2, limit, limit - 128u64, offset, lo_table, hi_table, nibble_mask, zero_vec),
+        false -> scan_shufti_pair_tail32(stream1, stream2, limit, offset, lo_table, hi_table, nibble_mask, zero_vec)
+    }
+}
+
+machine matches_shufti_interior(
+    haystack: @[u8],
+    offset: u64,
+    end_pos: u64,
+    bits0: u64,
+    bits1: u64
+) -> bool8
+    requires offset <= end_pos && end_pos <= haystack.length
+    reaches none
+    terminates by end_pos - offset
+{
+    let in_bounds: bool8 = offset < end_pos;
+    let byte_ok: bool8 = match in_bounds {
+        true -> ascii_class_contains(haystack[offset], bits0, bits1),
+        false -> true
+    };
+    transition {
+        !in_bounds -> true,
+        !byte_ok -> false,
+        _ -> matches_shufti_interior(haystack, offset + 1u64, end_pos, bits0, bits1)
+    }
+}
+
+machine verify_lanes_shufti_nonzero(
+    haystack: @[u8],
+    base: u64,
+    bits: u64,
+    min_run: u64,
+    bits0: u64,
+    bits1: u64
+) -> u64
+    requires bits != 0u64 && min_run >= 2u64
+    reaches none
+    terminates by bits
+{
+    let offset: u64 = base +% (|integer|::trailing_zeros_u64(bits) as u64);
+    let remaining: u64 = bits & (bits - 1u64);
+    let matched: bool8 = match min_run == 2u64 {
+        true -> true,
+        false -> {
+            let start_inner: u64 = offset +| 1u64;
+            let end_inner: u64 = offset +| (min_run - 1u64);
+            match start_inner <= end_inner && end_inner <= haystack.length {
+                true -> matches_shufti_interior(haystack, start_inner, end_inner, bits0, bits1),
+                false -> false
+            }
+        }
+    };
+    transition {
+        matched -> offset,
+        remaining != 0u64 && remaining < bits -> verify_lanes_shufti_nonzero(haystack, base, remaining, min_run, bits0, bits1),
+        _ -> VERIFY_NOT_FOUND
+    }
+}
+
+public ShuftiPairKernel satisfies PairCursorKernel {
+    machine next_hit(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        searcher: @LiteralSearcher
+    ) -> LiteralCursor
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+        reaches none
+    {
+        let min_run: u64 = searcher.needle_len;
+        let in_range: bool8 = cursor < limit && min_run >= 2u64;
+        let has_cached: bool8 = in_range && cursor < block_next && block_base <= cursor && block_next - block_base <= 128u64 && block_next <= limit;
+        let cached_hit: u64 = match has_cached {
+            false -> VERIFY_NOT_FOUND,
+            true -> {
+                let rel: u64 = cursor - block_base;
+                let low_hit: u64 = match rel < 64u64 && block_low != 0u64 {
+                    true -> {
+                        let masked_low: u64 = block_low & (((1u64 << rel) - 1u64) ^ 0xffffffffffffffffu64);
+                        match masked_low != 0u64 {
+                            true -> verify_lanes_shufti_nonzero(haystack, block_base, masked_low, min_run, searcher.class_bits0, searcher.class_bits1),
+                            false -> VERIFY_NOT_FOUND
+                        }
+                    },
+                    false -> VERIFY_NOT_FOUND
+                };
+                match low_hit != VERIFY_NOT_FOUND {
+                    true -> low_hit,
+                    false ->
+                        match block_high != 0u64 {
+                            true -> {
+                                let masked_high: u64 = match rel >= 64u64 {
+                                    true -> {
+                                        let hi_shift: u64 = (rel - 64u64) & 63u64;
+                                        block_high & (((1u64 << hi_shift) - 1u64) ^ 0xffffffffffffffffu64)
+                                    },
+                                    false -> block_high
+                                };
+                                match masked_high != 0u64 {
+                                    true ->
+                                        verify_lanes_shufti_nonzero(
+                                            haystack,
+                                            block_base +% 64u64,
+                                            masked_high,
+                                            min_run,
+                                            searcher.class_bits0,
+                                            searcher.class_bits1
+                                        ),
+                                    false -> VERIFY_NOT_FOUND
+                                }
+                            },
+                            false -> VERIFY_NOT_FOUND
+                        }
+                }
+            }
+        };
+        transition {
+            !in_range -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            cached_hit != VERIFY_NOT_FOUND ->
+                LiteralCursor {
+                    hit: cached_hit,
+                    block_base: block_base,
+                    block_next: block_next,
+                    block_low: block_low,
+                    block_high: block_high
+                },
+            has_cached && block_next < limit -> scan_new_shufti_blocks(haystack, stream1, stream2, limit, block_next, min_run, searcher),
+            has_cached -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            _ -> scan_new_shufti_blocks(haystack, stream1, stream2, limit, cursor, min_run, searcher)
+        }
+
+        machine scan_new_shufti_blocks(
+            haystack: @[u8],
+            stream1: @[u8],
+            stream2: @[u8],
+            limit: u64,
+            offset: u64,
+            min_run: u64,
+            searcher: @LiteralSearcher
+        ) -> LiteralCursor
+            requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+            requires offset <= limit && limit <= haystack.length && limit <= stream1.length && limit <= stream2.length && min_run >= 2u64
+            reaches none
+            terminates by limit - offset
+        {
+            let block: PairBlock = scan_shufti_pair_blocks(
+                stream1,
+                stream2,
+                limit,
+                offset,
+                @searcher.rare1.first,
+                @searcher.rare1.second,
+                @searcher.rare2.first,
+                @searcher.aux_vec
+            );
+            let next: u64 = block.next;
+            let found_hit: u64 = match next <= limit && block.base != next {
+                true -> {
+                    let hit_low: u64 = match block.low != 0u64 {
+                        true -> verify_lanes_shufti_nonzero(haystack, block.base, block.low, min_run, searcher.class_bits0, searcher.class_bits1),
+                        false -> VERIFY_NOT_FOUND
+                    };
+                    match hit_low != VERIFY_NOT_FOUND {
+                        true -> hit_low,
+                        false ->
+                            match block.high != 0u64 {
+                                true ->
+                                    verify_lanes_shufti_nonzero(haystack, block.base +% 64u64, block.high, min_run, searcher.class_bits0, searcher.class_bits1),
+                                false -> VERIFY_NOT_FOUND
+                            }
+                    }
+                },
+                false -> VERIFY_NOT_FOUND
+            };
+            let tail_hit: u64 = match next <= limit && block.base == next {
+                true ->
+                    match scan_shufti_scalar_result(haystack, limit, next, min_run, searcher.class_bits0, searcher.class_bits1) {
+                        |types|::FindOffsetResult::Found { offset as found_offset } -> found_offset,
+                        |types|::FindOffsetResult::NotFound -> VERIFY_NOT_FOUND
+                    },
+                false -> VERIFY_NOT_FOUND
+            };
+            transition {
+                next > limit -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                block.base == next -> LiteralCursor {
+                        hit: tail_hit,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                found_hit != VERIFY_NOT_FOUND ->
+                    LiteralCursor {
+                        hit: found_hit,
+                        block_base: block.base,
+                        block_next: next,
+                        block_low: block.low,
+                        block_high: block.high
+                    },
+                next > offset -> scan_new_shufti_blocks(haystack, stream1, stream2, limit, next, min_run, searcher),
+                _ -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    }
+            }
+        }
+    }
+}
+
+machine verify_lanes_anchors_nonzero(
+    haystack: @[u8],
+    base: u64,
+    bits: u64,
+    searcher: @LiteralSearcher
+) -> u64
+    requires bits != 0u64
+    reaches none
+    terminates by bits
+{
+    let offset: u64 = base +% (|integer|::trailing_zeros_u64(bits) as u64);
+    let remaining: u64 = bits & (bits - 1u64);
+    let matched: bool8 = matches_anchors_at(haystack, offset, searcher);
+    transition {
+        matched -> offset,
+        remaining != 0u64 && remaining < bits -> verify_lanes_anchors_nonzero(haystack, base, remaining, searcher),
+        _ -> VERIFY_NOT_FOUND
+    }
+}
+
+public SparseAnchorKernel satisfies PairCursorKernel {
+    machine next_hit(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        searcher: @LiteralSearcher
+    ) -> LiteralCursor
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+        reaches none
+    {
+        let in_range: bool8 = cursor < limit;
+        let has_cached: bool8 = in_range && cursor < block_next && block_base <= cursor && block_next - block_base <= 128u64 && block_next <= limit;
+        let cached_hit: u64 = match has_cached {
+            false -> VERIFY_NOT_FOUND,
+            true -> {
+                let rel: u64 = cursor - block_base;
+                let low_hit: u64 = match rel < 64u64 && block_low != 0u64 {
+                    true -> {
+                        let masked_low: u64 = block_low & (((1u64 << rel) - 1u64) ^ 0xffffffffffffffffu64);
+                        match masked_low != 0u64 {
+                            true -> verify_lanes_anchors_nonzero(haystack, block_base, masked_low, searcher),
+                            false -> VERIFY_NOT_FOUND
+                        }
+                    },
+                    false -> VERIFY_NOT_FOUND
+                };
+                match low_hit != VERIFY_NOT_FOUND {
+                    true -> low_hit,
+                    false ->
+                        match block_high != 0u64 {
+                            true -> {
+                                let masked_high: u64 = match rel >= 64u64 {
+                                    true -> {
+                                        let hi_shift: u64 = (rel - 64u64) & 63u64;
+                                        block_high & (((1u64 << hi_shift) - 1u64) ^ 0xffffffffffffffffu64)
+                                    },
+                                    false -> block_high
+                                };
+                                match masked_high != 0u64 {
+                                    true -> verify_lanes_anchors_nonzero(haystack, block_base +% 64u64, masked_high, searcher),
+                                    false -> VERIFY_NOT_FOUND
+                                }
+                            },
+                            false -> VERIFY_NOT_FOUND
+                        }
+                }
+            }
+        };
+        transition {
+            !in_range -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            cached_hit != VERIFY_NOT_FOUND ->
+                LiteralCursor {
+                    hit: cached_hit,
+                    block_base: block_base,
+                    block_next: block_next,
+                    block_low: block_low,
+                    block_high: block_high
+                },
+            has_cached && block_next < limit -> scan_new_sparse_blocks(haystack, stream1, stream2, limit, block_next, searcher),
+            has_cached -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            _ -> scan_new_sparse_blocks(haystack, stream1, stream2, limit, cursor, searcher)
+        }
+
+        machine scan_new_sparse_blocks(
+            haystack: @[u8],
+            stream1: @[u8],
+            stream2: @[u8],
+            limit: u64,
+            offset: u64,
+            searcher: @LiteralSearcher
+        ) -> LiteralCursor
+            requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+            requires offset <= limit && limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+            reaches none
+            terminates by limit - offset
+        {
+            let block: PairBlock = match {
+                !searcher.rare1.either && !searcher.rare2.either ->
+                    scan_exact_pair_blocks(stream1, stream2, limit, offset, @searcher.rare1.first, @searcher.rare2.first),
+                searcher.rare1.either && searcher.rare2.either ->
+                    scan_folded_pair_blocks(stream1, stream2, limit, offset, @searcher.rare1.first, @searcher.rare2.first, @searcher.aux_vec),
+                searcher.rare1.either ->
+                    scan_fold_exact_pair_blocks(stream1, stream2, limit, offset, @searcher.rare1.first, @searcher.rare2.first, @searcher.aux_vec),
+                _ -> scan_fold_exact_pair_blocks(stream2, stream1, limit, offset, @searcher.rare2.first, @searcher.rare1.first, @searcher.aux_vec)
+            };
+            let next: u64 = block.next;
+            let found_hit: u64 = match next <= limit && block.base != next {
+                true -> {
+                    let hit_low: u64 = match block.low != 0u64 {
+                        true -> verify_lanes_anchors_nonzero(haystack, block.base, block.low, searcher),
+                        false -> VERIFY_NOT_FOUND
+                    };
+                    match hit_low != VERIFY_NOT_FOUND {
+                        true -> hit_low,
+                        false ->
+                            match block.high != 0u64 {
+                                true -> verify_lanes_anchors_nonzero(haystack, block.base +% 64u64, block.high, searcher),
+                                false -> VERIFY_NOT_FOUND
+                            }
+                    }
+                },
+                false -> VERIFY_NOT_FOUND
+            };
+            let tail_hit: u64 = match next <= limit && block.base == next {
+                true ->
+                    match scan_anchors_scalar_result(haystack, limit, next, searcher) {
+                        |types|::FindOffsetResult::Found { offset as found_offset } -> found_offset,
+                        |types|::FindOffsetResult::NotFound -> VERIFY_NOT_FOUND
+                    },
+                false -> VERIFY_NOT_FOUND
+            };
+            transition {
+                next > limit -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                block.base == next -> LiteralCursor {
+                        hit: tail_hit,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                found_hit != VERIFY_NOT_FOUND ->
+                    LiteralCursor {
+                        hit: found_hit,
+                        block_base: block.base,
+                        block_next: next,
+                        block_low: block.low,
+                        block_high: block.high
+                    },
+                next > offset -> scan_new_sparse_blocks(haystack, stream1, stream2, limit, next, searcher),
+                _ -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    }
+            }
+        }
+    }
+}
+
+public LineAnchoredLitKernel satisfies PairCursorKernel {
+    machine next_hit(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        searcher: @LiteralSearcher
+    ) -> LiteralCursor
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+        reaches none
+    {
+        let hit_at_zero: bool8 = cursor == 0u64 && limit > 0u64 && matches_anchors_at(haystack, 0u64, searcher);
+        let start_hit: u64 = match cursor == 0u64 {
+            true -> 1u64,
+            false -> cursor
+        };
+        let in_range: bool8 = !hit_at_zero && start_hit < limit;
+        let has_cached: bool8 = in_range && start_hit < block_next && block_base >= 1u64 && block_base <= start_hit && block_next - block_base <= 128u64
+            && block_next <= limit;
+        let cached_hit: u64 = match has_cached {
+            false -> VERIFY_NOT_FOUND,
+            true -> {
+                let rel: u64 = start_hit - block_base;
+                let low_hit: u64 = match rel < 64u64 && block_low != 0u64 {
+                    true -> {
+                        let masked_low: u64 = block_low & (((1u64 << rel) - 1u64) ^ 0xffffffffffffffffu64);
+                        match masked_low != 0u64 {
+                            true ->
+                                match searcher.anchor_count <= 1u64 {
+                                    true -> block_base +% (|integer|::trailing_zeros_u64(masked_low) as u64),
+                                    false -> verify_lanes_anchors_nonzero(haystack, block_base, masked_low, searcher)
+                                },
+                            false -> VERIFY_NOT_FOUND
+                        }
+                    },
+                    false -> VERIFY_NOT_FOUND
+                };
+                match low_hit != VERIFY_NOT_FOUND {
+                    true -> low_hit,
+                    false ->
+                        match block_high != 0u64 {
+                            true -> {
+                                let masked_high: u64 = match rel >= 64u64 {
+                                    true -> {
+                                        let hi_shift: u64 = (rel - 64u64) & 63u64;
+                                        block_high & (((1u64 << hi_shift) - 1u64) ^ 0xffffffffffffffffu64)
+                                    },
+                                    false -> block_high
+                                };
+                                match masked_high != 0u64 {
+                                    true ->
+                                        match searcher.anchor_count <= 1u64 {
+                                            true -> (block_base +% 64u64) +% (|integer|::trailing_zeros_u64(masked_high) as u64),
+                                            false -> verify_lanes_anchors_nonzero(haystack, block_base +% 64u64, masked_high, searcher)
+                                        },
+                                    false -> VERIFY_NOT_FOUND
+                                }
+                            },
+                            false -> VERIFY_NOT_FOUND
+                        }
+                }
+            }
+        };
+        transition {
+            hit_at_zero -> LiteralCursor {
+                    hit: 0u64,
+                    block_base: 0u64,
+                    block_next: 0u64,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            !in_range -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            cached_hit != VERIFY_NOT_FOUND ->
+                LiteralCursor {
+                    hit: cached_hit,
+                    block_base: block_base,
+                    block_next: block_next,
+                    block_low: block_low,
+                    block_high: block_high
+                },
+            has_cached && block_next < limit -> scan_new_line_lit_blocks(haystack, stream1, @stream2[1u64..], limit - 1u64, block_next - 1u64, searcher),
+            has_cached -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            _ -> scan_new_line_lit_blocks(haystack, stream1, @stream2[1u64..], limit - 1u64, start_hit - 1u64, searcher)
+        }
+
+        machine scan_new_line_lit_blocks(
+            haystack: @[u8],
+            stream_delim: @[u8],
+            stream_lit: @[u8],
+            scan_limit: u64,
+            offset: u64,
+            searcher: @LiteralSearcher
+        ) -> LiteralCursor
+            requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+            requires offset <= scan_limit && scan_limit < haystack.length && scan_limit <= stream_delim.length && scan_limit <= stream_lit.length
+            reaches none
+            terminates by scan_limit - offset
+        {
+            let block: PairBlock = match searcher.rare2.either {
+                true ->
+                    scan_fold_exact_pair_blocks(stream_lit, stream_delim, scan_limit, offset, @searcher.rare2.first, @searcher.rare1.first, @searcher.aux_vec),
+                false -> scan_exact_pair_blocks(stream_delim, stream_lit, scan_limit, offset, @searcher.rare1.first, @searcher.rare2.first)
+            };
+            let next: u64 = block.next;
+            let hit_base: u64 = block.base +% 1u64;
+            let hit_next: u64 = next +% 1u64;
+            let found_hit: u64 = match next <= scan_limit && block.base != next {
+                true ->
+                    match searcher.anchor_count <= 1u64 {
+                        true -> {
+                            let raw_pos: u64 = first_bit_in_pair_block(@block);
+                            match raw_pos != VERIFY_NOT_FOUND {
+                                true -> raw_pos +% 1u64,
+                                false -> VERIFY_NOT_FOUND
+                            }
+                        },
+                        false -> {
+                            let hit_low: u64 = match block.low != 0u64 {
+                                true -> verify_lanes_anchors_nonzero(haystack, hit_base, block.low, searcher),
+                                false -> VERIFY_NOT_FOUND
+                            };
+                            match hit_low != VERIFY_NOT_FOUND {
+                                true -> hit_low,
+                                false ->
+                                    match block.high != 0u64 {
+                                        true -> verify_lanes_anchors_nonzero(haystack, hit_base +% 64u64, block.high, searcher),
+                                        false -> VERIFY_NOT_FOUND
+                                    }
+                            }
+                        }
+                    },
+                false -> VERIFY_NOT_FOUND
+            };
+            let tail_hit: u64 = match next <= scan_limit && block.base == next {
+                true ->
+                    match scan_line_lit_scalar_result(haystack, scan_limit + 1u64, next + 1u64, searcher) {
+                        |types|::FindOffsetResult::Found { offset as found_offset } -> found_offset,
+                        |types|::FindOffsetResult::NotFound -> VERIFY_NOT_FOUND
+                    },
+                false -> VERIFY_NOT_FOUND
+            };
+            transition {
+                next > scan_limit ->
+                    LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: scan_limit + 1u64,
+                        block_next: scan_limit + 1u64,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                block.base == next ->
+                    LiteralCursor {
+                        hit: tail_hit,
+                        block_base: scan_limit + 1u64,
+                        block_next: scan_limit + 1u64,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                found_hit != VERIFY_NOT_FOUND ->
+                    LiteralCursor {
+                        hit: found_hit,
+                        block_base: hit_base,
+                        block_next: hit_next,
+                        block_low: block.low,
+                        block_high: block.high
+                    },
+                next > offset -> scan_new_line_lit_blocks(haystack, stream_delim, stream_lit, scan_limit, next, searcher),
+                _ -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: scan_limit + 1u64,
+                        block_next: scan_limit + 1u64,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    }
+            }
+        }
+    }
+}
+
+machine lit_shufti_mask32(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream_lit.length >= 32u64 && offset <= stream_lit.length - 32u64
+    requires stream_cls.length >= 32u64 && offset <= stream_cls.length - 32u64
+    reaches none
+{
+    let eq_lit: |simd|::Lanes<u8, 32> = equal32(stream_lit, offset, lit_vec);
+    let cls_raw: |simd|::Lanes<u8, 32> = shufti_lookup32(stream_cls, offset, lo_table, hi_table, nibble_mask);
+    let cls_miss: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@cls_raw, zero_vec);
+    let cls_hit: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@cls_miss, zero_vec);
+    |u8x32|::bit_and(@eq_lit, @cls_hit)
+}
+
+machine fold_lit_shufti_mask32(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream_lit.length >= 32u64 && offset <= stream_lit.length - 32u64
+    requires stream_cls.length >= 32u64 && offset <= stream_cls.length - 32u64
+    reaches none
+{
+    let eq_lit: |simd|::Lanes<u8, 32> = equal_folded32(stream_lit, offset, lit_vec, fold_mask);
+    let cls_raw: |simd|::Lanes<u8, 32> = shufti_lookup32(stream_cls, offset, lo_table, hi_table, nibble_mask);
+    let cls_miss: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@cls_raw, zero_vec);
+    let cls_hit: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@cls_miss, zero_vec);
+    |u8x32|::bit_and(@eq_lit, @cls_hit)
+}
+
+machine scan_lit_shufti_pair_blocks_128(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream_lit.length && limit <= stream_cls.length
+    reaches none
+    terminates by limit - offset
+{
+    let block0: |simd|::Lanes<u8, 32> = lit_shufti_mask32(stream_lit, stream_cls, offset, lit_vec, lo_table, hi_table, nibble_mask, zero_vec);
+    let block1: |simd|::Lanes<u8, 32> = lit_shufti_mask32(stream_lit, stream_cls, offset + 32u64, lit_vec, lo_table, hi_table, nibble_mask, zero_vec);
+    let block2: |simd|::Lanes<u8, 32> = lit_shufti_mask32(stream_lit, stream_cls, offset + 64u64, lit_vec, lo_table, hi_table, nibble_mask, zero_vec);
+    let block3: |simd|::Lanes<u8, 32> = lit_shufti_mask32(stream_lit, stream_cls, offset + 96u64, lit_vec, lo_table, hi_table, nibble_mask, zero_vec);
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block0, @block1);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block2, @block3);
+    let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+    let is_miss: bool8 = is_zero_u8x32(@any);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        is_miss && next_offset <= end_128 ->
+            scan_lit_shufti_pair_blocks_128(stream_lit, stream_cls, limit, end_128, next_offset, lit_vec, lo_table, hi_table, nibble_mask, zero_vec),
+        is_miss -> scan_lit_shufti_pair_tail32(stream_lit, stream_cls, limit, next_offset, lit_vec, lo_table, hi_table, nibble_mask, zero_vec),
+        _ -> finish_pair_hit_128(offset, next_offset, @block0, @block1, @block2, @block3)
+    }
+}
+
+machine scan_lit_shufti_pair_tail32(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    limit: u64,
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream_lit.length && limit <= stream_cls.length
+    reaches none
+{
+    transition limit >= 32u64 && offset <= limit - 32u64 {
+        true -> scan_lit_shufti_pair_tail32_step(stream_lit, stream_cls, limit, limit - 32u64, offset, lit_vec, lo_table, hi_table, nibble_mask, zero_vec),
+        false -> PairBlock { base: offset, next: offset, low: 0u64, high: 0u64 }
+    }
+}
+
+machine scan_lit_shufti_pair_tail32_step(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    limit: u64,
+    end_32: u64,
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 32u64 && end_32 == limit - 32u64 && offset <= end_32
+    requires limit <= stream_lit.length && limit <= stream_cls.length
+    reaches none
+    terminates by limit - offset
+{
+    let lanes: |simd|::Lanes<u8, 32> = lit_shufti_mask32(stream_lit, stream_cls, offset, lit_vec, lo_table, hi_table, nibble_mask, zero_vec);
+    let is_miss: bool8 = is_zero_u8x32(@lanes);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 ->
+            scan_lit_shufti_pair_tail32_step(stream_lit, stream_cls, limit, end_32, next_offset, lit_vec, lo_table, hi_table, nibble_mask, zero_vec),
+        is_miss -> PairBlock { base: next_offset, next: next_offset, low: 0u64, high: 0u64 },
+        _ -> finish_pair_hit_32(offset, next_offset, @lanes)
+    }
+}
+
+machine scan_lit_shufti_pair_blocks(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    limit: u64,
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream_lit.length && limit <= stream_cls.length
+    reaches none
+{
+    transition limit >= 128u64 && offset <= limit - 128u64 {
+        true -> scan_lit_shufti_pair_blocks_128(stream_lit, stream_cls, limit, limit - 128u64, offset, lit_vec, lo_table, hi_table, nibble_mask, zero_vec),
+        false -> scan_lit_shufti_pair_tail32(stream_lit, stream_cls, limit, offset, lit_vec, lo_table, hi_table, nibble_mask, zero_vec)
+    }
+}
+
+machine scan_fold_lit_shufti_pair_blocks_128(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream_lit.length && limit <= stream_cls.length
+    reaches none
+    terminates by limit - offset
+{
+    let block0: |simd|::Lanes<u8, 32> = fold_lit_shufti_mask32(stream_lit, stream_cls, offset, lit_vec, fold_mask, lo_table, hi_table, nibble_mask, zero_vec);
+    let block1: |simd|::Lanes<u8, 32> = fold_lit_shufti_mask32(
+        stream_lit,
+        stream_cls,
+        offset + 32u64,
+        lit_vec,
+        fold_mask,
+        lo_table,
+        hi_table,
+        nibble_mask,
+        zero_vec
+    );
+    let block2: |simd|::Lanes<u8, 32> = fold_lit_shufti_mask32(
+        stream_lit,
+        stream_cls,
+        offset + 64u64,
+        lit_vec,
+        fold_mask,
+        lo_table,
+        hi_table,
+        nibble_mask,
+        zero_vec
+    );
+    let block3: |simd|::Lanes<u8, 32> = fold_lit_shufti_mask32(
+        stream_lit,
+        stream_cls,
+        offset + 96u64,
+        lit_vec,
+        fold_mask,
+        lo_table,
+        hi_table,
+        nibble_mask,
+        zero_vec
+    );
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block0, @block1);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block2, @block3);
+    let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+    let is_miss: bool8 = is_zero_u8x32(@any);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        is_miss && next_offset <= end_128 ->
+            scan_fold_lit_shufti_pair_blocks_128(
+                stream_lit,
+                stream_cls,
+                limit,
+                end_128,
+                next_offset,
+                lit_vec,
+                fold_mask,
+                lo_table,
+                hi_table,
+                nibble_mask,
+                zero_vec
+            ),
+        is_miss -> scan_fold_lit_shufti_pair_tail32(stream_lit, stream_cls, limit, next_offset, lit_vec, fold_mask, lo_table, hi_table, nibble_mask, zero_vec),
+        _ -> finish_pair_hit_128(offset, next_offset, @block0, @block1, @block2, @block3)
+    }
+}
+
+machine scan_fold_lit_shufti_pair_tail32(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    limit: u64,
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream_lit.length && limit <= stream_cls.length
+    reaches none
+{
+    transition limit >= 32u64 && offset <= limit - 32u64 {
+        true ->
+            scan_fold_lit_shufti_pair_tail32_step(
+                stream_lit,
+                stream_cls,
+                limit,
+                limit - 32u64,
+                offset,
+                lit_vec,
+                fold_mask,
+                lo_table,
+                hi_table,
+                nibble_mask,
+                zero_vec
+            ),
+        false -> PairBlock { base: offset, next: offset, low: 0u64, high: 0u64 }
+    }
+}
+
+machine scan_fold_lit_shufti_pair_tail32_step(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    limit: u64,
+    end_32: u64,
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 32u64 && end_32 == limit - 32u64 && offset <= end_32
+    requires limit <= stream_lit.length && limit <= stream_cls.length
+    reaches none
+    terminates by limit - offset
+{
+    let lanes: |simd|::Lanes<u8, 32> = fold_lit_shufti_mask32(stream_lit, stream_cls, offset, lit_vec, fold_mask, lo_table, hi_table, nibble_mask, zero_vec);
+    let is_miss: bool8 = is_zero_u8x32(@lanes);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 ->
+            scan_fold_lit_shufti_pair_tail32_step(
+                stream_lit,
+                stream_cls,
+                limit,
+                end_32,
+                next_offset,
+                lit_vec,
+                fold_mask,
+                lo_table,
+                hi_table,
+                nibble_mask,
+                zero_vec
+            ),
+        is_miss -> PairBlock { base: next_offset, next: next_offset, low: 0u64, high: 0u64 },
+        _ -> finish_pair_hit_32(offset, next_offset, @lanes)
+    }
+}
+
+machine scan_fold_lit_shufti_pair_blocks(
+    stream_lit: @[u8],
+    stream_cls: @[u8],
+    limit: u64,
+    offset: u64,
+    lit_vec: @|simd|::Lanes<u8, 32>,
+    fold_mask: @|simd|::Lanes<u8, 32>,
+    lo_table: @|simd|::Lanes<u8, 32>,
+    hi_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= stream_lit.length && limit <= stream_cls.length
+    reaches none
+{
+    transition limit >= 128u64 && offset <= limit - 128u64 {
+        true ->
+            scan_fold_lit_shufti_pair_blocks_128(
+                stream_lit,
+                stream_cls,
+                limit,
+                limit - 128u64,
+                offset,
+                lit_vec,
+                fold_mask,
+                lo_table,
+                hi_table,
+                nibble_mask,
+                zero_vec
+            ),
+        false -> scan_fold_lit_shufti_pair_tail32(stream_lit, stream_cls, limit, offset, lit_vec, fold_mask, lo_table, hi_table, nibble_mask, zero_vec)
+    }
+}
+
+public LineAnchoredClassKernel satisfies PairCursorKernel {
+    machine next_hit(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        searcher: @LiteralSearcher
+    ) -> LiteralCursor
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+        reaches none
+    {
+        let hit_at_zero: bool8 = cursor == 0u64 && limit > 0u64 && ascii_class_contains(haystack[0u64], searcher.class_bits0, searcher.class_bits1);
+        let start_hit: u64 = match cursor == 0u64 {
+            true -> 1u64,
+            false -> cursor
+        };
+        let in_range: bool8 = !hit_at_zero && start_hit < limit;
+        let has_cached: bool8 = in_range && start_hit < block_next && block_base >= 1u64 && block_base <= start_hit && block_next - block_base <= 128u64
+            && block_next <= limit;
+        let cached_hit: u64 = match has_cached {
+            false -> VERIFY_NOT_FOUND,
+            true -> {
+                let rel: u64 = start_hit - block_base;
+                let low_hit: u64 = match rel < 64u64 && block_low != 0u64 {
+                    true -> {
+                        let masked_low: u64 = block_low & (((1u64 << rel) - 1u64) ^ 0xffffffffffffffffu64);
+                        match masked_low != 0u64 {
+                            true -> block_base +% (|integer|::trailing_zeros_u64(masked_low) as u64),
+                            false -> VERIFY_NOT_FOUND
+                        }
+                    },
+                    false -> VERIFY_NOT_FOUND
+                };
+                match low_hit != VERIFY_NOT_FOUND {
+                    true -> low_hit,
+                    false ->
+                        match block_high != 0u64 {
+                            true -> {
+                                let masked_high: u64 = match rel >= 64u64 {
+                                    true -> {
+                                        let hi_shift: u64 = (rel - 64u64) & 63u64;
+                                        block_high & (((1u64 << hi_shift) - 1u64) ^ 0xffffffffffffffffu64)
+                                    },
+                                    false -> block_high
+                                };
+                                match masked_high != 0u64 {
+                                    true -> (block_base +% 64u64) +% (|integer|::trailing_zeros_u64(masked_high) as u64),
+                                    false -> VERIFY_NOT_FOUND
+                                }
+                            },
+                            false -> VERIFY_NOT_FOUND
+                        }
+                }
+            }
+        };
+        transition {
+            hit_at_zero -> LiteralCursor {
+                    hit: 0u64,
+                    block_base: 0u64,
+                    block_next: 0u64,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            !in_range -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            cached_hit != VERIFY_NOT_FOUND ->
+                LiteralCursor {
+                    hit: cached_hit,
+                    block_base: block_base,
+                    block_next: block_next,
+                    block_low: block_low,
+                    block_high: block_high
+                },
+            has_cached && block_next < limit -> scan_new_line_cls_blocks(haystack, stream1, @stream2[1u64..], limit - 1u64, block_next - 1u64, searcher),
+            has_cached -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            _ -> scan_new_line_cls_blocks(haystack, stream1, @stream2[1u64..], limit - 1u64, start_hit - 1u64, searcher)
+        }
+
+        machine scan_new_line_cls_blocks(
+            haystack: @[u8],
+            stream_delim: @[u8],
+            stream_cls: @[u8],
+            scan_limit: u64,
+            offset: u64,
+            searcher: @LiteralSearcher
+        ) -> LiteralCursor
+            requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+            requires offset <= scan_limit && scan_limit < haystack.length && scan_limit <= stream_delim.length && scan_limit <= stream_cls.length
+            reaches none
+            terminates by scan_limit - offset
+        {
+            let block: PairBlock = scan_lit_shufti_pair_blocks(
+                stream_delim,
+                stream_cls,
+                scan_limit,
+                offset,
+                @searcher.rare2.first,
+                @searcher.rare1.first,
+                @searcher.rare1.second,
+                @searcher.rare2.second,
+                @searcher.aux_vec
+            );
+            let next: u64 = block.next;
+            let hit_base: u64 = block.base +% 1u64;
+            let hit_next: u64 = next +% 1u64;
+            let found_hit: u64 = match next <= scan_limit && block.base != next {
+                true -> {
+                    let raw_pos: u64 = first_bit_in_pair_block(@block);
+                    match raw_pos != VERIFY_NOT_FOUND {
+                        true -> raw_pos +% 1u64,
+                        false -> VERIFY_NOT_FOUND
+                    }
+                },
+                false -> VERIFY_NOT_FOUND
+            };
+            let tail_hit: u64 = match next <= scan_limit && block.base == next {
+                true ->
+                    match scan_line_cls_scalar_result(haystack, scan_limit + 1u64, next + 1u64, searcher) {
+                        |types|::FindOffsetResult::Found { offset as found_offset } -> found_offset,
+                        |types|::FindOffsetResult::NotFound -> VERIFY_NOT_FOUND
+                    },
+                false -> VERIFY_NOT_FOUND
+            };
+            transition {
+                next > scan_limit ->
+                    LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: scan_limit + 1u64,
+                        block_next: scan_limit + 1u64,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                block.base == next ->
+                    LiteralCursor {
+                        hit: tail_hit,
+                        block_base: scan_limit + 1u64,
+                        block_next: scan_limit + 1u64,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                found_hit != VERIFY_NOT_FOUND ->
+                    LiteralCursor {
+                        hit: found_hit,
+                        block_base: hit_base,
+                        block_next: hit_next,
+                        block_low: block.low,
+                        block_high: block.high
+                    },
+                next > offset -> scan_new_line_cls_blocks(haystack, stream_delim, stream_cls, scan_limit, next, searcher),
+                _ -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: scan_limit + 1u64,
+                        block_next: scan_limit + 1u64,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    }
+            }
+        }
+    }
+}
+
+public LiteralClassPairKernel satisfies PairCursorKernel {
+    machine next_hit(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        searcher: @LiteralSearcher
+    ) -> LiteralCursor
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+        reaches none
+    {
+        let in_range: bool8 = cursor < limit;
+        let has_cached: bool8 = in_range && cursor < block_next && block_base <= cursor && block_next - block_base <= 128u64 && block_next <= limit;
+        let cached_hit: u64 = match has_cached {
+            false -> VERIFY_NOT_FOUND,
+            true -> {
+                let rel: u64 = cursor - block_base;
+                let low_hit: u64 = match rel < 64u64 && block_low != 0u64 {
+                    true -> {
+                        let masked_low: u64 = block_low & (((1u64 << rel) - 1u64) ^ 0xffffffffffffffffu64);
+                        match masked_low != 0u64 {
+                            true ->
+                                match searcher.anchor_count <= 1u64 {
+                                    true -> block_base +% (|integer|::trailing_zeros_u64(masked_low) as u64),
+                                    false -> verify_lanes_anchors_nonzero(haystack, block_base, masked_low, searcher)
+                                },
+                            false -> VERIFY_NOT_FOUND
+                        }
+                    },
+                    false -> VERIFY_NOT_FOUND
+                };
+                match low_hit != VERIFY_NOT_FOUND {
+                    true -> low_hit,
+                    false ->
+                        match block_high != 0u64 {
+                            true -> {
+                                let masked_high: u64 = match rel >= 64u64 {
+                                    true -> {
+                                        let hi_shift: u64 = (rel - 64u64) & 63u64;
+                                        block_high & (((1u64 << hi_shift) - 1u64) ^ 0xffffffffffffffffu64)
+                                    },
+                                    false -> block_high
+                                };
+                                match masked_high != 0u64 {
+                                    true ->
+                                        match searcher.anchor_count <= 1u64 {
+                                            true -> (block_base +% 64u64) +% (|integer|::trailing_zeros_u64(masked_high) as u64),
+                                            false -> verify_lanes_anchors_nonzero(haystack, block_base +% 64u64, masked_high, searcher)
+                                        },
+                                    false -> VERIFY_NOT_FOUND
+                                }
+                            },
+                            false -> VERIFY_NOT_FOUND
+                        }
+                }
+            }
+        };
+        transition {
+            !in_range -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            cached_hit != VERIFY_NOT_FOUND ->
+                LiteralCursor {
+                    hit: cached_hit,
+                    block_base: block_base,
+                    block_next: block_next,
+                    block_low: block_low,
+                    block_high: block_high
+                },
+            has_cached && block_next < limit -> scan_new_lit_cls_blocks(haystack, stream1, stream2, limit, block_next, searcher),
+            has_cached -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            _ -> scan_new_lit_cls_blocks(haystack, stream1, stream2, limit, cursor, searcher)
+        }
+
+        machine scan_new_lit_cls_blocks(
+            haystack: @[u8],
+            stream_lit: @[u8],
+            stream_cls: @[u8],
+            limit: u64,
+            offset: u64,
+            searcher: @LiteralSearcher
+        ) -> LiteralCursor
+            requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+            requires offset <= limit && limit <= haystack.length && limit <= stream_lit.length && limit <= stream_cls.length
+            reaches none
+            terminates by limit - offset
+        {
+            let fold_mask: |simd|::Lanes<u8, 32> = |u8x32|::splat(32u8);
+            let block: PairBlock = match searcher.range_fold_ascii {
+                true ->
+                    scan_fold_lit_shufti_pair_blocks(
+                        stream_lit,
+                        stream_cls,
+                        limit,
+                        offset,
+                        @searcher.rare2.first,
+                        @fold_mask,
+                        @searcher.rare1.first,
+                        @searcher.rare1.second,
+                        @searcher.rare2.second,
+                        @searcher.aux_vec
+                    ),
+                false ->
+                    scan_lit_shufti_pair_blocks(
+                        stream_lit,
+                        stream_cls,
+                        limit,
+                        offset,
+                        @searcher.rare2.first,
+                        @searcher.rare1.first,
+                        @searcher.rare1.second,
+                        @searcher.rare2.second,
+                        @searcher.aux_vec
+                    )
+            };
+            let next: u64 = block.next;
+            let found_hit: u64 = match next <= limit && block.base != next {
+                true ->
+                    match searcher.anchor_count <= 1u64 {
+                        true -> first_bit_in_pair_block(@block),
+                        false -> {
+                            let hit_low: u64 = match block.low != 0u64 {
+                                true -> verify_lanes_anchors_nonzero(haystack, block.base, block.low, searcher),
+                                false -> VERIFY_NOT_FOUND
+                            };
+                            match hit_low != VERIFY_NOT_FOUND {
+                                true -> hit_low,
+                                false ->
+                                    match block.high != 0u64 {
+                                        true -> verify_lanes_anchors_nonzero(haystack, block.base +% 64u64, block.high, searcher),
+                                        false -> VERIFY_NOT_FOUND
+                                    }
+                            }
+                        }
+                    },
+                false -> VERIFY_NOT_FOUND
+            };
+            let tail_hit: u64 = match next <= limit && block.base == next {
+                true ->
+                    match scan_lit_cls_scalar_result(haystack, limit, next, searcher) {
+                        |types|::FindOffsetResult::Found { offset as found_offset } -> found_offset,
+                        |types|::FindOffsetResult::NotFound -> VERIFY_NOT_FOUND
+                    },
+                false -> VERIFY_NOT_FOUND
+            };
+            transition {
+                next > limit -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                block.base == next -> LiteralCursor {
+                        hit: tail_hit,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                found_hit != VERIFY_NOT_FOUND ->
+                    LiteralCursor {
+                        hit: found_hit,
+                        block_base: block.base,
+                        block_next: next,
+                        block_low: block.low,
+                        block_high: block.high
+                    },
+                next > offset -> scan_new_lit_cls_blocks(haystack, stream_lit, stream_cls, limit, next, searcher),
+                _ -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    }
+            }
+        }
+    }
+}
+
+machine is_pure_ascii_u8x32(
+    lanes: @|simd|::Lanes<u8, 32>,
+    high_bit_mask: @|simd|::Lanes<u8, 32>
+) -> bool8
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let pure_ascii: bool8 = match has_fast_movemask() {
+        true -> |u8x32|::to_bitmask(lanes) == 0u32,
+        false -> {
+            let masked: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(lanes, high_bit_mask);
+            is_zero_u8x32(@masked)
+        }
+    };
+    pure_ascii
+}
+
+machine non_ascii_bitmask_u8x32(
+    lanes: @|simd|::Lanes<u8, 32>,
+    high_bit_mask: @|simd|::Lanes<u8, 32>
+) -> u32
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let bitmask: u32 = match has_fast_movemask() {
+        true -> |u8x32|::to_bitmask(lanes),
+        false ->
+            match is_pure_ascii_u8x32(lanes, high_bit_mask) {
+                true -> 0u32,
+                false -> |u8x32|::to_bitmask(lanes)
+            }
+    };
+    bitmask
+}
+
+machine finish_non_ascii_hit_128(
+    offset: u64,
+    next_offset: u64,
+    block0: @|simd|::Lanes<u8, 32>,
+    block1: @|simd|::Lanes<u8, 32>,
+    block2: @|simd|::Lanes<u8, 32>,
+    block3: @|simd|::Lanes<u8, 32>,
+    high_bit_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let mask0: u64 = non_ascii_bitmask_u8x32(block0, high_bit_mask) as u64;
+    let mask1: u64 = non_ascii_bitmask_u8x32(block1, high_bit_mask) as u64;
+    let mask2: u64 = non_ascii_bitmask_u8x32(block2, high_bit_mask) as u64;
+    let mask3: u64 = non_ascii_bitmask_u8x32(block3, high_bit_mask) as u64;
+    PairBlock {
+        base: offset,
+        next: next_offset,
+        low: mask0 | (mask1 << 32u64),
+        high: mask2 | (mask3 << 32u64)
+    }
+}
+
+machine scan_non_ascii_blocks_128(
+    bytes: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    high_bit_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128 && limit <= bytes.length
+    reaches none
+    terminates by limit - offset
+{
+    let block0: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    let block1: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset + 32u64);
+    let block2: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset + 64u64);
+    let block3: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset + 96u64);
+    let early: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block0, @block1);
+    let late: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@block2, @block3);
+    let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@early, @late);
+    let is_miss: bool8 = is_pure_ascii_u8x32(@any, high_bit_mask);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        is_miss && next_offset <= end_128 -> scan_non_ascii_blocks_128(bytes, limit, end_128, next_offset, high_bit_mask),
+        is_miss -> scan_non_ascii_tail32(bytes, limit, next_offset, high_bit_mask),
+        _ -> finish_non_ascii_hit_128(offset, next_offset, @block0, @block1, @block2, @block3, high_bit_mask)
+    }
+}
+
+machine scan_non_ascii_tail32(
+    bytes: @[u8],
+    limit: u64,
+    offset: u64,
+    high_bit_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= bytes.length
+    reaches none
+{
+    transition limit >= 32u64 && offset <= limit - 32u64 {
+        true -> scan_non_ascii_tail32_step(bytes, limit, limit - 32u64, offset, high_bit_mask),
+        false -> PairBlock { base: offset, next: offset, low: 0u64, high: 0u64 }
+    }
+}
+
+machine finish_non_ascii_hit_32(
+    offset: u64,
+    next_offset: u64,
+    lanes: @|simd|::Lanes<u8, 32>,
+    high_bit_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    PairBlock {
+        base: offset,
+        next: next_offset,
+        low: non_ascii_bitmask_u8x32(lanes, high_bit_mask) as u64,
+        high: 0u64
+    }
+}
+
+machine scan_non_ascii_tail32_step(
+    bytes: @[u8],
+    limit: u64,
+    end_32: u64,
+    offset: u64,
+    high_bit_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 32u64 && end_32 == limit - 32u64 && offset <= end_32 && limit <= bytes.length
+    reaches none
+    terminates by limit - offset
+{
+    let lanes: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(bytes, offset);
+    let is_miss: bool8 = is_pure_ascii_u8x32(@lanes, high_bit_mask);
+    let next_offset: u64 = offset + 32u64;
+    transition {
+        is_miss && next_offset <= end_32 -> scan_non_ascii_tail32_step(bytes, limit, end_32, next_offset, high_bit_mask),
+        is_miss -> PairBlock { base: next_offset, next: next_offset, low: 0u64, high: 0u64 },
+        _ -> finish_non_ascii_hit_32(offset, next_offset, @lanes, high_bit_mask)
+    }
+}
+
+machine scan_non_ascii_blocks(
+    bytes: @[u8],
+    limit: u64,
+    offset: u64,
+    high_bit_mask: @|simd|::Lanes<u8, 32>
+) -> PairBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit && limit <= bytes.length
+    reaches none
+{
+    transition limit >= 128u64 && offset <= limit - 128u64 {
+        true -> scan_non_ascii_blocks_128(bytes, limit, limit - 128u64, offset, high_bit_mask),
+        false -> scan_non_ascii_tail32(bytes, limit, offset, high_bit_mask)
+    }
+}
+
+public NonAsciiKernel satisfies PairCursorKernel {
+    machine next_hit(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        cursor: u64,
+        block_base: u64,
+        block_next: u64,
+        block_low: u64,
+        block_high: u64,
+        searcher: @LiteralSearcher
+    ) -> LiteralCursor
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+        reaches none
+    {
+        let in_range: bool8 = cursor < limit;
+        let has_cached: bool8 = in_range && cursor < block_next && block_base <= cursor && block_next - block_base <= 128u64 && block_next <= limit;
+        let cached_hit: u64 = match has_cached {
+            false -> VERIFY_NOT_FOUND,
+            true -> {
+                let rel: u64 = cursor - block_base;
+                let low_hit: u64 = match rel < 64u64 && block_low != 0u64 {
+                    true -> {
+                        let masked_low: u64 = block_low & (((1u64 << rel) - 1u64) ^ 0xffffffffffffffffu64);
+                        match masked_low != 0u64 {
+                            true -> block_base +% (|integer|::trailing_zeros_u64(masked_low) as u64),
+                            false -> VERIFY_NOT_FOUND
+                        }
+                    },
+                    false -> VERIFY_NOT_FOUND
+                };
+                match low_hit != VERIFY_NOT_FOUND {
+                    true -> low_hit,
+                    false ->
+                        match block_high != 0u64 {
+                            true -> {
+                                let masked_high: u64 = match rel >= 64u64 {
+                                    true -> {
+                                        let hi_shift: u64 = (rel - 64u64) & 63u64;
+                                        block_high & (((1u64 << hi_shift) - 1u64) ^ 0xffffffffffffffffu64)
+                                    },
+                                    false -> block_high
+                                };
+                                match masked_high != 0u64 {
+                                    true -> (block_base +% 64u64) +% (|integer|::trailing_zeros_u64(masked_high) as u64),
+                                    false -> VERIFY_NOT_FOUND
+                                }
+                            },
+                            false -> VERIFY_NOT_FOUND
+                        }
+                }
+            }
+        };
+        transition {
+            !in_range -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            cached_hit != VERIFY_NOT_FOUND ->
+                LiteralCursor {
+                    hit: cached_hit,
+                    block_base: block_base,
+                    block_next: block_next,
+                    block_low: block_low,
+                    block_high: block_high
+                },
+            has_cached && block_next < limit -> scan_new_non_ascii_blocks(haystack, limit, block_next, @searcher.aux_vec),
+            has_cached -> LiteralCursor {
+                    hit: VERIFY_NOT_FOUND,
+                    block_base: limit,
+                    block_next: limit,
+                    block_low: 0u64,
+                    block_high: 0u64
+                },
+            _ -> scan_new_non_ascii_blocks(haystack, limit, cursor, @searcher.aux_vec)
+        }
+
+        machine scan_new_non_ascii_blocks(
+            haystack: @[u8],
+            limit: u64,
+            offset: u64,
+            high_bit_mask: @|simd|::Lanes<u8, 32>
+        ) -> LiteralCursor
+            requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+            requires offset <= limit && limit <= haystack.length
+            reaches none
+            terminates by limit - offset
+        {
+            let block: PairBlock = scan_non_ascii_blocks(haystack, limit, offset, high_bit_mask);
+            let next: u64 = block.next;
+            let found_hit: u64 = match next <= limit && block.base != next {
+                true -> first_bit_in_pair_block(@block),
+                false -> VERIFY_NOT_FOUND
+            };
+            let tail_hit: u64 = match next <= limit && block.base == next {
+                true ->
+                    match scan_non_ascii_scalar_result(haystack, limit, next) {
+                        |types|::FindOffsetResult::Found { offset as found_offset } -> found_offset,
+                        |types|::FindOffsetResult::NotFound -> VERIFY_NOT_FOUND
+                    },
+                false -> VERIFY_NOT_FOUND
+            };
+            transition {
+                next > limit -> LiteralCursor {
+                        hit: VERIFY_NOT_FOUND,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                block.base == next -> LiteralCursor {
+                        hit: tail_hit,
+                        block_base: limit,
+                        block_next: limit,
+                        block_low: 0u64,
+                        block_high: 0u64
+                    },
+                found_hit != VERIFY_NOT_FOUND ->
+                    LiteralCursor {
+                        hit: found_hit,
+                        block_base: block.base,
+                        block_next: next,
+                        block_low: block.low,
+                        block_high: block.high
+                    },
+                next > offset -> scan_new_non_ascii_blocks(haystack, limit, next, high_bit_mask),
                 _ -> LiteralCursor {
                         hit: VERIFY_NOT_FOUND,
                         block_base: limit,
@@ -5578,6 +8335,189 @@ public machine test_literal()
                 @digit_run4
             );
             expect(r2.hit == VERIFY_NOT_FOUND);
+            // ShuftiPairKernel: [0-9a-f]{4,} (digits 48..57 + 'a'..'f' 97..102).
+            let hex_bits0: u64 = 0x03ff000000000000u64;
+            let hex_bits1: u64 = 0x0000007e00000000u64;
+            let hex_searcher: LiteralSearcher = prepare_shufti_searcher(hex_bits0, hex_bits1, 4u64);
+            let hex_seam: @[u8] = "xx12..ab......................................................dead..zz..........................................................beef..";
+            let hex_limit: u64 = hex_seam.length - 3u64;
+            let hex_s2: @[u8] = @hex_seam[3u64..];
+            let h0: LiteralCursor = ShuftiPairKernel::next_hit(hex_seam, "", hex_seam, hex_s2, hex_limit, 0u64, 0u64, 0u64, 0u64, 0u64, @hex_searcher);
+            expect(h0.hit == 62u64);
+            let h1: LiteralCursor = ShuftiPairKernel::next_hit(
+                hex_seam,
+                "",
+                hex_seam,
+                hex_s2,
+                hex_limit,
+                66u64,
+                h0.block_base,
+                h0.block_next,
+                h0.block_low,
+                h0.block_high,
+                @hex_searcher
+            );
+            expect(h1.hit == 128u64);
+            // SparseAnchorKernel: [0-9]{4}-[0-9]{2}-[0-9]{2} ('-' at 4 and 7, digit at 0).
+            let sp_offs: [u8; 8] = [4u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let sp_bytes: [u8; 8] = [45u8, 45u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let sp_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let sp_searcher: LiteralSearcher = prepare_sparse_anchors_searcher(10u64, 2u64, @sp_offs, @sp_bytes, @sp_folds, 0u64, 0x03ff000000000000u64, 0u64);
+            let sp_seam: @[u8] = "xxxx-xx-xx....................................................2026-12-30........................................................1999-01-01";
+            let sp_limit: u64 = (sp_seam.length - 10u64) + 1u64;
+            match sp_searcher.rare1_index < 10u64 && sp_searcher.rare2_index < 10u64 {
+                true -> {
+                    let sp_s1: @[u8] = @sp_seam[sp_searcher.rare1_index..];
+                    let sp_s2: @[u8] = @sp_seam[sp_searcher.rare2_index..];
+                    let s0: LiteralCursor = SparseAnchorKernel::next_hit(sp_seam, "", sp_s1, sp_s2, sp_limit, 0u64, 0u64, 0u64, 0u64, 0u64, @sp_searcher);
+                    expect(s0.hit == 62u64);
+                    let s1: LiteralCursor = SparseAnchorKernel::next_hit(
+                        sp_seam,
+                        "",
+                        sp_s1,
+                        sp_s2,
+                        sp_limit,
+                        72u64,
+                        s0.block_base,
+                        s0.block_next,
+                        s0.block_low,
+                        s0.block_high,
+                        @sp_searcher
+                    );
+                    expect(s1.hit == 128u64);
+                },
+                false -> expect(false)
+            };
+            // LineAnchoredLitKernel: ^ERR (at offset 0 and after '\n').
+            let la_bytes: [u8; 8] = [69u8, 82u8, 82u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let la_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let la_searcher: LiteralSearcher = prepare_line_anchored_lit_searcher(10u8, 3u64, @la_bytes, @la_folds);
+            let la_buf: @[u8] = "ERR0\n  ERR1\n..................................................\nERR2\n...........................................................\nERR3";
+            let la_limit: u64 = (la_buf.length - 3u64) + 1u64;
+            match la_searcher.rare2_index < 3u64 {
+                true -> {
+                    let la_s2: @[u8] = @la_buf[la_searcher.rare2_index..];
+                    let l0: LiteralCursor = LineAnchoredLitKernel::next_hit(la_buf, "", la_buf, la_s2, la_limit, 0u64, 0u64, 0u64, 0u64, 0u64, @la_searcher);
+                    expect(l0.hit == 0u64);
+                    let l1: LiteralCursor = LineAnchoredLitKernel::next_hit(
+                        la_buf,
+                        "",
+                        la_buf,
+                        la_s2,
+                        la_limit,
+                        5u64,
+                        l0.block_base,
+                        l0.block_next,
+                        l0.block_low,
+                        l0.block_high,
+                        @la_searcher
+                    );
+                    expect(l1.hit == 63u64);
+                    let l2: LiteralCursor = LineAnchoredLitKernel::next_hit(
+                        la_buf,
+                        "",
+                        la_buf,
+                        la_s2,
+                        la_limit,
+                        68u64,
+                        l1.block_base,
+                        l1.block_next,
+                        l1.block_low,
+                        l1.block_high,
+                        @la_searcher
+                    );
+                    expect(l2.hit == 128u64);
+                },
+                false -> expect(false)
+            };
+            // LineAnchoredClassKernel: ^[0-9].
+            let lc_searcher: LiteralSearcher = prepare_line_anchored_class_searcher(10u8, 0x03ff000000000000u64, 0u64);
+            let lc_buf: @[u8] = "9a\n x8\n.......................................................\n7b\n..............................................................\n3c";
+            let lc0: LiteralCursor = LineAnchoredClassKernel::next_hit(lc_buf, "", lc_buf, lc_buf, lc_buf.length, 0u64, 0u64, 0u64, 0u64, 0u64, @lc_searcher);
+            expect(lc0.hit == 0u64);
+            let lc1: LiteralCursor = LineAnchoredClassKernel::next_hit(
+                lc_buf,
+                "",
+                lc_buf,
+                lc_buf,
+                lc_buf.length,
+                3u64,
+                lc0.block_base,
+                lc0.block_next,
+                lc0.block_low,
+                lc0.block_high,
+                @lc_searcher
+            );
+            expect(lc1.hit == 63u64);
+            let lc2: LiteralCursor = LineAnchoredClassKernel::next_hit(
+                lc_buf,
+                "",
+                lc_buf,
+                lc_buf,
+                lc_buf.length,
+                66u64,
+                lc1.block_base,
+                lc1.block_next,
+                lc1.block_low,
+                lc1.block_high,
+                @lc_searcher
+            );
+            expect(lc2.hit == 129u64);
+            // LiteralClassPairKernel: :[0-9].
+            let lp_offs: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let lp_bytes: [u8; 8] = [58u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let lp_folds: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+            let lp_searcher: LiteralSearcher = prepare_literal_class_pair_searcher(
+                2u64,
+                58u8,
+                false,
+                0u64,
+                1u64,
+                0x03ff000000000000u64,
+                0u64,
+                1u64,
+                @lp_offs,
+                @lp_bytes,
+                @lp_folds
+            );
+            let lp_buf: @[u8] = "a:b..::.......................................................:8................................................................:4..";
+            let lp_limit: u64 = lp_buf.length - 1u64;
+            let lp_s2: @[u8] = @lp_buf[1u64..];
+            let p0: LiteralCursor = LiteralClassPairKernel::next_hit(lp_buf, "", lp_buf, lp_s2, lp_limit, 0u64, 0u64, 0u64, 0u64, 0u64, @lp_searcher);
+            expect(p0.hit == 62u64);
+            let p1: LiteralCursor = LiteralClassPairKernel::next_hit(
+                lp_buf,
+                "",
+                lp_buf,
+                lp_s2,
+                lp_limit,
+                64u64,
+                p0.block_base,
+                p0.block_next,
+                p0.block_low,
+                p0.block_high,
+                @lp_searcher
+            );
+            expect(p1.hit == 128u64);
+            // NonAsciiKernel: byte >= 0x80.
+            let na_searcher: LiteralSearcher = prepare_non_ascii_searcher();
+            let na_buf: @[u8] = "..............................................................caf\xc3\xa9............................................................\xc3\xa9..";
+            let n0: LiteralCursor = NonAsciiKernel::next_hit(na_buf, "", na_buf, na_buf, na_buf.length, 0u64, 0u64, 0u64, 0u64, 0u64, @na_searcher);
+            expect(n0.hit == 65u64);
+            let n1: LiteralCursor = NonAsciiKernel::next_hit(
+                na_buf,
+                "",
+                na_buf,
+                na_buf,
+                na_buf.length,
+                67u64,
+                n0.block_base,
+                n0.block_next,
+                n0.block_low,
+                n0.block_high,
+                @na_searcher
+            );
+            expect(n1.hit == 127u64);
         },
         false -> {}
     };

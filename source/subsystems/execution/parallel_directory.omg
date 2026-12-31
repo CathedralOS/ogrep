@@ -1741,8 +1741,16 @@ machine scan_prefiltered_avx2(
     let needle_len: u64 = min_u64(shared.literal_len, 256u64);
     let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
     let simple_lit: bool8 = shared.matcher_kind == MATCHER_PURE_LITERAL && !shared.config.whole_word && !shared.config.whole_line;
-    let range_exact_line: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && (shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun)
-        && |regex|::range_hint(@shared.program).is_pure_range_run && !shared.config.whole_word && !shared.config.whole_line;
+    let range_exact_line: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && !shared.config.whole_word && !shared.config.whole_line && (
+        match shared.literal_searcher.scan_kind {
+            |literal|::LiteralScanKind::AsciiRangeRun -> |regex|::range_hint(@shared.program).is_pure_range_run,
+            |literal|::LiteralScanKind::AsciiShuftiRun -> |regex|::prefilter_hint(@shared.program).is_exact_line,
+            |literal|::LiteralScanKind::LineAnchoredLit -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
+            |literal|::LiteralScanKind::LineAnchoredClass -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
+            |literal|::LiteralScanKind::NonAscii -> |regex|::prefilter_hint(@shared.program).is_exact_line,
+            _ -> false
+        }
+    );
     let exact_line_lit: bool8 = simple_lit || range_exact_line;
     let quick_ok: bool8 = local.quick_ok;
     let prefix_step: u64 = local.prefix_step;
@@ -1865,7 +1873,7 @@ machine scan_prefiltered_avx2(
                                         true -> {},
                                         false -> {
                                             state.matched_any = true;
-                                            let advance_len: u64 = match shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun {
+                                            let advance_len: u64 = match |literal|::is_special_prefilter(shared.literal_searcher.scan_kind) {
                                                 true -> shared.literal_searcher.needle_len,
                                                 false -> needle.length
                                             };
@@ -4957,7 +4965,7 @@ machine init_worker_matcher(
         @shared.program,
         @mutable local.scratch
     );
-    let quick_ok: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && !(shared.literal_searcher.scan_kind in |literal|::LiteralScanKind::AsciiRangeRun)
+    let quick_ok: bool8 = shared.matcher_kind == MATCHER_REGEX_PREFILTERED && |literal|::allows_quick_prefix_check(shared.literal_searcher.scan_kind)
         && |regex|::can_quick_check_prefix_hit(@local.scratch, shared.delim);
     let prefix_step: u64 = |regex|::anchored_prefix_step(@local.scratch);
     local.dfa_ok = dfa_ok;
