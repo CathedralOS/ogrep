@@ -1748,6 +1748,8 @@ machine scan_prefiltered_avx2(
             |literal|::LiteralScanKind::LineAnchoredLit -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
             |literal|::LiteralScanKind::LineAnchoredClass -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
             |literal|::LiteralScanKind::NonAscii -> |regex|::prefilter_hint(@shared.program).is_exact_line,
+            |literal|::LiteralScanKind::AsciiClassPair -> |regex|::prefilter_hint(@shared.program).is_exact_line,
+            |literal|::LiteralScanKind::LineEndLit -> !shared.config.multiline && |regex|::prefilter_hint(@shared.program).is_exact_line,
             _ -> false
         }
     );
