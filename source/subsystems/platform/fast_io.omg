@@ -416,6 +416,26 @@ public machine inspect_batch_entry(
 // Compare only plausible ignore-file names and return their load order
 // without decoding or allocating a path. Windows is case-insensitive UTF-16LE;
 // POSIX is exact case-sensitive UTF-8.
+public machine batch_is_git_marker(
+    buffer: @FastDirBuffer,
+    entry: FastBatchRawEntry
+) -> bool8
+    reaches none
+{
+    let bytes: @[u8] = @buffer.bytes[..];
+    let start: u64 = entry.name_offset;
+    let is_git: bool8 = match {
+        !entry.valid || entry.first_unit != 46u16 -> false,
+        start > bytes.length || entry.name_bytes > bytes.length - start -> false,
+        buffer.is_posix -> entry.name_bytes == 4u64 && |slices|::bytes_equal(@bytes[start..(start + 4u64)], ".git"),
+        entry.name_bytes == 8u64 ->
+            bytes[start] == 46u8 && bytes[start + 1u64] == 0u8 && bytes[start + 2u64] == 103u8 && bytes[start + 3u64] == 0u8 && bytes[start + 4u64] == 105u8
+                && bytes[start + 5u64] == 0u8 && bytes[start + 6u64] == 116u8 && bytes[start + 7u64] == 0u8,
+        _ -> false
+    };
+    is_git
+}
+
 public machine batch_ignore_name(
     buffer: @FastDirBuffer,
     entry: FastBatchRawEntry

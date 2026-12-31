@@ -391,6 +391,7 @@ public data IgnoreSet {
     // Stack and arena watermarks.
     rule_count: u64; // Active rule count in `rules[0..rule_count]`; invariant `rule_count <= 256`.
     used: u64; // Used bytes in `patterns[0..used]`; always equals next free offset.
+    git_repo_depth: u64; // 0 = outside git repo; 1 = root/ancestor has .git; depth+1 = nested .git at depth.
 }
 
 // A literal last byte rejects most candidates before path decoding. A trailing
@@ -1775,8 +1776,9 @@ public machine load_root_rules(
 ) -> |types|::SearchError
     blocks?
     terminates?
-    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
 {
+    rules.git_repo_depth = 0;
     let ancestors: |types|::SearchError = match no_ignore_vcs || !|bytes|::no_nul(directory_path) {
         true -> |types|::SearchError::None,
         false -> {
@@ -1793,26 +1795,33 @@ public machine load_root_rules(
                             match repository_length > 0 && repository_length <= length {
                                 false -> |types|::SearchError::None,
                                 true -> {
-                                    let repo_ancestor_length: u64 = match repository_length < length {
-                                        true -> {
-                                            _ = |slices|::copy_bytes_range(root, @mutable rules.ancestor_prefix[..], 0, 4095 - length, length);
-                                            rules.ancestor_prefix[4095] = 47;
-                                            length - repository_length +| 1
+                                    rules.git_repo_depth = 1;
+                                    let global_result: |types|::SearchError = blocks? load_global_gitignore(rules, no_ignore_vcs);
+                                    match global_result {
+                                        |types|::SearchError::None -> {
+                                            let repo_ancestor_length: u64 = match repository_length < length {
+                                                true -> {
+                                                    _ = |slices|::copy_bytes_range(root, @mutable rules.ancestor_prefix[..], 0, 4095 - length, length);
+                                                    rules.ancestor_prefix[4095] = 47;
+                                                    length - repository_length +| 1
+                                                },
+                                                false -> 0
+                                            };
+                                            let exclude_result: |types|::SearchError = blocks? load_repository_excludes(
+                                                @root[0..repository_length],
+                                                rules,
+                                                repo_ancestor_length
+                                            );
+                                            match exclude_result {
+                                                |types|::SearchError::None ->
+                                                    match repository_length < length {
+                                                        true -> blocks? load_ancestor_chain(root, repository_length, rules),
+                                                        false -> |types|::SearchError::None
+                                                    },
+                                                _ -> exclude_result
+                                            }
                                         },
-                                        false -> 0
-                                    };
-                                    let exclude_result: |types|::SearchError = blocks? load_repository_excludes(
-                                        @root[0..repository_length],
-                                        rules,
-                                        repo_ancestor_length
-                                    );
-                                    match exclude_result {
-                                        |types|::SearchError::None ->
-                                            match repository_length < length {
-                                                true -> blocks? load_ancestor_chain(root, repository_length, rules),
-                                                false -> |types|::SearchError::None
-                                            },
-                                        _ -> exclude_result
+                                        _ -> global_result
                                     }
                                 }
                             }
@@ -1822,8 +1831,9 @@ public machine load_root_rules(
             }
         }
     };
+    let effective_no_vcs: bool8 = no_ignore_vcs || rules.git_repo_depth == 0;
     transition ancestors {
-        |types|::SearchError::None -> blocks? load_rules(directory_path, 0, rules, no_ignore_vcs),
+        |types|::SearchError::None -> blocks? load_rules(directory_path, 0, rules, effective_no_vcs),
         _ -> ancestors
     }
 
@@ -2248,9 +2258,20 @@ public machine load_rules(
 ) -> |types|::SearchError
     blocks?
     terminates?
-    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
 {
-    let vcs_result: |types|::SearchError = match no_ignore_vcs {
+    let entered_nested_git: bool8 = match !no_ignore_vcs && rules.git_repo_depth == 0 && depth > 0 {
+        true -> blocks? has_git_marker(directory_path),
+        false -> false
+    };
+    match entered_nested_git {
+        true -> {
+            rules.git_repo_depth = depth +| 1;
+        },
+        false -> {}
+    };
+    let skip_vcs: bool8 = no_ignore_vcs || rules.git_repo_depth == 0;
+    let vcs_result: |types|::SearchError = match skip_vcs {
         true -> |types|::SearchError::None,
         false -> blocks? load_rule_file(directory_path, ".gitignore", depth, rules, 0)
     };
@@ -2454,19 +2475,11 @@ public machine walk_directory(
     state.top = storage.length;
     state.had_error = false;
     truncate_to(@mutable state.rules, 0);
-    let global_outcome: |types|::SearchError = match config.no_ignore || at_depth_limit(config, 0) {
-        true -> |types|::SearchError::None,
-        false -> blocks? load_global_gitignore(@mutable state.rules, config.no_ignore_vcs)
-    };
-    let result_value: WalkResult = match global_outcome {
-        |types|::SearchError::None -> {
-            let outcome: |types|::SearchError = blocks? scan_directory(root, 0, config, @mutable state, storage, files, glob_filters, type_filters);
-            match outcome {
-                |types|::SearchError::None -> blocks? walk_pending(config, @mutable state, storage, files, glob_filters, type_filters),
-                _ -> WalkResult::Error { code: outcome }
-            }
-        },
-        _ -> WalkResult::Error { code: global_outcome }
+    state.rules.git_repo_depth = 0;
+    let outcome: |types|::SearchError = blocks? scan_directory(root, 0, config, @mutable state, storage, files, glob_filters, type_filters);
+    let result_value: WalkResult = match outcome {
+        |types|::SearchError::None -> blocks? walk_pending(config, @mutable state, storage, files, glob_filters, type_filters),
+        _ -> WalkResult::Error { code: outcome }
     };
     result_value
 }
@@ -2567,7 +2580,7 @@ machine scan_directory(
 ) -> |types|::SearchError
     blocks?
     terminates?
-    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     let result_value: |types|::SearchError = match {
         at_depth_limit(config, depth) -> |types|::SearchError::None,
@@ -2830,7 +2843,7 @@ machine walk_pending(
 ) -> WalkResult
     blocks?
     terminates?
-    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     mutable path: [u8; 4096];
     mutable should_continue: bool8 = false;
@@ -2895,6 +2908,12 @@ machine pop_directory(
                     state.top = offset + length;
                     _ = |slices|::copy_bytes_range(storage, path, offset, 0, length);
                     truncate_to(@mutable state.rules, saved);
+                    match state.rules.git_repo_depth > 1 && state.rules.git_repo_depth > depth +| 1 {
+                        true -> {
+                            state.rules.git_repo_depth = 0;
+                        },
+                        false -> {}
+                    };
                     Pending::Directory { depth: depth, length: length }
                 }
             }
