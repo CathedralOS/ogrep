@@ -962,6 +962,81 @@ public machine run_timed_null(
     result_value
 }
 
+// Timed spawn that drains stdout over a 64 KiB pipe (stdin/stderr -> Null).
+// Defeats `/dev/null` short-circuiting optimizations (e.g. ugrep treating
+// `stdout == /dev/null` as `-q` quiet exit-on-first-match) while measuring
+// full match formatting and output delivery across every tool equally.
+public machine run_timed_pipe(
+    executable: @[u8],
+    arguments: @[@[u8]],
+    working_directory: @[u8]
+) -> TimedRun
+    blocks?
+    terminates?
+    reaches |launch_auth|::ProgramLaunch + |time_host|::TimeHost
+{
+    let empty_env_holder: [@[u8]; 1] = [""];
+    let stdio: |console_process|::StdioConfig = |console_process|::StdioConfig {
+        stdin: |console_process|::StreamMode::Null,
+        stdout: |console_process|::StreamMode::Pipe,
+        stderr: |console_process|::StreamMode::Null
+    };
+    let tps: u64 = |time_host|::TimeHost::monotonic_ticks_per_second();
+    let t0: u64 = |time_host|::TimeHost::monotonic_ticks();
+    let result_value: TimedRun = match blocks? |console_process|::ConsoleProcessService::spawn(
+            executable,
+            arguments,
+            working_directory,
+            @empty_env_holder[0u64..0u64],
+            stdio
+        ) {
+        |console_process|::SpawnOutcome::Error { kind as _ } -> TimedRun { spawned: false, exit_code: 127u32, elapsed_ns: 0u64 },
+        |console_process|::SpawnOutcome::Ok { child as spawned } -> {
+            let |console_process|::SpawnedChild {
+                process as proc_handle,
+                stdin as stdin_pipe,
+                stdout as stdout_pipe,
+                stderr as stderr_pipe
+            } = move spawned;
+            _ = |console_process|::ConsoleProcessService::close_writer(move stdin_pipe);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stderr_pipe);
+            mutable scratch: [u8; 65536];
+            blocks? drain_pipe(@stdout_pipe, @mutable scratch[..]);
+            _ = |console_process|::ConsoleProcessService::close_reader(move stdout_pipe);
+            let code: u32 = match blocks? |console_process|::ConsoleProcessService::wait(move proc_handle) {
+                |console_process|::WaitOutcome::Error { kind as _ } -> 1u32,
+                |console_process|::WaitOutcome::Ok { status } -> exit_status_code(status)
+            };
+            let t1: u64 = |time_host|::TimeHost::monotonic_ticks();
+            let delta: u64 = t1 -| t0;
+            TimedRun {
+                spawned: true,
+                exit_code: code,
+                elapsed_ns: ticks_to_ns(delta, tps)
+            }
+        }
+    };
+    result_value
+
+    machine drain_pipe(
+        pipe: @|console_process|::PipeReader,
+        buffer: @mutable [u8]
+    )
+        blocks?
+        terminates?
+        reaches none
+    {
+        let keep_going: bool8 = match blocks? |console_process|::ConsoleProcessService::read_pipe(pipe, buffer, buffer.length) {
+            |console_process|::PipeTransferOutcome::Ok { count } -> count > 0u64,
+            |console_process|::PipeTransferOutcome::Error { kind as _ } -> false
+        };
+        match keep_going {
+            true -> blocks? drain_pipe(pipe, buffer),
+            false -> {}
+        };
+    }
+}
+
 public machine run_hash_stream(
     executable: @[u8],
     arguments: @[@[u8]],
