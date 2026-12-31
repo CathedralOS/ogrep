@@ -95,6 +95,37 @@ public data RangeHint [copy] {
     min_run: u64;
 }
 
+public data PrefilterKind [copy] {
+    case None;
+    case ShuftiRun;
+    case SparseAnchors;
+    case LineAnchoredLit;
+    case LineAnchoredClass;
+    case LiteralClassPair;
+    case NonAscii;
+}
+
+// Unified SIMD scan-plan hint extracted from the mandatory regex spine for
+// non-contiguous ASCII classes (Shufti), fixed-gap concrete anchors (Squalr
+// masked AoB), line-anchored literals/classes, mixed literal+class pairs,
+// and mandatory non-ASCII UTF-8 bytes.
+public data PrefilterHint [copy] {
+    kind: PrefilterKind;
+    is_exact_line: bool8;
+    text_anchored_only: bool8;
+    lit_fold: bool8;
+    lit_byte: u8;
+    lit_offset: u64;
+    class_offset: u64;
+    min_run: u64;
+    class_bits0: u64;
+    class_bits1: u64;
+    anchor_count: u64;
+    anchor_offsets: [u8; 8];
+    anchor_bytes: [u8; 8];
+    anchor_folds: [u8; 8];
+}
+
 public data Op [copy] {
     case Jump;
     case Byte;
@@ -154,6 +185,7 @@ public data RegexProgram {
     hint: LiteralHint; // Single required literal run (prefix when is_prefix; exact bypass when is_pure_literal).
     multi_hint: MultiLiteralHint; // Top-level alternation prefixes for Teddy when 2..=64 branches have literal heads.
     range_hint: RangeHint; // Mandatory ASCII byte-range run for prefix-less regex prefiltering.
+    prefilter_hint: PrefilterHint; // Generalized SIMD prefilter hint (Shufti, SparseAnchors, LineAnchored, LiteralClassPair, NonAscii).
     uses_unicode: bool8; // True iff any live instruction uses a Unicode-aware opcode (triggers UTF-8 VM on bytes >= 128).
 }
 
@@ -173,6 +205,12 @@ public machine range_hint(
     program: @RegexProgram
 ) -> RangeHint {
     program.range_hint
+}
+
+public machine prefilter_hint(
+    program: @RegexProgram
+) -> PrefilterHint {
+    program.prefilter_hint
 }
 
 machine ascii_space(
@@ -2177,6 +2215,608 @@ machine extract_range_hint(
     }
 }
 
+machine popcount_u64(
+    value: u64
+) -> u64
+    reaches none
+{
+    let step1: u64 = value -% ((value >> 1u64) & 0x5555555555555555u64);
+    let step2: u64 = (step1 & 0x3333333333333333u64) +% ((step1 >> 2u64) & 0x3333333333333333u64);
+    let step3: u64 = (step2 +% (step2 >> 4u64)) & 0x0f0f0f0f0f0f0f0fu64;
+    (step3 *% 0x0101010101010101u64) >> 56u64
+}
+
+machine is_selective_ascii_class(
+    bits0: u64,
+    bits1: u64,
+    bits2: u64,
+    bits3: u64
+) -> bool8
+    reaches none
+{
+    let is_ascii_no_delim: bool8 = bits2 == 0u64 && bits3 == 0u64 && (bits0 & 0x401u64) == 0u64 && (bits0 | bits1) != 0u64;
+    let contains_space: bool8 = (bits0 & (1u64 << 32u64)) != 0u64;
+    let total_pop: u64 = popcount_u64(bits0) +% popcount_u64(bits1);
+    let lower_mask: u64 = (bits1 >> 33u64) & 0x03ffffffu64;
+    let lower_pop: u64 = popcount_u64(lower_mask);
+    is_ascii_no_delim && !contains_space && total_pop >= 2u64 && total_pop <= 40u64 && lower_pop <= 8u64
+}
+
+data PrefilterScanState [copy] {
+    // Line-start anchoring (^ / \A at spine entry).
+    line_anchored: bool8;
+    text_anchored_only: bool8;
+    // Fixed-offset tracking before any '+' self-loop or variable-width UTF-8 op.
+    fixed_valid: bool8;
+    fixed_pos: u64;
+    // Fixed-gap concrete ASCII byte anchors (up to 8).
+    anchor_count: u64;
+    anchor_offsets: [u8; 8];
+    anchor_bytes: [u8; 8];
+    anchor_folds: [u8; 8];
+    // Leading line-anchored literal prefix (up to 8 bytes at offsets 0..7).
+    line_lit_open: bool8;
+    line_lit_count: u64;
+    line_lit_bytes: [u8; 8];
+    line_lit_folds: [u8; 8];
+    line_lit_extra: bool8;
+    // Leading line-anchored selective ASCII class at offset 0.
+    line_cls_valid: bool8;
+    line_cls_bits0: u64;
+    line_cls_bits1: u64;
+    line_cls_extra: bool8;
+    // First selective ASCII class at a fixed offset (for LiteralClassPair / SparseAnchor extra check).
+    first_cls_valid: bool8;
+    first_cls_offset: u64;
+    first_cls_bits0: u64;
+    first_cls_bits1: u64;
+    // Best selective ASCII class run across the spine (for ShuftiRun).
+    shufti_best_valid: bool8;
+    shufti_best_len: u64;
+    shufti_best_bits0: u64;
+    shufti_best_bits1: u64;
+    shufti_cur_valid: bool8;
+    shufti_cur_len: u64;
+    shufti_cur_bits0: u64;
+    shufti_cur_bits1: u64;
+    shufti_seen_other: bool8;
+    shufti_seen_first: bool8;
+    shufti_seen_second: bool8;
+    // Mandatory non-ASCII byte (>= 0x80) tracking.
+    has_non_ascii: bool8;
+    non_ascii_pure_exact: bool8;
+    non_ascii_seen_other: bool8;
+    non_ascii_seen_op: bool8;
+    reached_match: bool8;
+}
+
+machine empty_prefilter_hint(
+) -> PrefilterHint
+    reaches none
+{
+    PrefilterHint {
+        kind: PrefilterKind::None,
+        is_exact_line: false,
+        text_anchored_only: false,
+        lit_fold: false,
+        lit_byte: 0u8,
+        lit_offset: 0u64,
+        class_offset: 0u64,
+        min_run: 0u64,
+        class_bits0: 0u64,
+        class_bits1: 0u64,
+        anchor_count: 0u64,
+        anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    }
+}
+
+machine commit_shufti_run(
+    state: @mutable PrefilterScanState
+)
+    reaches none
+{
+    match state.shufti_cur_valid && state.shufti_cur_len >= 2u64 {
+        true -> {
+            let cur_pop: u64 = popcount_u64(state.shufti_cur_bits0) +% popcount_u64(state.shufti_cur_bits1);
+            let best_pop: u64 = popcount_u64(state.shufti_best_bits0) +% popcount_u64(state.shufti_best_bits1);
+            let better: bool8 = !state.shufti_best_valid || state.shufti_cur_len > state.shufti_best_len || (state.shufti_cur_len == state.shufti_best_len
+                && cur_pop < best_pop);
+            match better {
+                true -> {
+                    state.shufti_best_valid = true;
+                    state.shufti_best_len = state.shufti_cur_len;
+                    state.shufti_best_bits0 = state.shufti_cur_bits0;
+                    state.shufti_best_bits1 = state.shufti_cur_bits1;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    state.shufti_cur_valid = false;
+    state.shufti_cur_len = 0u64;
+    state.shufti_cur_bits0 = 0u64;
+    state.shufti_cur_bits1 = 0u64;
+}
+
+machine finalize_prefilter_hint(
+    state: @PrefilterScanState,
+    whole_word: bool8,
+    whole_line: bool8
+) -> PrefilterHint
+    reaches none
+{
+    let allow_exact: bool8 = !whole_word && !whole_line && state.reached_match;
+    let sparse_has_gap: bool8 = match state.anchor_count >= 2u64 && state.anchor_count <= 8u64 {
+        true -> {
+            let first_off: u64 = state.anchor_offsets[0u64] as u64;
+            let last_off: u64 = state.anchor_offsets[state.anchor_count - 1u64] as u64;
+            last_off >= first_off && (last_off - first_off) + 1u64 > state.anchor_count
+        },
+        false -> false
+    };
+    let lit_cls_valid: bool8 = state.anchor_count >= 1u64 && state.first_cls_valid && (state.anchor_offsets[0u64] as u64) != state.first_cls_offset
+        && state.fixed_pos >= 2u64;
+    let result: PrefilterHint = match {
+        state.has_non_ascii ->
+            PrefilterHint {
+                kind: PrefilterKind::NonAscii,
+                is_exact_line: allow_exact && state.non_ascii_pure_exact && !state.non_ascii_seen_other,
+                text_anchored_only: false,
+                lit_fold: false,
+                lit_byte: 0u8,
+                lit_offset: 0u64,
+                class_offset: 0u64,
+                min_run: 1u64,
+                class_bits0: 0u64,
+                class_bits1: 0u64,
+                anchor_count: 0u64,
+                anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            },
+        state.line_anchored && state.line_lit_count >= 1u64 ->
+            PrefilterHint {
+                kind: PrefilterKind::LineAnchoredLit,
+                is_exact_line: allow_exact && !state.line_lit_extra,
+                text_anchored_only: state.text_anchored_only,
+                lit_fold: state.line_lit_folds[0u64] != 0u8,
+                lit_byte: state.line_lit_bytes[0u64],
+                lit_offset: 0u64,
+                class_offset: 0u64,
+                min_run: state.line_lit_count,
+                class_bits0: 0u64,
+                class_bits1: 0u64,
+                anchor_count: state.line_lit_count,
+                anchor_offsets: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+                anchor_bytes: state.line_lit_bytes,
+                anchor_folds: state.line_lit_folds
+            },
+        sparse_has_gap && state.fixed_pos >= 2u64 ->
+            PrefilterHint {
+                kind: PrefilterKind::SparseAnchors,
+                is_exact_line: false,
+                text_anchored_only: false,
+                lit_fold: false,
+                lit_byte: 0u8,
+                lit_offset: 0u64,
+                class_offset: match state.first_cls_valid {
+                    true -> state.first_cls_offset,
+                    false -> 0xffffffffffffffffu64
+                },
+                min_run: state.fixed_pos,
+                class_bits0: match state.first_cls_valid {
+                    true -> state.first_cls_bits0,
+                    false -> 0u64
+                },
+                class_bits1: match state.first_cls_valid {
+                    true -> state.first_cls_bits1,
+                    false -> 0u64
+                },
+                anchor_count: state.anchor_count,
+                anchor_offsets: state.anchor_offsets,
+                anchor_bytes: state.anchor_bytes,
+                anchor_folds: state.anchor_folds
+            },
+        lit_cls_valid && (!state.shufti_best_valid || state.shufti_best_len <= 3u64) ->
+            PrefilterHint {
+                kind: PrefilterKind::LiteralClassPair,
+                is_exact_line: false,
+                text_anchored_only: false,
+                lit_fold: state.anchor_folds[0u64] != 0u8,
+                lit_byte: state.anchor_bytes[0u64],
+                lit_offset: state.anchor_offsets[0u64] as u64,
+                class_offset: state.first_cls_offset,
+                min_run: state.fixed_pos,
+                class_bits0: state.first_cls_bits0,
+                class_bits1: state.first_cls_bits1,
+                anchor_count: state.anchor_count,
+                anchor_offsets: state.anchor_offsets,
+                anchor_bytes: state.anchor_bytes,
+                anchor_folds: state.anchor_folds
+            },
+        state.shufti_best_valid && state.shufti_best_len >= 2u64 ->
+            PrefilterHint {
+                kind: PrefilterKind::ShuftiRun,
+                is_exact_line: allow_exact && !state.shufti_seen_other && !state.shufti_seen_second,
+                text_anchored_only: false,
+                lit_fold: false,
+                lit_byte: 0u8,
+                lit_offset: 0u64,
+                class_offset: 0u64,
+                min_run: state.shufti_best_len,
+                class_bits0: state.shufti_best_bits0,
+                class_bits1: state.shufti_best_bits1,
+                anchor_count: 0u64,
+                anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            },
+        state.line_anchored && state.line_cls_valid ->
+            PrefilterHint {
+                kind: PrefilterKind::LineAnchoredClass,
+                is_exact_line: allow_exact && !state.line_cls_extra,
+                text_anchored_only: state.text_anchored_only,
+                lit_fold: false,
+                lit_byte: 0u8,
+                lit_offset: 0u64,
+                class_offset: 0u64,
+                min_run: 1u64,
+                class_bits0: state.line_cls_bits0,
+                class_bits1: state.line_cls_bits1,
+                anchor_count: 0u64,
+                anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+                anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            },
+        _ -> empty_prefilter_hint()
+    };
+    result
+}
+
+machine extract_prefilter_hint(
+    program: @RegexProgram,
+    whole_word: bool8,
+    whole_line: bool8
+) -> PrefilterHint
+    reaches none
+{
+    mutable state: PrefilterScanState = PrefilterScanState {
+        line_anchored: false,
+        text_anchored_only: false,
+        fixed_valid: true,
+        fixed_pos: 0u64,
+        anchor_count: 0u64,
+        anchor_offsets: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        anchor_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        line_lit_open: true,
+        line_lit_count: 0u64,
+        line_lit_bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        line_lit_folds: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        line_lit_extra: false,
+        line_cls_valid: false,
+        line_cls_bits0: 0u64,
+        line_cls_bits1: 0u64,
+        line_cls_extra: false,
+        first_cls_valid: false,
+        first_cls_offset: 0u64,
+        first_cls_bits0: 0u64,
+        first_cls_bits1: 0u64,
+        shufti_best_valid: false,
+        shufti_best_len: 0u64,
+        shufti_best_bits0: 0u64,
+        shufti_best_bits1: 0u64,
+        shufti_cur_valid: false,
+        shufti_cur_len: 0u64,
+        shufti_cur_bits0: 0u64,
+        shufti_cur_bits1: 0u64,
+        shufti_seen_other: false,
+        shufti_seen_first: false,
+        shufti_seen_second: false,
+        has_non_ascii: false,
+        non_ascii_pure_exact: false,
+        non_ascii_seen_other: false,
+        non_ascii_seen_op: false,
+        reached_match: false
+    };
+    walk_prefilter_spine(program, program.entry, 0u64, @mutable state);
+    commit_shufti_run(@mutable state);
+    finalize_prefilter_hint(@state, whole_word, whole_line)
+
+    machine walk_prefilter_spine(
+        program: @RegexProgram,
+        pc: u64,
+        steps: u64,
+        state: @mutable PrefilterScanState
+    )
+        requires steps <= 512u64
+        reaches none
+        terminates by 512u64 - steps
+    {
+        let in_bounds: bool8 = steps < 512u64 && pc < program.count && pc < 512u64;
+        let inst: Instruction = match in_bounds {
+            true -> program.code[pc],
+            false -> Instruction {
+                    op: Op::Split,
+                    byte: 0u8,
+                    codepoint: 0u32,
+                    next: 512u64,
+                    branch: 512u64,
+                    lazy: false
+                }
+        };
+        let next_pc_raw: u64 = inst.next;
+        let has_self_loop: bool8 = in_bounds && next_pc_raw < program.count && next_pc_raw < 512u64 && (program.code[next_pc_raw].op in Op::Split)
+            && program.code[next_pc_raw].branch == pc;
+        let next_pc: u64 = match has_self_loop {
+            true -> program.code[next_pc_raw].next,
+            false -> next_pc_raw
+        };
+        mutable should_continue: bool8 = false;
+        mutable follow_pc: u64 = next_pc;
+        match {
+            !in_bounds -> {},
+            inst.op in Op::Match -> {
+                state.reached_match = true;
+            },
+            inst.op in Op::Split -> {},
+            inst.op in Op::Jump -> {
+                should_continue = true;
+                follow_pc = inst.next;
+            },
+            (inst.op in Op::AssertLineStart) || (inst.op in Op::AssertTextStart) -> {
+                match state.fixed_valid && state.fixed_pos == 0u64 && !state.shufti_seen_first && !state.non_ascii_seen_op {
+                    true -> {
+                        state.line_anchored = true;
+                        match inst.op in Op::AssertTextStart {
+                            true -> {
+                                state.text_anchored_only = true;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {
+                        state.line_lit_open = false;
+                        state.line_lit_extra = true;
+                        state.line_cls_extra = true;
+                    }
+                };
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                state.non_ascii_seen_other = true;
+                should_continue = true;
+                follow_pc = inst.next;
+            },
+            is_assertion_op(inst.op) -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.line_cls_extra = true;
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                state.non_ascii_seen_other = true;
+                should_continue = true;
+                follow_pc = inst.next;
+            },
+            (inst.op in Op::Byte) || (inst.op in Op::ByteInsensitive) -> {
+                let is_fold: bool8 = inst.op in Op::ByteInsensitive;
+                let raw_byte: u8 = inst.byte;
+                let is_ascii_letter: bool8 = (raw_byte >= 65u8 && raw_byte <= 90u8) || (raw_byte >= 97u8 && raw_byte <= 122u8);
+                let canon_byte: u8 = match is_fold && is_ascii_letter {
+                    true -> raw_byte | 32u8,
+                    false -> raw_byte
+                };
+                let canon_fold: u8 = match is_fold && is_ascii_letter {
+                    true -> 1u8,
+                    false -> 0u8
+                };
+                match raw_byte >= 128u8 {
+                    true -> {
+                        state.has_non_ascii = true;
+                        state.non_ascii_seen_other = true;
+                        state.non_ascii_seen_op = true;
+                    },
+                    false -> {
+                        state.non_ascii_seen_other = true;
+                        state.non_ascii_seen_op = true;
+                    }
+                };
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                match state.line_cls_valid {
+                    true -> {
+                        state.line_cls_extra = true;
+                    },
+                    false -> {}
+                };
+                let usable_ascii: bool8 = raw_byte < 128u8 && raw_byte != 10u8 && raw_byte != 0u8;
+                match state.line_anchored && state.line_lit_open && usable_ascii && !has_self_loop && state.line_lit_count < 8u64 {
+                    true -> {
+                        state.line_lit_bytes[state.line_lit_count] = canon_byte;
+                        state.line_lit_folds[state.line_lit_count] = canon_fold;
+                        state.line_lit_count = state.line_lit_count + 1u64;
+                    },
+                    false -> {
+                        state.line_lit_open = false;
+                        state.line_lit_extra = true;
+                    }
+                };
+                match state.fixed_valid && usable_ascii && state.fixed_pos < 64u64 && state.anchor_count < 8u64 {
+                    true -> {
+                        state.anchor_offsets[state.anchor_count] = state.fixed_pos as u8;
+                        state.anchor_bytes[state.anchor_count] = canon_byte;
+                        state.anchor_folds[state.anchor_count] = canon_fold;
+                        state.anchor_count = state.anchor_count + 1u64;
+                    },
+                    false -> {}
+                };
+                match state.fixed_valid {
+                    true -> {
+                        state.fixed_pos = state.fixed_pos +| 1u64;
+                    },
+                    false -> {}
+                };
+                match has_self_loop {
+                    true -> {
+                        state.fixed_valid = false;
+                        state.line_lit_open = false;
+                        state.line_lit_extra = true;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            },
+            (inst.op in Op::Class) && (inst.byte as u64) < program.class_count && (inst.byte as u64) < 32u64 -> {
+                let cls: ByteClass = program.classes[inst.byte as u64];
+                let b0: u64 = cls.bits[0u64];
+                let b1: u64 = cls.bits[1u64];
+                let b2: u64 = cls.bits[2u64];
+                let b3: u64 = cls.bits[3u64];
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                let pure_non_ascii_cls: bool8 = b0 == 0u64 && b1 == 0u64 && (b2 != 0u64 || b3 != 0u64);
+                let all_non_ascii_cls: bool8 = b0 == 0u64 && b1 == 0u64 && b2 == 0xffffffffffffffffu64 && b3 == 0xffffffffffffffffu64;
+                match pure_non_ascii_cls {
+                    true -> {
+                        state.has_non_ascii = true;
+                        match all_non_ascii_cls && !state.non_ascii_seen_op && !state.non_ascii_seen_other {
+                            true -> {
+                                state.non_ascii_pure_exact = true;
+                            },
+                            false -> {
+                                state.non_ascii_seen_other = true;
+                            }
+                        };
+                        state.non_ascii_seen_op = true;
+                    },
+                    false -> {
+                        state.non_ascii_seen_other = true;
+                        state.non_ascii_seen_op = true;
+                    }
+                };
+                let selective_ascii: bool8 = is_selective_ascii_class(b0, b1, b2, b3);
+                match state.line_anchored && state.fixed_valid && state.fixed_pos == 0u64 && !state.line_cls_valid && selective_ascii {
+                    true -> {
+                        state.line_cls_valid = true;
+                        state.line_cls_bits0 = b0;
+                        state.line_cls_bits1 = b1;
+                    },
+                    false ->
+                        match state.line_cls_valid {
+                            true -> {
+                                state.line_cls_extra = true;
+                            },
+                            false -> {}
+                        }
+                };
+                match state.fixed_valid && !state.first_cls_valid && selective_ascii && state.fixed_pos < 64u64 {
+                    true -> {
+                        state.first_cls_valid = true;
+                        state.first_cls_offset = state.fixed_pos;
+                        state.first_cls_bits0 = b0;
+                        state.first_cls_bits1 = b1;
+                    },
+                    false -> {}
+                };
+                match {
+                    selective_ascii && state.shufti_cur_valid && state.shufti_cur_bits0 == b0 && state.shufti_cur_bits1 == b1 -> {
+                        state.shufti_cur_len = state.shufti_cur_len +| 1u64;
+                        state.shufti_seen_first = true;
+                    },
+                    selective_ascii -> {
+                        commit_shufti_run(state);
+                        state.shufti_cur_valid = true;
+                        state.shufti_cur_len = 1u64;
+                        state.shufti_cur_bits0 = b0;
+                        state.shufti_cur_bits1 = b1;
+                        state.shufti_seen_second = state.shufti_seen_first || state.shufti_seen_second;
+                        state.shufti_seen_first = true;
+                    },
+                    _ -> {
+                        commit_shufti_run(state);
+                        state.shufti_seen_other = true;
+                    }
+                };
+                match state.fixed_valid {
+                    true -> {
+                        state.fixed_pos = state.fixed_pos +| 1u64;
+                    },
+                    false -> {}
+                };
+                match has_self_loop {
+                    true -> {
+                        state.fixed_valid = false;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            },
+            (inst.op in Op::AnyByte) || (inst.op in Op::AnyByteExceptNewline) -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                match state.line_cls_valid {
+                    true -> {
+                        state.line_cls_extra = true;
+                    },
+                    false -> {}
+                };
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                state.non_ascii_seen_other = true;
+                state.non_ascii_seen_op = true;
+                match state.fixed_valid {
+                    true -> {
+                        state.fixed_pos = state.fixed_pos +| 1u64;
+                    },
+                    false -> {}
+                };
+                match has_self_loop {
+                    true -> {
+                        state.fixed_valid = false;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            },
+            inst.op in Op::UnicodeCharFold -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.line_cls_extra = true;
+                state.fixed_valid = false;
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                state.non_ascii_seen_other = true;
+                state.non_ascii_seen_op = true;
+                // Only U+017F (long s -> 's') and U+212A (Kelvin -> 'k') fold to ASCII.
+                match inst.codepoint >= 128u32 && inst.codepoint != 0x017fu32 && inst.codepoint != 0x212au32 {
+                    true -> {
+                        state.has_non_ascii = true;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            },
+            _ -> {
+                state.line_lit_open = false;
+                state.line_lit_extra = true;
+                state.line_cls_extra = true;
+                state.fixed_valid = false;
+                commit_shufti_run(state);
+                state.shufti_seen_other = true;
+                state.non_ascii_seen_other = true;
+                state.non_ascii_seen_op = true;
+                should_continue = true;
+            }
+        };
+        transition should_continue && steps < 512u64 {
+            true -> walk_prefilter_spine(program, follow_pc, steps + 1u64, state),
+            false -> {}
+        }
+    }
+}
+
 // A failed compile leaves no searchable entry. Only live slots are reset.
 machine reset_program(
     program: @mutable RegexProgram
@@ -2189,6 +2829,7 @@ machine reset_program(
     program.hint = empty;
     program.multi_hint = empty_multi;
     program.range_hint = empty_range;
+    program.prefilter_hint = empty_prefilter_hint();
     program.uses_unicode = false;
     program.entry = 512;
 }
@@ -2227,6 +2868,7 @@ machine finish_program(
             program.hint = hint_for(body.facts);
             program.multi_hint = build_multi_hint(collector, @program.hint, whole_word, whole_line);
             program.range_hint = extract_range_hint(program, whole_word, whole_line);
+            program.prefilter_hint = extract_prefilter_hint(program, whole_word, whole_line);
             program.uses_unicode = scan_has_unicode(program, 0u64);
             |types|::SearchError::None
         },
@@ -5358,6 +6000,7 @@ public machine test_regex()
     test_unicode_regex(@mutable fixture);
     test_multi_literal_hint(@mutable fixture);
     test_range_hint(@mutable fixture);
+    test_prefilter_hint(@mutable fixture);
     test_replacement();
 }
 
@@ -5814,4 +6457,88 @@ machine test_range_hint(
 
     prepare(fixture, "[^a]{4}", false, false, false);
     check(!fixture.program.range_hint.active);
+}
+
+machine test_prefilter_hint(
+    fixture: @mutable Fixture
+)
+    terminates?
+    crashes? Trap
+{
+    // ShuftiRun: non-contiguous selective ASCII classes.
+    prepare(fixture, "[0-9a-f]{8,}", false, false, false);
+    let hex_hint: PrefilterHint = prefilter_hint(@fixture.program);
+    check((hex_hint.kind in PrefilterKind::ShuftiRun) && hex_hint.is_exact_line && hex_hint.min_run == 8u64);
+
+    prepare(fixture, "[0-9a-fA-F]{8,}", false, false, false);
+    let hex_ci_hint: PrefilterHint = prefilter_hint(@fixture.program);
+    check((hex_ci_hint.kind in PrefilterKind::ShuftiRun) && hex_ci_hint.is_exact_line && hex_ci_hint.min_run == 8u64);
+
+    prepare(fixture, "[A-Z0-9_]{6,}", false, false, false);
+    let macro_hint: PrefilterHint = prefilter_hint(@fixture.program);
+    check((macro_hint.kind in PrefilterKind::ShuftiRun) && macro_hint.is_exact_line && macro_hint.min_run == 6u64);
+
+    // Non-selective class (\w / [a-z0-9_]) must fail closed on ShuftiRun.
+    check(compile_regex_with_unicode("[a-z0-9_]{6,}", false, false, false, false, @mutable fixture.program) in CompileResult::Ok);
+    let word_hint: PrefilterHint = prefilter_hint(@fixture.program);
+    check(word_hint.kind in PrefilterKind::None);
+
+    // SparseAnchors: UUID, ISO date, timestamp, fixed-gap literal.
+    prepare(fixture, "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", false, false, false);
+    let uuid_hint: PrefilterHint = prefilter_hint(@fixture.program);
+    check((uuid_hint.kind in PrefilterKind::SparseAnchors) && !uuid_hint.is_exact_line && uuid_hint.anchor_count == 4u64);
+    check(uuid_hint.anchor_offsets[0u64] == 8u8 && uuid_hint.anchor_offsets[1u64] == 13u8 && uuid_hint.anchor_offsets[2u64] == 18u8 && uuid_hint.anchor_offsets[3u64] == 23u8);
+
+    prepare(fixture, "[0-9]{4}-[0-9]{2}-[0-9]{2}", false, false, false);
+    let date_sparse: PrefilterHint = prefilter_hint(@fixture.program);
+    check((date_sparse.kind in PrefilterKind::SparseAnchors) && date_sparse.anchor_count == 2u64 && date_sparse.anchor_offsets[0u64] == 4u8 && date_sparse.anchor_offsets[1u64] == 7u8);
+
+    prepare(fixture, "[0-9]{2}:[0-9]{2}:[0-9]{2}", false, false, false);
+    let time_sparse: PrefilterHint = prefilter_hint(@fixture.program);
+    check((time_sparse.kind in PrefilterKind::SparseAnchors) && time_sparse.anchor_count == 2u64 && time_sparse.anchor_offsets[0u64] == 2u8 && time_sparse.anchor_offsets[1u64] == 5u8);
+
+    check(compile_regex_with_unicode("a..b", false, false, false, false, @mutable fixture.program) in CompileResult::Ok);
+    let gap_sparse: PrefilterHint = prefilter_hint(@fixture.program);
+    check((gap_sparse.kind in PrefilterKind::SparseAnchors) && gap_sparse.anchor_count == 2u64 && gap_sparse.anchor_offsets[0u64] == 0u8 && gap_sparse.anchor_offsets[1u64] == 3u8);
+    // In Unicode mode '.' can match multi-byte UTF-8, so fixed-gap anchors must fail closed.
+    prepare(fixture, "a..b", false, false, false);
+    check(prefilter_hint(@fixture.program).kind in PrefilterKind::None);
+
+    // LineAnchoredLit and LineAnchoredClass.
+    prepare(fixture, "^ERROR", false, false, false);
+    let anc_lit: PrefilterHint = prefilter_hint(@fixture.program);
+    check((anc_lit.kind in PrefilterKind::LineAnchoredLit) && anc_lit.is_exact_line && anc_lit.anchor_count == 5u64);
+
+    prepare(fixture, "^[0-9]", false, false, false);
+    let anc_cls: PrefilterHint = prefilter_hint(@fixture.program);
+    check((anc_cls.kind in PrefilterKind::LineAnchoredClass) && anc_cls.is_exact_line);
+
+    prepare(fixture, "^[A-Z_]+=", false, false, false);
+    let anc_cls_eq: PrefilterHint = prefilter_hint(@fixture.program);
+    check((anc_cls_eq.kind in PrefilterKind::LineAnchoredClass) && !anc_cls_eq.is_exact_line);
+
+    // LiteralClassPair.
+    prepare(fixture, ":[0-9]{2,}", false, false, false);
+    let lit_cls: PrefilterHint = prefilter_hint(@fixture.program);
+    check((lit_cls.kind in PrefilterKind::LiteralClassPair) && lit_cls.lit_byte == 58u8 && lit_cls.lit_offset == 0u64 && lit_cls.class_offset == 1u64);
+
+    prepare(fixture, "_[A-Z]{2,}", false, false, false);
+    let under_cls: PrefilterHint = prefilter_hint(@fixture.program);
+    check((under_cls.kind in PrefilterKind::LiteralClassPair) && under_cls.lit_byte == 95u8 && under_cls.lit_offset == 0u64 && under_cls.class_offset == 1u64);
+
+    // NonAscii: pure [^\x00-\x7f] and Unicode non-ASCII literal / case-folded.
+    check(compile_regex_with_unicode("[^\\x00-\\x7f]", false, false, false, false, @mutable fixture.program) in CompileResult::Ok);
+    let non_ascii_pure: PrefilterHint = prefilter_hint(@fixture.program);
+    check((non_ascii_pure.kind in PrefilterKind::NonAscii) && non_ascii_pure.is_exact_line);
+
+    check(compile_regex_with_unicode("caf\xc3\xa9", true, false, false, true, @mutable fixture.program) in CompileResult::Ok);
+    let non_ascii_fold: PrefilterHint = prefilter_hint(@fixture.program);
+    check((non_ascii_fold.kind in PrefilterKind::NonAscii) && !non_ascii_fold.is_exact_line);
+
+    // Fail-closed negative cases: alternation and optional.
+    prepare(fixture, "foo|caf\xc3\xa9", false, false, false);
+    check(prefilter_hint(@fixture.program).kind in PrefilterKind::None);
+
+    prepare(fixture, "([0-9a-f]{8})?", false, false, false);
+    check(prefilter_hint(@fixture.program).kind in PrefilterKind::None);
 }
