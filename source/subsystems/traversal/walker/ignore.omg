@@ -1,0 +1,1974 @@
+// Gitignore / `.ignore` / `.rgignore` / global-excludes rule engine and
+// filtered path admission for `walker/`.
+
+use source/foundation/types.omg;
+use source/subsystems/traversal/glob.omg;
+use source/subsystems/traversal/walker/paths.omg as wpaths;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg as slices;
+use {strings}/encodings/ascii.omg as strings_ascii;
+use {strings}/encodings/domains.omg as strings_domains;
+use {system}/arguments/arguments.omg as env_svc;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+
+public data IgnoreDecision [copy] {
+    case None;
+    case Ignored;
+    case Whitelisted;
+}
+
+public data IgnoreRule [copy] {
+    // Pattern slice inside `IgnoreSet.patterns`.
+    offset: u64; // Start byte in `IgnoreSet.patterns`.
+    length: u64; // Pattern byte length; `offset + length <= 32768`.
+
+    // Packed 1-byte rule flags and literal pre-filters (all 8 bytes pack into one 8-byte word).
+    negated: bool8; // Leading `!`: reverses match polarity when hit during backward scan.
+    dir_only: bool8; // Trailing `/`: matches directories only.
+    anchored: bool8; // Leading `/` or internal `/`: matches scoped relative path instead of `basename`.
+    last_literal: u8; // Trailing literal byte of the pattern (0 if wildcard/unindexed); checked before `glob_match`.
+    first_literal: u8; // Leading literal byte for unanchored rules (0 if wildcard/anchored); filters `vmlinux*` / `.*`.
+    has_unindexed_file_rule: bool8; // Cumulative over `[0..=slot]`: true once any positive file rule has both literals == 0.
+    has_anchored_rule: bool8; // Cumulative over `[0..=slot]`: true once any active rule is anchored.
+    has_negated_rule: bool8; // Cumulative over `[0..=slot]`: true once any active rule is a `!` whitelist negation.
+
+    // Directory scope and cumulative bitset summaries (restored in O(1) on `truncate_to`).
+    depth: u64; // DFS directory depth that owns this rule; strips `depth` path components from `rel_path`.
+    ancestor_length: u64; // Non-zero only for inherited glob-prefixed rules; suffix length inside `IgnoreSet.ancestor_prefix`.
+    file_endings: u64; // Cumulative bitset of `last_literal & 63` across positive file rules up through this slot.
+    wildcard_firsts: u64; // Cumulative bitset of `first_literal & 63` for positive wildcard-ended unanchored file rules.
+}
+
+public data IgnoreSet {
+    // Active rule table and packed pattern byte arena (popped together on `truncate_to`).
+    rules: [IgnoreRule; 256]; // Fixed-capacity rule stack; overflow returns `false` / `CapacityExceeded`.
+    patterns: [u8; 32768]; // Contiguous pattern bytes referenced by `IgnoreRule.{offset, length}`.
+
+    // Shared inherited-rule prefix for ancestor `.gitignore` and `.git/info/exclude` files.
+    ancestor_prefix: [u8; 4096]; // Right-aligned canonical path to the search root ending with `/` at index 4095.
+
+    // Stack and arena watermarks.
+    rule_count: u64; // Active rule count in `rules[0..rule_count]`; invariant `rule_count <= 256`.
+    used: u64; // Used bytes in `patterns[0..used]`; always equals next free offset.
+    git_repo_depth: u64; // 0 = outside git repo; 1 = root/ancestor has .git; depth+1 = nested .git at depth.
+}
+
+// A literal last byte rejects most candidates before path decoding. A trailing
+// wildcard or class must let every ending through. Mask collisions are harmless.
+machine last_literal_byte(
+    pattern: @[u8]
+) -> u8
+    reaches none
+{
+    let result_value: u8 = match pattern.length == 0 {
+        true -> 0,
+        false -> {
+            let last: u8 = pattern[pattern.length - 1];
+            match last == 42 || last == 63 || last == 93 || |wpaths|::normalize_separator(last) == 47 {
+                true -> 0,
+                false -> last
+            }
+        }
+    };
+    result_value
+}
+
+// A literal first byte on an unanchored rule filters trailing-wildcard rules
+// such as `.*`, `vmlinux*`, and `cscope.*` in one byte comparison.
+machine first_literal_byte(
+    pattern: @[u8],
+    anchored: bool8
+) -> u8
+    reaches none
+{
+    let result_value: u8 = match anchored || pattern.length == 0 {
+        true -> 0,
+        false -> {
+            let first: u8 = pattern[0];
+            match first == 42 || first == 63 || first == 91 || |wpaths|::normalize_separator(first) == 47 {
+                true -> 0,
+                false -> first
+            }
+        }
+    };
+    result_value
+}
+
+machine ending_bit(
+    last_byte: u8
+) -> u64
+    reaches none
+{
+    1u64 << ((last_byte as u64) & 63u64)
+}
+
+// The cumulative masks belong to the last active rule, so truncating a DFS
+// scope restores the parent's masks without walking its rules again.
+public machine may_ignore_file(
+    rules: @IgnoreSet,
+    last_byte: u8
+) -> bool8
+    reaches none
+{
+    let count: u64 = rules.rule_count;
+    count > 0 && (count > 256 || rules.rules[count - 1].has_unindexed_file_rule || rules.rules[count - 1].wildcard_firsts != 0u64 || (rules.rules[count - 1].file_endings & ending_bit(last_byte)) != 0u64)
+}
+
+public machine may_ignore_file_ends(
+    rules: @IgnoreSet,
+    first_byte: u8,
+    last_byte: u8
+) -> bool8
+    reaches none
+{
+    let count: u64 = rules.rule_count;
+    count > 0 && (count > 256 || rules.rules[count - 1].has_unindexed_file_rule || (rules.rules[count - 1].file_endings & ending_bit(last_byte)) != 0u64
+        || (rules.rules[count - 1].wildcard_firsts & ending_bit(first_byte)) != 0u64)
+}
+
+public machine has_anchored_rules(
+    rules: @IgnoreSet
+) -> bool8
+    reaches none
+{
+    let count: u64 = rules.rule_count;
+    count > 0 && (count > 256 || rules.rules[count - 1].has_anchored_rule)
+}
+
+public machine has_negated_rules(
+    rules: @IgnoreSet
+) -> bool8
+    reaches none
+{
+    let count: u64 = rules.rule_count;
+    count > 0 && (count > 256 || rules.rules[count - 1].has_negated_rule)
+}
+
+// Save rule_count on descent. Popping also releases the suffix of the arena.
+public machine truncate_to(
+    rules: @mutable IgnoreSet,
+    rule_count: u64
+)
+    reaches none
+{
+    match {
+        rule_count == 0 -> {
+            rules.rule_count = 0;
+            rules.used = 0;
+        },
+        rule_count < rules.rule_count && rule_count < 256 -> {
+            rules.used = rules.rules[rule_count].offset;
+            rules.rule_count = rule_count;
+        },
+        _ -> {}
+    };
+}
+
+public machine push_rule(
+    rules: @mutable IgnoreSet,
+    pattern: @[u8],
+    depth: u64,
+    negated: bool8,
+    dir_only: bool8,
+    anchored: bool8
+) -> bool8
+    reaches none
+{
+    let slot: u64 = rules.rule_count;
+    let offset: u64 = rules.used;
+    let result_value: bool8 = match {
+        slot >= 256 || offset > 32768 || pattern.length > 32768 - offset -> false,
+        _ -> {
+            let inherited_endings: u64 = match slot == 0 {
+                true -> 0u64,
+                false -> rules.rules[slot - 1].file_endings
+            };
+            let inherited_wildcard_firsts: u64 = match slot == 0 {
+                true -> 0u64,
+                false -> rules.rules[slot - 1].wildcard_firsts
+            };
+            let inherited_unindexed: bool8 = match slot == 0 {
+                true -> false,
+                false -> rules.rules[slot - 1].has_unindexed_file_rule
+            };
+            let inherited_anchored: bool8 = match slot == 0 {
+                true -> false,
+                false -> rules.rules[slot - 1].has_anchored_rule
+            };
+            let inherited_negated: bool8 = match slot == 0 {
+                true -> false,
+                false -> rules.rules[slot - 1].has_negated_rule
+            };
+            let last_literal: u8 = last_literal_byte(pattern);
+            let first_literal: u8 = first_literal_byte(pattern, anchored);
+            let endings: u64 = match dir_only || negated || last_literal == 0 {
+                true -> inherited_endings,
+                false -> inherited_endings | ending_bit(last_literal)
+            };
+            let wildcard_firsts: u64 = match dir_only || negated || last_literal != 0 || first_literal == 0 {
+                true -> inherited_wildcard_firsts,
+                false -> inherited_wildcard_firsts | ending_bit(first_literal)
+            };
+            let has_unindexed: bool8 = inherited_unindexed || (!dir_only && !negated && last_literal == 0 && first_literal == 0);
+            let has_anchored: bool8 = inherited_anchored || anchored;
+            let has_negated: bool8 = inherited_negated || negated;
+            _ = |slices|::copy_bytes_range(pattern, @mutable rules.patterns[..], 0, offset, pattern.length);
+            rules.rules[slot] = IgnoreRule {
+                offset: offset,
+                length: pattern.length,
+                depth: depth,
+                negated: negated,
+                dir_only: dir_only,
+                anchored: anchored,
+                last_literal: last_literal,
+                first_literal: first_literal,
+                has_unindexed_file_rule: has_unindexed,
+                has_anchored_rule: has_anchored,
+                has_negated_rule: has_negated,
+                ancestor_length: 0,
+                file_endings: endings,
+                wildcard_firsts: wildcard_firsts
+            };
+            rules.rule_count = slot + 1;
+            rules.used = offset + pattern.length;
+            true
+        }
+    };
+    result_value
+}
+
+machine strip_line_ending(
+    line: @[u8],
+    end: u64
+) -> u64
+    requires end <= line.length
+    ensures result <= line.length
+    terminates by end
+    reaches none
+{
+    transition {
+        end == 0 -> 0,
+        line[end - 1] == 13 || line[end - 1] == 10 -> strip_line_ending(line, end - 1),
+        _ -> end
+    }
+}
+
+machine has_odd_trailing_backslashes(
+    line: @[u8],
+    end: u64,
+    odd: bool8
+) -> bool8
+    requires end <= line.length
+    terminates by end
+    reaches none
+{
+    transition {
+        end == 0 || line[end - 1] != 92 -> odd,
+        _ -> has_odd_trailing_backslashes(line, end - 1, !odd)
+    }
+}
+
+machine trimmed_end(
+    line: @[u8],
+    end: u64
+) -> u64
+    requires end <= line.length
+    terminates by end
+    reaches none
+{
+    let without_eol: u64 = strip_line_ending(line, end);
+    trim_unescaped_spaces(line, without_eol)
+
+    machine trim_unescaped_spaces(
+        text: @[u8],
+        limit: u64
+    ) -> u64
+        requires limit <= text.length
+        terminates by limit
+        reaches none
+    {
+        let escaped_space: bool8 = limit > 0 && text[limit - 1] == 32 && has_odd_trailing_backslashes(text, limit - 1, false);
+        transition {
+            limit == 0 || text[limit - 1] != 32 -> limit,
+            escaped_space -> limit,
+            _ -> trim_unescaped_spaces(text, limit - 1)
+        }
+    }
+}
+
+machine has_slash(
+    pattern: @[u8],
+    cursor: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    transition {
+        cursor >= pattern.length -> false,
+        pattern[cursor] == 47 -> true,
+        _ -> has_slash(pattern, cursor + 1)
+    }
+}
+
+machine has_escaped_space(
+    pattern: @[u8],
+    cursor: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    transition {
+        cursor >= pattern.length -> false,
+        pattern[cursor] == 92 && cursor + 1 < pattern.length && pattern[cursor + 1] == 32 -> true,
+        pattern[cursor] == 92 && cursor + 1 < pattern.length && pattern[cursor + 1] == 92 -> has_escaped_space(pattern, cursor + 2),
+        _ -> has_escaped_space(pattern, cursor + 1)
+    }
+}
+
+machine unescape_spaces(
+    source: @[u8],
+    output: @mutable [u8],
+    source_index: u64,
+    output_index: u64
+) -> u64
+    terminates?
+    reaches none
+{
+    mutable next_source_index: u64 = source_index;
+    mutable next_output_index: u64 = output_index;
+    let step_ok: bool8 = match {
+        source_index >= source.length -> true,
+        source[source_index] == 92 && source_index + 1 < source.length && source[source_index + 1] == 32 -> {
+            match output_index < output.length {
+                false -> false,
+                true -> {
+                    output[output_index] = 32;
+                    next_source_index = source_index + 2;
+                    next_output_index = output_index + 1;
+                    true
+                }
+            }
+        },
+        source[source_index] == 92 && source_index + 1 < source.length && source[source_index + 1] == 92 -> {
+            match output_index < output.length {
+                false -> false,
+                true -> {
+                    output[output_index] = 92;
+                    let second_output: u64 = output_index + 1;
+                    match second_output < output.length {
+                        false -> false,
+                        true -> {
+                            output[second_output] = 92;
+                            next_source_index = source_index + 2;
+                            next_output_index = second_output + 1;
+                            true
+                        }
+                    }
+                }
+            }
+        },
+        _ ->
+            match output_index < output.length {
+                false -> false,
+                true -> {
+                    output[output_index] = source[source_index];
+                    next_source_index = source_index + 1;
+                    next_output_index = output_index + 1;
+                    true
+                }
+            }
+    };
+    transition {
+        source_index >= source.length -> output_index,
+        !step_ok || next_source_index <= source_index -> 0,
+        _ -> unescape_spaces(source, output, next_source_index, next_output_index)
+    }
+}
+
+machine push_parsed_rule(
+    rules: @mutable IgnoreSet,
+    pattern: @[u8],
+    depth: u64,
+    ancestor_length: u64,
+    negated: bool8,
+    dir_only: bool8,
+    rooted: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let anchored: bool8 = rooted || has_slash(pattern, 0);
+    transition anchored && ancestor_length > 0 {
+        true -> push_ancestor_rule(rules, pattern, ancestor_length, negated, dir_only),
+        false -> push_rule(rules, pattern, depth, negated, dir_only, anchored)
+    }
+}
+
+// A blank or comment is a successful no-op. False means capacity exhausted.
+public machine parse_gitignore_line(
+    line: @[u8],
+    depth: u64,
+    rules: @mutable IgnoreSet
+) -> bool8
+    terminates?
+    reaches none
+{
+    parse_rule_line(line, depth, rules, 0)
+}
+
+machine parse_rule_line(
+    line: @[u8],
+    depth: u64,
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let limit: u64 = trimmed_end(line, line.length);
+    let result_value: bool8 = match {
+        limit == 0 || limit > line.length || line[0] == 35 -> true,
+        _ -> {
+            let negated: bool8 = line[0] == 33;
+            let escaped: bool8 = limit >= 2 && line[0] == 92 && (line[1] == 35 || line[1] == 33);
+            let prefix: u64 = match negated || escaped {
+                true -> 1,
+                false -> 0
+            };
+            let dir_only: bool8 = line[limit - 1] == 47;
+            let end: u64 = match dir_only {
+                true -> limit - 1,
+                false -> limit
+            };
+            let rooted: bool8 = prefix < end && line[prefix] == 47;
+            let start: u64 = match rooted && prefix < end {
+                true -> prefix + 1,
+                false -> prefix
+            };
+            match start < end && end <= line.length {
+                false -> true,
+                true -> {
+                    let raw_pattern: @[u8] = @line[start..end];
+                    match has_escaped_space(raw_pattern, 0) {
+                        false -> push_parsed_rule(rules, raw_pattern, depth, ancestor_length, negated, dir_only, rooted),
+                        true -> {
+                            mutable unescaped: [u8; 4096];
+                            let unescaped_length: u64 = unescape_spaces(raw_pattern, @mutable unescaped[..], 0, 0);
+                            match unescaped_length > 0 && unescaped_length <= 4096 {
+                                false -> false,
+                                true -> push_parsed_rule(rules, @unescaped[0..unescaped_length], depth, ancestor_length, negated, dir_only, rooted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result_value
+}
+
+// Remove a literal path to the search root once at load time. If the prefix
+// contains a glob, retain the full pattern and restore its scope at match time.
+public machine push_ancestor_rule(
+    rules: @mutable IgnoreSet,
+    pattern: @[u8],
+    ancestor_length: u64,
+    negated: bool8,
+    dir_only: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let result_value: bool8 = match ancestor_length <= 4096 {
+        false -> false,
+        true -> {
+            let matched: u64 = common_prefix(@rules.ancestor_prefix[4096 - ancestor_length..4096], pattern, 0);
+            let slot: u64 = rules.rule_count;
+            match {
+                matched >= pattern.length -> true,
+                matched == ancestor_length -> push_rule(rules, @pattern[matched..pattern.length], 0, negated, dir_only, true),
+                pattern[matched] != 42 && pattern[matched] != 63 && pattern[matched] != 91 -> true,
+                slot >= 256 || !push_rule(rules, pattern, 0, negated, dir_only, true) -> false,
+                _ -> {
+                    rules.rules[slot].ancestor_length = ancestor_length;
+                    true
+                }
+            }
+        }
+    };
+    result_value
+
+    machine common_prefix(
+        prefix: @[u8],
+        pattern: @[u8],
+        offset: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        let bytes_differ: bool8 = offset < prefix.length && offset < pattern.length && |wpaths|::normalize_separator(prefix[offset]) != |wpaths|::normalize_separator(pattern[offset]);
+        transition {
+            offset >= prefix.length || offset >= pattern.length -> offset,
+            pattern[offset] == 42 || pattern[offset] == 63 || pattern[offset] == 91 -> offset,
+            bytes_differ -> offset,
+            _ -> common_prefix(prefix, pattern, offset + 1)
+        }
+    }
+}
+
+public machine parse_gitignore_buffer(
+    buffer: @[u8],
+    depth: u64,
+    rules: @mutable IgnoreSet
+) -> bool8
+    terminates?
+    reaches none
+{
+    parse_rule_buffer(buffer, depth, rules, 0)
+}
+
+machine has_utf8_bom(
+    buffer: @[u8]
+) -> bool8
+    reaches none
+{
+    let detected: |strings_domains|::BomDetection = |strings_domains|::detect_bom(buffer);
+    detected.kind in |strings_domains|::BomKind::Utf8
+}
+
+public machine parse_rule_buffer(
+    buffer: @[u8],
+    depth: u64,
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let saved: u64 = rules.rule_count;
+    let body_start: u64 = match has_utf8_bom(buffer) {
+        true -> 3,
+        false -> 0
+    };
+    let result_value: bool8 = match parse_lines(buffer, depth, rules, ancestor_length, body_start, body_start) {
+        true -> true,
+        false -> {
+            truncate_to(rules, saved);
+            false
+        }
+    };
+    result_value
+}
+
+machine parse_lines(
+    buffer: @[u8],
+    depth: u64,
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64,
+    start: u64,
+    cursor: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let line_ok: bool8 = match cursor < buffer.length && start <= cursor && buffer[cursor] == 10 {
+        true -> parse_rule_line(@buffer[start..cursor], depth, rules, ancestor_length),
+        false -> true
+    };
+    transition {
+        cursor > buffer.length || start > cursor -> false,
+        cursor == buffer.length -> parse_rule_line(@buffer[start..cursor], depth, rules, ancestor_length),
+        buffer[cursor] != 10 -> parse_lines(buffer, depth, rules, ancestor_length, start, cursor + 1),
+        !line_ok -> false,
+        _ -> parse_lines(buffer, depth, rules, ancestor_length, cursor + 1, cursor + 1)
+    }
+}
+
+machine scoped_start(
+    path: @[u8],
+    depth: u64,
+    offset: u64
+) -> u64
+    terminates?
+    reaches none
+{
+    let boundary: u64 = match depth > 0 {
+        true -> |wpaths|::find_separator(path, offset),
+        false -> path.length
+    };
+    transition {
+        depth == 0 -> offset,
+        boundary < path.length -> scoped_start(path, depth - 1, boundary + 1),
+        _ -> path.length
+    }
+}
+
+// The DFS stack supplies ancestry, depth removes the rule's directory prefix.
+// Scan backwards so the first hit implements last-match-wins, including '!'.
+public machine evaluate_ignore_rules(
+    rules: @IgnoreSet,
+    rel_path: @[u8],
+    basename: @[u8],
+    is_dir: bool8
+) -> IgnoreDecision
+    terminates?
+    reaches none
+{
+    let first_byte: u8 = match basename.length > 0 {
+        true -> basename[0],
+        false -> 0
+    };
+    let last_byte: u8 = match basename.length > 0 {
+        true -> basename[basename.length - 1],
+        false -> 0
+    };
+    let check_needed: bool8 = is_dir || may_ignore_file_ends(rules, first_byte, last_byte) || (has_negated_rules(rules) && |wpaths|::is_hidden_name(basename));
+    transition check_needed {
+        true -> check_rules_decision(rules, rel_path, basename, is_dir, first_byte, last_byte, rules.rule_count),
+        false -> IgnoreDecision::None
+    }
+}
+
+public machine is_ignored_by_rules(
+    rules: @IgnoreSet,
+    rel_path: @[u8],
+    basename: @[u8],
+    is_dir: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let decision: IgnoreDecision = evaluate_ignore_rules(rules, rel_path, basename, is_dir);
+    transition decision {
+        IgnoreDecision::Ignored -> true,
+        _ -> false
+    }
+}
+
+// Fast path when `!has_anchored_rules(rules)`: every active rule in the DFS
+// stack is unanchored and scoped at or above the current directory, so only
+// `basename` participates and callers avoid constructing `rel_path`.
+public machine evaluate_unanchored_ignore_rules(
+    rules: @IgnoreSet,
+    basename: @[u8],
+    is_dir: bool8
+) -> IgnoreDecision
+    terminates?
+    reaches none
+{
+    let first_byte: u8 = match basename.length > 0 {
+        true -> basename[0],
+        false -> 0
+    };
+    let last_byte: u8 = match basename.length > 0 {
+        true -> basename[basename.length - 1],
+        false -> 0
+    };
+    let check_needed: bool8 = is_dir || may_ignore_file_ends(rules, first_byte, last_byte) || (has_negated_rules(rules) && |wpaths|::is_hidden_name(basename));
+    transition check_needed {
+        true -> check_unanchored_rules_decision(rules, basename, is_dir, first_byte, last_byte, rules.rule_count),
+        false -> IgnoreDecision::None
+    }
+}
+
+public machine is_ignored_unanchored(
+    rules: @IgnoreSet,
+    basename: @[u8],
+    is_dir: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let decision: IgnoreDecision = evaluate_unanchored_ignore_rules(rules, basename, is_dir);
+    transition decision {
+        IgnoreDecision::Ignored -> true,
+        _ -> false
+    }
+}
+
+machine check_unanchored_rules_decision(
+    rules: @IgnoreSet,
+    basename: @[u8],
+    is_dir: bool8,
+    first_byte: u8,
+    last_byte: u8,
+    count: u64
+) -> IgnoreDecision
+    terminates?
+    reaches none
+{
+    let hit: bool8 = match count > 0 && count <= 256 {
+        false -> false,
+        true -> {
+            let rule: IgnoreRule = rules.rules[count - 1];
+            let rule_offset: u64 = rule.offset;
+            let rule_end: u64 = rule_offset +| rule.length;
+            match (!rule.dir_only || is_dir) && (rule.last_literal == 0 || rule.last_literal == last_byte) && (rule.first_literal == 0 || rule.first_literal == first_byte)
+                    && rule_offset <= 32768 && rule.length <= 32768 - rule_offset && rule_offset <= rule_end && rule_end <= 32768 {
+                false -> false,
+                true -> |wpaths|::glob_match(@rules.patterns[rule_offset..rule_end], basename)
+            }
+        }
+    };
+    let rule_negated: bool8 = match count > 0 && count <= 256 {
+        true -> rules.rules[count - 1].negated,
+        false -> false
+    };
+    transition {
+        count == 0 || count > 256 -> IgnoreDecision::None,
+        hit && rule_negated -> IgnoreDecision::Whitelisted,
+        hit -> IgnoreDecision::Ignored,
+        _ -> check_unanchored_rules_decision(rules, basename, is_dir, first_byte, last_byte, count - 1)
+    }
+}
+
+machine check_rules_decision(
+    rules: @IgnoreSet,
+    rel_path: @[u8],
+    basename: @[u8],
+    is_dir: bool8,
+    first_byte: u8,
+    last_byte: u8,
+    count: u64
+) -> IgnoreDecision
+    terminates?
+    reaches none
+{
+    let hit: bool8 = match count > 0 && count <= 256 {
+        false -> false,
+        true -> {
+            let rule: IgnoreRule = rules.rules[count - 1];
+            let rule_offset: u64 = rule.offset;
+            let rule_end: u64 = rule_offset +| rule.length;
+            match (!rule.dir_only || is_dir) && (rule.last_literal == 0 || rule.last_literal == last_byte) && (rule.first_literal == 0 || rule.first_literal == first_byte)
+                    && rule_offset <= 32768 && rule.length <= 32768 - rule_offset && rule_offset <= rule_end && rule_end <= 32768 {
+                false -> false,
+                true -> {
+                    let pattern: @[u8] = @rules.patterns[rule_offset..rule_end];
+                    match {
+                        !rule.anchored && rule.depth == 0 -> rel_path.length > 0 && |wpaths|::glob_match(pattern, basename),
+                        _ -> {
+                            let start: u64 = scoped_start(rel_path, rule.depth, 0);
+                            match {
+                                start >= rel_path.length -> false,
+                                !rule.anchored -> |wpaths|::glob_match(pattern, basename),
+                                rule.ancestor_length > 0 -> match_ancestor(rules, rule.ancestor_length, pattern, rel_path),
+                                _ -> |wpaths|::glob_match(pattern, @rel_path[start..rel_path.length])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let rule_negated: bool8 = match count > 0 && count <= 256 {
+        true -> rules.rules[count - 1].negated,
+        false -> false
+    };
+    transition {
+        count == 0 || count > 256 -> IgnoreDecision::None,
+        hit && rule_negated -> IgnoreDecision::Whitelisted,
+        hit -> IgnoreDecision::Ignored,
+        _ -> check_rules_decision(rules, rel_path, basename, is_dir, first_byte, last_byte, count - 1)
+    }
+}
+
+machine match_ancestor(
+    rules: @IgnoreSet,
+    ancestor_length: u64,
+    pattern: @[u8],
+    rel_path: @[u8]
+) -> bool8
+    terminates?
+    reaches none
+{
+    let result_value: bool8 = match ancestor_length <= 4096 && rel_path.length <= 4096 {
+        false -> false,
+        true -> {
+            mutable candidate: [u8; 8192];
+            _ = |slices|::copy_bytes_range(@rules.ancestor_prefix[..], @mutable candidate[..], 4096 - ancestor_length, 0, ancestor_length);
+            _ = |slices|::copy_bytes_range(rel_path, @mutable candidate[..], 0, ancestor_length, rel_path.length);
+            |wpaths|::glob_match(pattern, @candidate[0..ancestor_length + rel_path.length])
+        }
+    };
+    result_value
+}
+
+public machine is_ignored_path(
+    rules: @IgnoreSet,
+    rel_path: @[u8],
+    basename: @[u8],
+    is_dir: bool8,
+    hidden: bool8,
+    no_ignore: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let skip_as_hidden: bool8 = !hidden && |wpaths|::is_hidden_name(basename);
+    |wpaths|::is_dot_or_dotdot(basename) || match no_ignore {
+        true -> skip_as_hidden,
+        false ->
+            match evaluate_ignore_rules(rules, rel_path, basename, is_dir) {
+                IgnoreDecision::Ignored -> true,
+                IgnoreDecision::Whitelisted -> false,
+                IgnoreDecision::None -> skip_as_hidden
+            }
+    }
+}
+
+// Portable I/O boundary. `Filesystem::open` and `open_dir` carry the portable
+// open authority ceiling even for read-only handles, so `walk_directory`
+// declares all six filesystem authorities and `map_file` adds `OsPageMemory`.
+
+machine is_absolute_path(
+    path: @[u8]
+) -> bool8
+    reaches none
+{
+    (path.length >= 1 && path[0] == 47) || (path.length >= 2 && path[0] == 92 && path[1] == 92) || (path.length >= 3 && |strings_ascii|::is_ascii_alpha(path[0])
+        && path[1] == 58 && |wpaths|::normalize_separator(path[2]) == 47)
+}
+
+machine path_root_min_length(
+    path: @[u8]
+) -> u64
+    terminates?
+    reaches none
+{
+    let result_value: u64 = match {
+        |slices|::bytes_starts_with(path, "\\\\?\\") -> volume_length(path),
+        path.length >= 3 && |strings_ascii|::is_ascii_alpha(path[0]) && path[1] == 58 && |wpaths|::normalize_separator(path[2]) == 47 -> 3,
+        path.length >= 1 && path[0] == 47 -> 1,
+        _ -> 0
+    };
+    result_value
+}
+
+machine trim_trailing_path_separators(
+    path: @[u8],
+    end: u64,
+    min_length: u64
+) -> u64
+    requires end <= path.length
+    terminates by end
+    reaches none
+{
+    let ends_with_separator: bool8 = end > min_length && end > 0 && |wpaths|::normalize_separator(path[end - 1]) == 47;
+    transition {
+        end <= min_length || end == 0 -> end,
+        ends_with_separator -> trim_trailing_path_separators(path, end - 1, min_length),
+        _ -> end
+    }
+}
+
+machine pop_path_component(
+    output: @[u8],
+    length: u64,
+    min_length: u64
+) -> u64
+    requires length <= output.length
+    terminates by length
+    reaches none
+{
+    transition length <= min_length {
+        true -> min_length,
+        false -> scan_back(output, length, min_length)
+    }
+
+    machine scan_back(
+        buffer: @[u8],
+        cursor: u64,
+        floor: u64
+    ) -> u64
+        requires cursor <= buffer.length
+        terminates by cursor
+        reaches none
+    {
+        let at_separator: bool8 = cursor > floor && |wpaths|::normalize_separator(buffer[cursor - 1]) == 47;
+        transition {
+            cursor <= floor -> floor,
+            at_separator && cursor - 1 >= floor && cursor - 1 > 0 -> cursor - 1,
+            at_separator -> floor,
+            _ -> scan_back(buffer, cursor - 1, floor)
+        }
+    }
+}
+
+// Resolve a relative (or absolute) path against base_path, collapsing '.' and
+// '..' components and preserving base_path's separator style (including Windows
+// '\\?\' extended paths where Win32 disables '/' and '..' normalization).
+public machine resolve_relative_path(
+    base_path: @[u8],
+    relative_path: @[u8],
+    output: @mutable [u8]
+) -> u64
+    terminates?
+    reaches none
+{
+    let result_value: u64 = match is_absolute_path(relative_path) {
+        true ->
+            match relative_path.length <= output.length {
+                false -> 0,
+                true -> {
+                    _ = |slices|::copy_bytes_range(relative_path, output, 0, 0, relative_path.length);
+                    relative_path.length
+                }
+            },
+        false -> {
+            let min_length: u64 = path_root_min_length(base_path);
+            let trimmed_base: u64 = trim_trailing_path_separators(base_path, base_path.length, min_length);
+            let separator: u8 = |wpaths|::path_separator(base_path, base_path.length);
+            match trimmed_base <= output.length {
+                false -> 0,
+                true -> {
+                    _ = |slices|::copy_bytes_range(base_path, output, 0, 0, trimmed_base);
+                    apply_components(relative_path, 0, output, trimmed_base, min_length, separator)
+                }
+            }
+        }
+    };
+    result_value
+
+    machine apply_components(
+        relative: @[u8],
+        cursor: u64,
+        output: @mutable [u8],
+        current_length: u64,
+        min_length: u64,
+        separator: u8
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        let is_leading_separator: bool8 = cursor < relative.length && |wpaths|::normalize_separator(relative[cursor]) == 47;
+        mutable next_cursor: u64 = cursor;
+        mutable next_length: u64 = current_length;
+        let step_ok: bool8 = match cursor < relative.length && !is_leading_separator {
+            false -> true,
+            true -> {
+                let component_end: u64 = |wpaths|::find_separator(relative, cursor);
+                match cursor <= component_end && component_end <= relative.length {
+                    false -> false,
+                    true -> {
+                        let component: @[u8] = @relative[cursor..component_end];
+                        let after_component: u64 = match component_end < relative.length {
+                            true -> component_end + 1,
+                            false -> component_end
+                        };
+                        match {
+                            |slices|::bytes_equal(component, ".") -> {
+                                next_cursor = after_component;
+                                next_length = current_length;
+                                true
+                            },
+                            |slices|::bytes_equal(component, "..") -> {
+                                match current_length <= output.length {
+                                    false -> false,
+                                    true -> {
+                                        let popped: u64 = pop_path_component(@output[0..current_length], current_length, min_length);
+                                        next_cursor = after_component;
+                                        next_length = popped;
+                                        true
+                                    }
+                                }
+                            },
+                            _ -> {
+                                let needs_separator: bool8 = current_length > 0 && current_length <= output.length && |wpaths|::normalize_separator(output[current_length - 1]) != 47;
+                                let write_offset: u64 = match needs_separator && current_length < output.length {
+                                    true -> {
+                                        output[current_length] = separator;
+                                        current_length + 1
+                                    },
+                                    false -> current_length
+                                };
+                                match (!needs_separator || current_length < output.length) && write_offset <= output.length && component.length <= output.length - write_offset {
+                                    false -> false,
+                                    true -> {
+                                        _ = |slices|::copy_bytes_range(component, output, 0, write_offset, component.length);
+                                        next_cursor = after_component;
+                                        next_length = write_offset + component.length;
+                                        true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        transition {
+            cursor >= relative.length -> current_length,
+            is_leading_separator -> apply_components(relative, cursor + 1, output, current_length, min_length, separator),
+            !step_ok || next_cursor <= cursor -> 0,
+            _ -> apply_components(relative, next_cursor, output, next_length, min_length, separator)
+        }
+    }
+}
+
+machine find_newline(
+    text: @[u8],
+    cursor: u64
+) -> u64
+    ensures result <= text.length
+    reaches none
+{
+    transition cursor <= text.length {
+        true -> |slices|::find_byte(text, 10u8, cursor),
+        false -> text.length
+    }
+}
+
+machine skip_horizontal_space(
+    text: @[u8],
+    cursor: u64,
+    limit: u64
+) -> u64
+    terminates?
+    reaches none
+{
+    transition {
+        cursor >= limit || cursor >= text.length -> cursor,
+        text[cursor] == 32 || text[cursor] == 9 -> skip_horizontal_space(text, cursor + 1, limit),
+        _ -> cursor
+    }
+}
+
+machine trim_line_space(
+    text: @[u8],
+    start: u64,
+    end: u64
+) -> u64
+    requires end <= text.length
+    terminates by end
+    reaches none
+{
+    transition {
+        end <= start || end == 0 -> end,
+        text[end - 1] == 32 || text[end - 1] == 9 || text[end - 1] == 13 || text[end - 1] == 10 -> trim_line_space(text, start, end - 1),
+        _ -> end
+    }
+}
+
+// Parse a Git worktree/submodule `.git` file (`gitdir: <path>`).
+public machine parse_gitdir_line(
+    content: @[u8],
+    output: @mutable [u8]
+) -> u64
+    terminates?
+    reaches none
+{
+    let body_start: u64 = match has_utf8_bom(content) {
+        true -> 3,
+        false -> 0
+    };
+    let line_end: u64 = find_newline(content, body_start);
+    let trimmed_limit: u64 = trim_line_space(content, body_start, line_end);
+    let result_value: u64 = match body_start <= trimmed_limit && trimmed_limit <= content.length && |slices|::bytes_starts_with(
+            @content[body_start..trimmed_limit],
+            "gitdir:"
+        ) {
+        false -> 0,
+        true -> {
+            let value_start: u64 = skip_horizontal_space(content, body_start + 7, trimmed_limit);
+            let value_length: u64 = match value_start <= trimmed_limit {
+                true -> trimmed_limit - value_start,
+                false -> 0
+            };
+            match value_length > 0 && value_length <= output.length && value_start <= content.length && value_length <= content.length - value_start {
+                false -> 0,
+                true -> {
+                    _ = |slices|::copy_bytes_range(content, output, value_start, 0, value_length);
+                    value_length
+                }
+            }
+        }
+    };
+    result_value
+}
+
+// Parse a single-line path file such as `<gitdir>/commondir`.
+public machine parse_single_path_line(
+    content: @[u8],
+    output: @mutable [u8]
+) -> u64
+    terminates?
+    reaches none
+{
+    let body_start: u64 = match has_utf8_bom(content) {
+        true -> 3,
+        false -> 0
+    };
+    let line_end: u64 = find_newline(content, body_start);
+    let trimmed_limit: u64 = trim_line_space(content, body_start, line_end);
+    let value_start: u64 = skip_horizontal_space(content, body_start, trimmed_limit);
+    let value_length: u64 = match value_start <= trimmed_limit {
+        true -> trimmed_limit - value_start,
+        false -> 0
+    };
+    let result_value: u64 = match value_length > 0 && value_length <= output.length && value_start <= content.length && value_length <= content.length - value_start {
+        false -> 0,
+        true -> {
+            _ = |slices|::copy_bytes_range(content, output, value_start, 0, value_length);
+            value_length
+        }
+    };
+    result_value
+}
+
+// Parse `[core] excludesfile = <path>` from a `.gitconfig` buffer (last wins).
+public machine parse_gitconfig_excludesfile(
+    content: @[u8],
+    output: @mutable [u8]
+) -> u64
+    terminates?
+    reaches none
+{
+    let body_start: u64 = match has_utf8_bom(content) {
+        true -> 3,
+        false -> 0
+    };
+    scan_config_lines(content, body_start, false, output, 0)
+
+    machine is_core_section_header(
+        line: @[u8]
+    ) -> bool8
+        terminates?
+        reaches none
+    {
+        let matches_core: bool8 = line.length >= 6 && line[0] == 91 && line[5] == 93 && |strings_ascii|::ascii_equal_ignore_case(@line[1..5], "core");
+        transition matches_core {
+            false -> false,
+            true -> trailing_comment_only(line, 6)
+        }
+    }
+
+    machine trailing_comment_only(
+        line: @[u8],
+        cursor: u64
+    ) -> bool8
+        terminates?
+        reaches none
+    {
+        transition {
+            cursor >= line.length -> true,
+            line[cursor] == 32 || line[cursor] == 9 || line[cursor] == 13 -> trailing_comment_only(line, cursor + 1),
+            line[cursor] == 35 || line[cursor] == 59 -> true,
+            _ -> false
+        }
+    }
+
+    machine find_unquoted_end(
+        line: @[u8],
+        cursor: u64
+    ) -> u64
+        ensures result <= line.length
+        terminates?
+        reaches none
+    {
+        transition {
+            cursor >= line.length -> line.length,
+            line[cursor] == 35 || line[cursor] == 59 || line[cursor] == 13 || line[cursor] == 10 -> cursor,
+            _ -> find_unquoted_end(line, cursor + 1)
+        }
+    }
+
+    machine parse_quoted_value(
+        line: @[u8],
+        cursor: u64,
+        output: @mutable [u8],
+        written: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        mutable next_cursor: u64 = cursor;
+        mutable next_written: u64 = written;
+        let step_ok: bool8 = match {
+            cursor >= line.length || line[cursor] == 34 -> true,
+            line[cursor] == 92 && cursor + 1 < line.length -> {
+                let escaped_byte: u8 = match line[cursor + 1] {
+                    116 -> 9,
+                    110 -> 10,
+                    _ -> line[cursor + 1]
+                };
+                match written < output.length {
+                    false -> false,
+                    true -> {
+                        output[written] = escaped_byte;
+                        next_cursor = cursor + 2;
+                        next_written = written + 1;
+                        true
+                    }
+                }
+            },
+            _ ->
+                match written < output.length {
+                    false -> false,
+                    true -> {
+                        output[written] = line[cursor];
+                        next_cursor = cursor + 1;
+                        next_written = written + 1;
+                        true
+                    }
+                }
+        };
+        transition {
+            cursor >= line.length -> 0,
+            line[cursor] == 34 -> written,
+            !step_ok || next_cursor <= cursor -> 0,
+            _ -> parse_quoted_value(line, next_cursor, output, next_written)
+        }
+    }
+
+    machine parse_config_value(
+        raw: @[u8],
+        output: @mutable [u8]
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        let start: u64 = skip_horizontal_space(raw, 0, raw.length);
+        let result_value: u64 = match {
+            start >= raw.length -> 0,
+            raw[start] == 34 -> parse_quoted_value(raw, start + 1, output, 0),
+            _ -> {
+                let raw_end: u64 = find_unquoted_end(raw, start);
+                let trimmed_end_index: u64 = trim_line_space(raw, start, raw_end);
+                let length: u64 = match start <= trimmed_end_index {
+                    true -> trimmed_end_index - start,
+                    false -> 0
+                };
+                match length > 0 && length <= output.length && start <= raw.length && length <= raw.length - start {
+                    false -> 0,
+                    true -> {
+                        _ = |slices|::copy_bytes_range(raw, output, start, 0, length);
+                        length
+                    }
+                }
+            }
+        };
+        result_value
+    }
+
+    machine scan_config_lines(
+        buffer: @[u8],
+        cursor: u64,
+        in_core: bool8,
+        output: @mutable [u8],
+        found_length: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        mutable next_cursor: u64 = cursor;
+        mutable next_in_core: bool8 = in_core;
+        mutable next_found_length: u64 = found_length;
+        match cursor < buffer.length {
+            false -> {},
+            true -> {
+                let line_end: u64 = find_newline(buffer, cursor);
+                next_cursor = match line_end < buffer.length {
+                    true -> line_end + 1,
+                    false -> line_end
+                };
+                let trimmed_limit: u64 = trim_line_space(buffer, cursor, line_end);
+                let start: u64 = skip_horizontal_space(buffer, cursor, trimmed_limit);
+                match start >= trimmed_limit || start >= buffer.length || trimmed_limit > buffer.length {
+                    true -> {},
+                    false -> {
+                        let line: @[u8] = @buffer[start..trimmed_limit];
+                        match {
+                            line[0] == 35 || line[0] == 59 -> {},
+                            line[0] == 91 -> {
+                                next_in_core = is_core_section_header(line);
+                            },
+                            !in_core -> {},
+                            _ -> {
+                                let equals_index: u64 = |slices|::find_byte(line, 61u8, 0u64);
+                                match equals_index < line.length {
+                                    false -> {},
+                                    true -> {
+                                        let key_end: u64 = trim_line_space(line, 0, equals_index);
+                                        match key_end <= line.length && |strings_ascii|::ascii_equal_ignore_case(@line[0..key_end], "excludesfile") {
+                                            false -> {},
+                                            true -> {
+                                                let value_start: u64 = equals_index + 1;
+                                                next_found_length = match value_start <= line.length {
+                                                    true -> parse_config_value(@line[value_start..line.length], output),
+                                                    false -> 0
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        transition {
+            cursor >= buffer.length -> found_length,
+            next_cursor <= cursor -> found_length,
+            _ -> scan_config_lines(buffer, next_cursor, next_in_core, output, next_found_length)
+        }
+    }
+}
+
+// Expand a leading `~/` (or `~\`) against home_path.
+public machine expand_tilde(
+    raw_path: @[u8],
+    home_path: @[u8],
+    output: @mutable [u8]
+) -> u64
+    terminates?
+    reaches none
+{
+    let result_value: u64 = match {
+        raw_path.length == 0 -> 0,
+        raw_path[0] == 126 && raw_path.length == 1 ->
+            match home_path.length > 0 && home_path.length <= output.length {
+                false -> 0,
+                true -> {
+                    _ = |slices|::copy_bytes_range(home_path, output, 0, 0, home_path.length);
+                    home_path.length
+                }
+            },
+        raw_path[0] == 126 && raw_path.length >= 2 && |wpaths|::normalize_separator(raw_path[1]) == 47 ->
+            match home_path.length > 0 {
+                false -> 0,
+                true -> resolve_relative_path(home_path, @raw_path[2..raw_path.length], output)
+            },
+        _ ->
+            match raw_path.length <= output.length {
+                false -> 0,
+                true -> {
+                    _ = |slices|::copy_bytes_range(raw_path, output, 0, 0, raw_path.length);
+                    raw_path.length
+                }
+            }
+    };
+    result_value
+}
+
+// Find the closest repository once, before starting any workers. A worktree
+// may have a .git file instead of a directory. Never cross its boundary.
+// Precedence push order (last-match-wins):
+//   global excludes (loaded before this call) -> .git/info/exclude ->
+//   ancestor .gitignore files -> local .gitignore / .ignore / .rgignore.
+public machine load_root_rules(
+    directory_path: @[u8],
+    rules: @mutable IgnoreSet,
+    no_ignore_vcs: bool8
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    rules.git_repo_depth = 0;
+    let ancestors: |types|::SearchError = match no_ignore_vcs || !|bytes|::no_nul(directory_path) {
+        true -> |types|::SearchError::None,
+        false -> {
+            mutable canonical: [u8; 4096];
+            match blocks? |fs|::Filesystem::canonicalize(directory_path as + |paths|::Path, @mutable canonical[..]) {
+                |fs|::UnitResult::Error { kind as _ } -> |types|::SearchError::None,
+                |fs|::UnitResult::Ok -> {
+                    let length: u64 = path_length(@canonical[..], 0);
+                    match length > 0 && length < 4096 {
+                        false -> |types|::SearchError::None,
+                        true -> {
+                            let root: @[u8] = @canonical[0..length];
+                            let repository_length: u64 = blocks? repository_prefix_length(root, volume_length(root), length);
+                            match repository_length > 0 && repository_length <= length {
+                                false -> |types|::SearchError::None,
+                                true -> {
+                                    rules.git_repo_depth = 1;
+                                    let global_result: |types|::SearchError = blocks? load_global_gitignore(rules, no_ignore_vcs);
+                                    match global_result {
+                                        |types|::SearchError::None -> {
+                                            let repo_ancestor_length: u64 = match repository_length < length {
+                                                true -> {
+                                                    _ = |slices|::copy_bytes_range(root, @mutable rules.ancestor_prefix[..], 0, 4095 - length, length);
+                                                    rules.ancestor_prefix[4095] = 47;
+                                                    length - repository_length +| 1
+                                                },
+                                                false -> 0
+                                            };
+                                            let exclude_result: |types|::SearchError = blocks? load_repository_excludes(
+                                                @root[0..repository_length],
+                                                rules,
+                                                repo_ancestor_length
+                                            );
+                                            match exclude_result {
+                                                |types|::SearchError::None ->
+                                                    match repository_length < length {
+                                                        true -> blocks? load_ancestor_chain(root, repository_length, rules),
+                                                        false -> |types|::SearchError::None
+                                                    },
+                                                _ -> exclude_result
+                                            }
+                                        },
+                                        _ -> global_result
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let effective_no_vcs: bool8 = no_ignore_vcs || rules.git_repo_depth == 0;
+    transition ancestors {
+        |types|::SearchError::None -> blocks? load_rules(directory_path, 0, rules, effective_no_vcs),
+        _ -> ancestors
+    }
+
+    machine path_length(
+        path: @[u8],
+        cursor: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        transition cursor >= path.length || path[cursor] == 0 {
+            true -> cursor,
+            false -> path_length(path, cursor + 1)
+        }
+    }
+}
+
+machine load_repository_excludes(
+    repo_root: @[u8],
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable git_marker: [u8; 4096];
+    let marker_length: u64 = |wpaths|::join_path(repo_root, ".git", @mutable git_marker[..]);
+    let result_value: |types|::SearchError = match marker_length > 0 && marker_length <= 4096 {
+        false -> |types|::SearchError::None,
+        true -> {
+            let marker_path: @[u8] = @git_marker[0..marker_length];
+            match |bytes|::no_nul(marker_path) {
+                false -> |types|::SearchError::None,
+                true ->
+                    match blocks? |fs|::Filesystem::metadata_path(marker_path as + |paths|::Path) {
+                        |fs|::MetadataResult::Error { kind as _ } -> |types|::SearchError::None,
+                        |fs|::MetadataResult::Ok { meta } ->
+                            match {
+                                |fs|::metadata_is_dir(@meta) -> blocks? load_git_dir_exclude(marker_path, rules, ancestor_length),
+                                |fs|::metadata_is_file(@meta) -> blocks? load_gitfile_excludes(repo_root, marker_path, rules, ancestor_length),
+                                _ -> |types|::SearchError::None
+                            }
+                    }
+            }
+        }
+    };
+    result_value
+}
+
+machine load_gitfile_excludes(
+    repo_root: @[u8],
+    git_file_path: @[u8],
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable gitfile_buffer: [u8; 4096];
+    let result_value: |types|::SearchError = match blocks? |wpaths|::read_file(git_file_path, @mutable gitfile_buffer[..]) {
+        |fs|::IoResult::Error { kind as _ } -> |types|::SearchError::None,
+        |fs|::IoResult::Ok { count } ->
+            match count <= 4096 {
+                false -> |types|::SearchError::None,
+                true -> {
+                    mutable raw_gitdir: [u8; 4096];
+                    let raw_length: u64 = parse_gitdir_line(@gitfile_buffer[0..count], @mutable raw_gitdir[..]);
+                    match raw_length > 0 && raw_length <= 4096 {
+                        false -> |types|::SearchError::None,
+                        true -> {
+                            mutable gitdir: [u8; 4096];
+                            let gitdir_length: u64 = resolve_relative_path(repo_root, @raw_gitdir[0..raw_length], @mutable gitdir[..]);
+                            match gitdir_length > 0 && gitdir_length <= 4096 {
+                                false -> |types|::SearchError::None,
+                                true -> {
+                                    let common_result: |types|::SearchError = blocks? load_commondir_exclude(@gitdir[0..gitdir_length], rules, ancestor_length);
+                                    match common_result {
+                                        |types|::SearchError::None -> blocks? load_git_dir_exclude(@gitdir[0..gitdir_length], rules, ancestor_length),
+                                        _ -> common_result
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    result_value
+}
+
+machine load_commondir_exclude(
+    git_dir: @[u8],
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable commondir_file: [u8; 4096];
+    let file_length: u64 = resolve_relative_path(git_dir, "commondir", @mutable commondir_file[..]);
+    let result_value: |types|::SearchError = match file_length > 0 && file_length <= 4096 {
+        false -> |types|::SearchError::None,
+        true -> {
+            mutable commondir_buffer: [u8; 4096];
+            match blocks? |wpaths|::read_file(@commondir_file[0..file_length], @mutable commondir_buffer[..]) {
+                |fs|::IoResult::Error { kind as _ } -> |types|::SearchError::None,
+                |fs|::IoResult::Ok { count } ->
+                    match count <= 4096 {
+                        false -> |types|::SearchError::None,
+                        true -> {
+                            mutable raw_common: [u8; 4096];
+                            let raw_length: u64 = parse_single_path_line(@commondir_buffer[0..count], @mutable raw_common[..]);
+                            match raw_length > 0 && raw_length <= 4096 && !|slices|::bytes_equal(@raw_common[0..raw_length], ".") {
+                                false -> |types|::SearchError::None,
+                                true -> {
+                                    mutable common_dir: [u8; 4096];
+                                    let common_length: u64 = resolve_relative_path(git_dir, @raw_common[0..raw_length], @mutable common_dir[..]);
+                                    match common_length > 0 && common_length <= 4096 && !|slices|::bytes_equal(@common_dir[0..common_length], git_dir) {
+                                        false -> |types|::SearchError::None,
+                                        true -> blocks? load_git_dir_exclude(@common_dir[0..common_length], rules, ancestor_length)
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    result_value
+}
+
+machine load_git_dir_exclude(
+    git_dir: @[u8],
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable exclude_path: [u8; 4096];
+    let exclude_length: u64 = resolve_relative_path(git_dir, "info/exclude", @mutable exclude_path[..]);
+    transition exclude_length > 0 && exclude_length <= 4096 {
+        false -> |types|::SearchError::None,
+        true -> blocks? load_rule_file_by_path(@exclude_path[0..exclude_length], 0, rules, ancestor_length)
+    }
+}
+
+data OptionalRuleLoad [copy] {
+    case Loaded;
+    case Missing;
+    case Error(code: |types|::SearchError);
+}
+
+machine read_env_variable(
+    name: @[u8],
+    output: @mutable [u8]
+) -> u64
+    reaches |proc_auth|::ProcessArguments
+{
+    let result_value: u64 = match |env_svc|::ProcessEnvironmentReader::read_variable(name, output) {
+        |env_svc|::EnvironmentRead::Ok { length } ->
+            match length <= output.length {
+                true -> length,
+                false -> 0
+            },
+        |env_svc|::EnvironmentRead::Missing -> 0,
+        |env_svc|::EnvironmentRead::InsufficientStorage { required as _ } -> 0,
+        |env_svc|::EnvironmentRead::InvalidEncoding -> 0,
+        |env_svc|::EnvironmentRead::Unsupported -> 0
+    };
+    result_value
+}
+
+machine read_home_directory(
+    output: @mutable [u8]
+) -> u64
+    reaches |proc_auth|::ProcessArguments
+{
+    let home_length: u64 = read_env_variable("HOME", output);
+    transition home_length > 0 {
+        true -> home_length,
+        false -> read_env_variable("USERPROFILE", output)
+    }
+}
+
+machine load_optional_rule_file(
+    file_path: @[u8],
+    rules: @mutable IgnoreSet
+) -> OptionalRuleLoad
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: OptionalRuleLoad = match file_path.length > 0 && |bytes|::no_nul(file_path) {
+        false -> OptionalRuleLoad::Missing,
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(file_path as + |paths|::Path) {
+                |fs|::MetadataResult::Error { kind as _ } -> OptionalRuleLoad::Missing,
+                |fs|::MetadataResult::Ok { meta } ->
+                    match |fs|::metadata_is_file(@meta) {
+                        false -> OptionalRuleLoad::Missing,
+                        true -> {
+                            mutable buffer: [u8; 32769];
+                            match blocks? |wpaths|::read_file(file_path, @mutable buffer[..]) {
+                                |fs|::IoResult::Error { kind as _ } -> OptionalRuleLoad::Missing,
+                                |fs|::IoResult::Ok { count } ->
+                                    match count <= 32768 && parse_rule_buffer(@buffer[0..count], 0, rules, 0) {
+                                        true -> OptionalRuleLoad::Loaded,
+                                        false -> OptionalRuleLoad::Error { code: |types|::SearchError::CapacityExceeded }
+                                    }
+                            }
+                        }
+                    }
+            }
+    };
+    result_value
+}
+
+machine load_gitconfig_excludes(
+    home_path: @[u8],
+    rules: @mutable IgnoreSet
+) -> OptionalRuleLoad
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable gitconfig_path: [u8; 4096];
+    let config_path_length: u64 = resolve_relative_path(home_path, ".gitconfig", @mutable gitconfig_path[..]);
+    let result_value: OptionalRuleLoad = match config_path_length > 0 && config_path_length <= 4096 {
+        false -> OptionalRuleLoad::Missing,
+        true -> {
+            mutable config_buffer: [u8; 32768];
+            match blocks? |wpaths|::read_file(@gitconfig_path[0..config_path_length], @mutable config_buffer[..]) {
+                |fs|::IoResult::Error { kind as _ } -> OptionalRuleLoad::Missing,
+                |fs|::IoResult::Ok { count } ->
+                    match count <= 32768 {
+                        false -> OptionalRuleLoad::Missing,
+                        true -> {
+                            mutable raw_excludes: [u8; 4096];
+                            let raw_length: u64 = parse_gitconfig_excludesfile(@config_buffer[0..count], @mutable raw_excludes[..]);
+                            match raw_length > 0 && raw_length <= 4096 {
+                                false -> OptionalRuleLoad::Missing,
+                                true -> {
+                                    mutable expanded_path: [u8; 4096];
+                                    let expanded_length: u64 = expand_tilde(@raw_excludes[0..raw_length], home_path, @mutable expanded_path[..]);
+                                    match expanded_length > 0 && expanded_length <= 4096 {
+                                        false -> OptionalRuleLoad::Missing,
+                                        true -> blocks? load_optional_rule_file(@expanded_path[0..expanded_length], rules)
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    result_value
+}
+
+machine load_fallback_global_ignore(
+    home_path: @[u8],
+    rules: @mutable IgnoreSet
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    mutable xdg_config: [u8; 4096];
+    let xdg_length: u64 = read_env_variable("XDG_CONFIG_HOME", @mutable xdg_config[..]);
+    mutable ignore_path: [u8; 4096];
+    let path_length: u64 = match {
+        xdg_length > 0 && xdg_length <= 4096 -> resolve_relative_path(@xdg_config[0..xdg_length], "git/ignore", @mutable ignore_path[..]),
+        home_path.length > 0 -> resolve_relative_path(home_path, ".config/git/ignore", @mutable ignore_path[..]),
+        _ -> 0
+    };
+    let result_value: |types|::SearchError = match path_length > 0 && path_length <= 4096 {
+        false -> |types|::SearchError::None,
+        true ->
+            match blocks? load_optional_rule_file(@ignore_path[0..path_length], rules) {
+                OptionalRuleLoad::Loaded -> |types|::SearchError::None,
+                OptionalRuleLoad::Missing -> |types|::SearchError::None,
+                OptionalRuleLoad::Error { code } -> code
+            }
+    };
+    result_value
+}
+
+// Load global Git excludes (`~/.gitconfig` `[core] excludesfile`, falling back
+// to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`). Call before
+// `load_root_rules` so repository and working-tree ignore files take precedence.
+public machine load_global_gitignore(
+    rules: @mutable IgnoreSet,
+    no_ignore_vcs: bool8
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: |types|::SearchError = match no_ignore_vcs {
+        true -> |types|::SearchError::None,
+        false -> {
+            mutable home_directory: [u8; 4096];
+            let home_length: u64 = read_home_directory(@mutable home_directory[..]);
+            match home_length > 0 && home_length <= 4096 {
+                false -> blocks? load_fallback_global_ignore("", rules),
+                true -> {
+                    let home_slice: @[u8] = @home_directory[0..home_length];
+                    match blocks? load_gitconfig_excludes(home_slice, rules) {
+                        OptionalRuleLoad::Loaded -> |types|::SearchError::None,
+                        OptionalRuleLoad::Error { code } -> code,
+                        OptionalRuleLoad::Missing -> blocks? load_fallback_global_ignore(home_slice, rules)
+                    }
+                }
+            }
+        }
+    };
+    result_value
+}
+
+// Windows canonical paths include the extended prefix. Stop at the drive
+// root or UNC share, never attempt to open a marker on the server itself.
+public machine volume_length(
+    path: @[u8]
+) -> u64
+    terminates?
+    reaches none
+{
+    let result_value: u64 = match {
+        |slices|::bytes_starts_with(path, "\\\\?\\UNC\\") -> {
+            let server_end: u64 = |wpaths|::find_separator(path, 8);
+            |wpaths|::find_separator(path, server_end +| 1) +| 1
+        },
+        |slices|::bytes_starts_with(path, "\\\\?\\") -> |wpaths|::find_separator(path, 4) +| 1,
+        _ -> 1
+    };
+    result_value
+}
+
+// Every non-root candidate ends immediately after a path separator.
+public machine repository_prefix_length(
+    root: @[u8],
+    minimum: u64,
+    length: u64
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let skip_non_separator: bool8 = length > 0 && length >= minimum && length <= root.length && length != root.length && |wpaths|::normalize_separator(root[length - 1]) != 47;
+    let found_marker: bool8 = match length > 0 && length >= minimum && length <= root.length && !skip_non_separator {
+        true -> blocks? has_git_marker(@root[0..length]),
+        false -> false
+    };
+    transition {
+        length == 0 || length < minimum || length > root.length -> 0,
+        skip_non_separator -> blocks? repository_prefix_length(root, minimum, length - 1),
+        found_marker -> length,
+        _ -> blocks? repository_prefix_length(root, minimum, length - 1)
+    }
+}
+
+machine has_git_marker(
+    directory: @[u8]
+) -> bool8
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    mutable marker: [u8; 4096];
+    let length: u64 = |wpaths|::join_path(directory, ".git", @mutable marker[..]);
+    let result_value: bool8 = match length > 0 && length <= 4096 {
+        false -> false,
+        true -> {
+            let path: @[u8] = @marker[0..length];
+            match |bytes|::no_nul(path) {
+                false -> false,
+                true ->
+                    match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                        |fs|::MetadataResult::Ok { meta as _ } -> true,
+                        |fs|::MetadataResult::Error { kind as _ } -> false
+                    }
+            }
+        }
+    };
+    result_value
+}
+
+machine load_ancestor_chain(
+    root: @[u8],
+    length: u64,
+    rules: @mutable IgnoreSet
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let step_result: |types|::SearchError = match length < root.length {
+        false -> |types|::SearchError::None,
+        true -> blocks? load_rule_file(@root[0..length], ".gitignore", 0, rules, root.length - length +| 1)
+    };
+    let next_length: u64 = match length < root.length && (step_result in |types|::SearchError::None) {
+        true -> |wpaths|::find_separator(root, length) +| 1,
+        false -> root.length
+    };
+    transition {
+        length >= root.length -> |types|::SearchError::None,
+        !(step_result in |types|::SearchError::None) -> step_result,
+        _ -> blocks? load_ancestor_chain(root, next_length, rules)
+    }
+}
+
+// Push the most specific source last. check_rules scans backwards, so a
+// negation in .rgignore can restore a file ignored by either earlier source.
+public machine load_rules(
+    directory_path: @[u8],
+    depth: u64,
+    rules: @mutable IgnoreSet,
+    no_ignore_vcs: bool8
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    let entered_nested_git: bool8 = match !no_ignore_vcs && rules.git_repo_depth == 0 && depth > 0 {
+        true -> blocks? has_git_marker(directory_path),
+        false -> false
+    };
+    match entered_nested_git {
+        true -> {
+            rules.git_repo_depth = depth +| 1;
+        },
+        false -> {}
+    };
+    let skip_vcs: bool8 = no_ignore_vcs || rules.git_repo_depth == 0;
+    let vcs_result: |types|::SearchError = match skip_vcs {
+        true -> |types|::SearchError::None,
+        false -> blocks? load_rule_file(directory_path, ".gitignore", depth, rules, 0)
+    };
+    let result_value: |types|::SearchError = match vcs_result {
+        |types|::SearchError::None -> {
+            let ignore_result: |types|::SearchError = blocks? load_rule_file(directory_path, ".ignore", depth, rules, 0);
+            match ignore_result {
+                |types|::SearchError::None -> blocks? load_rule_file(directory_path, ".rgignore", depth, rules, 0),
+                _ -> ignore_result
+            }
+        },
+        _ -> vcs_result
+    };
+    result_value
+}
+
+machine load_rule_file_by_path(
+    file_path: @[u8],
+    depth: u64,
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable buffer: [u8; 32769];
+    let result_value: |types|::SearchError = match blocks? |wpaths|::read_file(file_path, @mutable buffer[..]) {
+        |fs|::IoResult::Error { kind } ->
+            match kind {
+                |fs|::ErrorKind::NotFound -> |types|::SearchError::None,
+                _ -> |types|::SearchError::IoError
+            },
+        |fs|::IoResult::Ok { count } ->
+            match count <= 32768 && parse_rule_buffer(@buffer[0..count], depth, rules, ancestor_length) {
+                true -> |types|::SearchError::None,
+                false -> |types|::SearchError::CapacityExceeded
+            }
+    };
+    result_value
+}
+
+machine load_rule_file(
+    directory_path: @[u8],
+    name: @[u8],
+    depth: u64,
+    rules: @mutable IgnoreSet,
+    ancestor_length: u64
+) -> |types|::SearchError
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable path: [u8; 4096];
+    let length: u64 = |wpaths|::join_path(directory_path, name, @mutable path[..]);
+    transition length > 0 && length <= 4096 {
+        false -> |types|::SearchError::CapacityExceeded,
+        true -> blocks? load_rule_file_by_path(@path[0..length], depth, rules, ancestor_length)
+    }
+}
+
+// Glob patterns with slashes are relative to the working directory. Ignore
+// rules retain their own scope rooted at the directory that defines them.
+
+public machine filtered_path_allowed(
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet,
+    rules: @IgnoreSet,
+    relative_path: @[u8],
+    path: @[u8],
+    basename: @[u8],
+    is_dir: bool8,
+    include_hidden: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let hidden: bool8 = !include_hidden && |wpaths|::is_hidden_name(basename);
+    let result_value: bool8 = match {
+        |wpaths|::is_dot_or_dotdot(basename) -> false,
+        is_dir -> {
+            let dir_decision: IgnoreDecision = evaluate_ignore_rules(rules, relative_path, basename, true);
+            let dir_excluded: bool8 = match dir_decision {
+                IgnoreDecision::Ignored -> true,
+                IgnoreDecision::Whitelisted -> false,
+                IgnoreDecision::None -> hidden
+            };
+            match dir_excluded {
+                true -> |glob|::glob_set_includes_directory(glob_filters, path, basename),
+                false -> |glob|::glob_set_allows_directory(glob_filters, path, basename)
+            }
+        },
+        !|glob|::glob_set_allows_file(glob_filters, path, basename) || !|glob|::type_set_allows_file(type_filters, basename) -> false,
+        glob_filters.has_positive_rule -> true,
+        _ -> {
+            let file_decision: IgnoreDecision = evaluate_ignore_rules(rules, relative_path, basename, false);
+            match file_decision {
+                IgnoreDecision::Ignored -> false,
+                IgnoreDecision::Whitelisted -> true,
+                IgnoreDecision::None -> !hidden || type_filters.has_include_types
+            }
+        }
+    };
+    result_value
+}
+
+// Native directory identity for symlink cycle detection. We store the active
+// DFS parent chain in `WalkState.ancestors[0..depth)` rather than a global
+// visited set so unrelated symlink aliases to the same target are both searched.

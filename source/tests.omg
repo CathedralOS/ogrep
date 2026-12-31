@@ -6,9 +6,9 @@ use source/application/output.omg;
 use source/subsystems/matching/encoding.omg;
 use source/subsystems/matching/kernels/tests.omg as kernel_tests;
 use source/subsystems/matching/regex/tests.omg as regex_tests;
-use source/subsystems/traversal/walker.omg;
+use source/subsystems/traversal/walker/tests.omg as walker_tests;
 use source/subsystems/traversal/glob.omg;
-use source/subsystems/matching/teddy.omg;
+use source/subsystems/matching/teddy/tests.omg as teddy_tests;
 
 public trait Suite {
     machine run()
@@ -53,7 +53,7 @@ public machine test_walker_suite()
     terminates?
     crashes? Trap
 {
-    |walker|::test_walker();
+    |walker_tests|::test_walker();
 }
 
 public machine test_glob_suite()
@@ -69,7 +69,7 @@ public machine test_teddy_suite()
     terminates?
     crashes? Trap
 {
-    |teddy|::test_teddy();
+    |teddy_tests|::test_teddy();
 }
 
 public machine test_encoding_suite()

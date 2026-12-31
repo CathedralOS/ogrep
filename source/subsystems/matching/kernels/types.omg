@@ -561,7 +561,7 @@ public data LiteralSearcher [copy] {
     bounded_window: BoundedWindowConfig;
 }
 
-// @Volatile: Keep in sync with BYTE_RANK in source/subsystems/matching/teddy.omg.
+// @Volatile: Keep in sync with BYTE_RANK in source/subsystems/matching/teddy/types.omg.
 // Approximate English/source frequency by byte value (16 bytes per row).
 // Lower ranks are rarer. Fold letters before ranking for insensitive searches.
 public const BYTE_RANK: [u8; 256] = [

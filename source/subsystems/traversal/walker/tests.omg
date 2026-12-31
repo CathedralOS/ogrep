@@ -1,0 +1,480 @@
+// Unit test suite for `walker/` (`test_walker_suite` in `source/tests.omg`).
+
+use source/foundation/types.omg;
+use source/subsystems/traversal/glob.omg;
+use source/subsystems/traversal/walker/walker.omg;
+use source/subsystems/traversal/walker/ignore.omg as wignore;
+use source/subsystems/traversal/walker/paths.omg as wpaths;
+use {omega}/language/core/collections/slice.omg as slices;
+
+machine verify(
+    condition: bool8
+)
+    crashes? Trap
+{
+    match condition {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+machine test_flags(
+    hidden: bool8,
+    no_ignore: bool8
+)
+    crashes? Trap
+{
+    verify(|wpaths|::should_skip_entry(".", true, hidden, no_ignore));
+    verify(|wpaths|::should_skip_entry("..", true, hidden, no_ignore));
+    verify(|wpaths|::should_skip_entry(".git", true, hidden, no_ignore) == !hidden);
+    verify(|wpaths|::should_skip_entry(".env", false, hidden, no_ignore) == !hidden);
+    verify(!|wpaths|::should_skip_entry("main.omg", false, hidden, no_ignore));
+    verify(!|wpaths|::should_skip_entry("src", true, hidden, no_ignore));
+}
+
+machine test_paths()
+    crashes? Trap
+{
+    test_flags(false, false);
+    test_flags(false, true);
+    test_flags(true, false);
+    test_flags(true, true);
+    verify(|wpaths|::is_git_dir_name(".git") && !|wpaths|::is_git_dir_name(".github"));
+    verify(!|wpaths|::is_hidden_name("") && !|wpaths|::is_hidden_name(".") && !|wpaths|::is_hidden_name(".."));
+    verify(|wpaths|::is_hidden_name("...") && |wpaths|::is_hidden_name(".git"));
+    mutable path: [u8; 8];
+    verify(|wpaths|::join_path("dir", "file", @mutable path[..]) == 8);
+    verify(|slices|::bytes_equal(@path[..], "dir/file"));
+    verify(|wpaths|::join_path("dir/", "file", @mutable path[..]) == 8);
+    verify(|slices|::bytes_equal(@path[..], "dir/file"));
+    verify(|wpaths|::join_path("dir/", "/file", @mutable path[..]) == 8);
+    verify(|slices|::bytes_equal(@path[..], "dir/file"));
+    verify(|wpaths|::join_path("dir\\", "file", @mutable path[..]) == 8);
+    verify(|slices|::bytes_equal(@path[..], "dir\\file"));
+    verify(|wpaths|::join_path("a\\b", "file", @mutable path[..]) == 8);
+    verify(|slices|::bytes_equal(@path[..], "a\\b\\file"));
+    verify(|wpaths|::join_path("dir", "files", @mutable path[..]) == 0);
+    verify(|wpaths|::join_path("dir", "file", @mutable path[0..3]) == 0);
+    verify(|wpaths|::join_path("", "file", @mutable path[..]) == 4);
+    verify(|slices|::bytes_equal(@path[0..4], "file"));
+}
+
+machine test_globs()
+    terminates?
+    crashes? Trap
+{
+    verify(|wpaths|::glob_match("", "") && |wpaths|::glob_match("*", ""));
+    verify(|wpaths|::glob_match("*.txt", "file.txt") && !|wpaths|::glob_match("*.txt", "dir/file.txt"));
+    verify(|wpaths|::glob_match("a/**/b", "a/b") && |wpaths|::glob_match("a/**/b", "a\\x\\y\\b"));
+    verify(!|wpaths|::glob_match("a/**/b", "a/ab"));
+    verify(|wpaths|::glob_match("**/generated/*.txt", "generated/a.txt"));
+    verify(|wpaths|::glob_match("**/generated/*.txt", "src/generated/sub/generated/file.txt"));
+    verify(!|wpaths|::glob_match("**/generated/*.txt", "src/generated/sub/file.txt"));
+    verify(|wpaths|::glob_match("a/**", "a/dir/name") && |wpaths|::glob_match("a**b", "a/dir/b"));
+    verify(|wpaths|::glob_match("a?b", "acb") && !|wpaths|::glob_match("a?b", "a/b"));
+    verify(|wpaths|::glob_match("[abc][a-z]", "bz") && !|wpaths|::glob_match("[a-z]", "A"));
+    verify(|wpaths|::glob_match("[!a-z]", "1") && !|wpaths|::glob_match("[!a-z]", "q"));
+    verify(!|wpaths|::glob_match("[!a-z]", "/") && !|wpaths|::glob_match("[ab", "a"));
+    verify(!|wpaths|::glob_match("a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    verify(|wpaths|::glob_match("a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaab"));
+}
+
+machine test_rules()
+    terminates?
+    crashes? Trap
+{
+    mutable rules: |wignore|::IgnoreSet;
+    |wignore|::truncate_to(@mutable rules, 0);
+    verify(|wignore|::parse_gitignore_line("# comment", 0, @mutable rules));
+    verify(|wignore|::parse_gitignore_line("\r\n", 0, @mutable rules));
+    verify(rules.rule_count == 0);
+    verify(|wignore|::parse_gitignore_buffer("*.log\r\n!important.log\nbuild/\n/only\nsrc/lib\n\\#tag\n\\!wow", 0, @mutable rules));
+    verify(rules.rule_count == 7);
+    verify(|wignore|::is_ignored_by_rules(@rules, "bad.log", "bad.log", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "sub/important.log", "important.log", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "dir/build", "build", true));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "dir/build", "build", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "only", "only", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "sub/only", "only", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "src\\lib", "lib", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "sub/src/lib", "lib", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "#tag", "#tag", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "!wow", "!wow", false));
+    verify(|wignore|::is_ignored_path(@rules, "bad.log", "bad.log", false, true, false));
+    verify(!|wignore|::is_ignored_path(@rules, "bad.log", "bad.log", false, false, true));
+    let saved: u64 = rules.rule_count;
+    let used: u64 = rules.used;
+    verify(|wignore|::parse_gitignore_buffer("/local\n*.tmp\nimportant.log\n!bad.log\n", 1, @mutable rules));
+    verify(|wignore|::is_ignored_by_rules(@rules, "child/local", "local", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "child/sub/local", "local", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "root.tmp", "root.tmp", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "child/sub/file.tmp", "file.tmp", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "child/important.log", "important.log", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "child/bad.log", "bad.log", false));
+    |wignore|::truncate_to(@mutable rules, saved);
+    verify(rules.used == used && rules.rule_count == saved);
+    verify(!|wignore|::is_ignored_by_rules(@rules, "sibling/file.tmp", "file.tmp", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "sibling/bad.log", "bad.log", false));
+}
+
+machine test_inherited_rules()
+    terminates?
+    crashes? Trap
+{
+    verify(|wignore|::volume_length("/var/project") == 1);
+    verify(|wignore|::volume_length("\\\\?\\C:\\project") == 7);
+    verify(|wignore|::volume_length("\\\\?\\UNC\\host\\share\\dir") == 19);
+    mutable rules: |wignore|::IgnoreSet;
+    |wignore|::truncate_to(@mutable rules, 0);
+    verify(|slices|::copy_bytes_range("lib\\src/", @mutable rules.ancestor_prefix[..], 0, 4088, 8));
+    verify(|wignore|::parse_rule_buffer("/outside/*\n/lib/src/**/obj/\n!/lib/src/public/obj/\n/lib/src/file.txt\n*.log\n", 0, @mutable rules, 8));
+    verify(|wignore|::is_ignored_by_rules(@rules, "x/obj", "obj", true));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "public/obj", "obj", true));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "x/obj", "obj", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "file.txt", "file.txt", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "deep/file.txt", "file.txt", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "deep/run.log", "run.log", false));
+    verify(|wignore|::parse_rule_buffer("!/src/file.txt\n/*/tmp/*.bin\n", 0, @mutable rules, 4));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "file.txt", "file.txt", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "tmp/a.bin", "a.bin", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "deep/tmp/a.bin", "a.bin", false));
+    verify(|wignore|::may_ignore_file(@rules, 110) && !|wignore|::may_ignore_file(@rules, 97));
+    let saved_wild: u64 = rules.rule_count;
+    verify(|wignore|::parse_gitignore_line("vmlinux*", 0, @mutable rules));
+    verify(|wignore|::may_ignore_file_ends(@rules, 118, 99) && !|wignore|::may_ignore_file_ends(@rules, 109, 99));
+    verify(|wignore|::is_ignored_by_rules(@rules, "vmlinux.c", "vmlinux.c", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "main.c", "main.c", false));
+    |wignore|::truncate_to(@mutable rules, saved_wild);
+    let saved: u64 = rules.rule_count;
+    verify(|wignore|::parse_gitignore_line("*[ab]", 1, @mutable rules));
+    verify(|wignore|::may_ignore_file(@rules, 97) && |wignore|::is_ignored_by_rules(@rules, "dir/a", "a", false));
+    |wignore|::truncate_to(@mutable rules, saved);
+    verify(!|wignore|::may_ignore_file(@rules, 97));
+}
+
+machine test_discovery()
+    terminates?
+    crashes? Trap
+{
+    mutable state: |walker|::WalkState;
+    mutable storage: [u8; 64];
+    mutable files: [|types|::MatchSpan; 2];
+    mutable path: [u8; 16];
+    mutable config: |types|::SearchConfig = |types|::default_search_config();
+    mutable glob_filters: |glob|::GlobFilterSet;
+    mutable type_filters: |glob|::FileTypeFilterSet;
+    state.top = 64;
+    state.root_length = 1;
+    state.used = 0;
+    state.file_count = 0;
+    |wignore|::truncate_to(@mutable state.rules, 0);
+    verify(|wignore|::parse_gitignore_line("*.log", 0, @mutable state.rules));
+    _ = |walker|::visit_entry(".", "one", true, 0, @config, @mutable state, @mutable storage[..], @mutable files[..], @glob_filters, @type_filters);
+    _ = |walker|::visit_entry(".", "two", true, 0, @config, @mutable state, @mutable storage[..], @mutable files[..], @glob_filters, @type_filters);
+    verify(state.top == 6);
+    verify(
+        match |walker|::save_path("too-big", @mutable state, @mutable storage[..], @mutable files[..]) {
+            |types|::SearchError::CapacityExceeded -> true,
+            _ -> false
+        }
+    );
+    verify(
+        match |walker|::pop_directory(@mutable state, @storage[..], @mutable path[..]) {
+            |walker|::Pending::Directory { depth, length } -> depth == 1 && length == 5,
+            _ -> false
+        }
+    );
+    verify(|slices|::bytes_equal(@path[0..5], "./two"));
+    verify(|wignore|::parse_gitignore_line("/file", 1, @mutable state.rules));
+    _ = |walker|::visit_entry("./two", "file", false, 1, @config, @mutable state, @mutable storage[..], @mutable files[..], @glob_filters, @type_filters);
+    verify(state.file_count == 0);
+    _ = |walker|::pop_directory(@mutable state, @storage[..], @mutable path[..]);
+    verify(|slices|::bytes_equal(@path[0..5], "./one") && state.rules.rule_count == 1);
+    _ = |walker|::visit_entry("./one", "file", false, 1, @config, @mutable state, @mutable storage[..], @mutable files[..], @glob_filters, @type_filters);
+    _ = |walker|::visit_entry("./one", "out.log", false, 1, @config, @mutable state, @mutable storage[..], @mutable files[..], @glob_filters, @type_filters);
+    verify(state.file_count == 1 && files[0].start == 0 && files[0].end == 10);
+    verify(|slices|::bytes_equal(@storage[0..10], "./one/file"));
+    config.has_max_depth = true;
+    config.max_depth = 1;
+    _ = |walker|::visit_entry(".", "dir", true, 0, @config, @mutable state, @mutable storage[..], @mutable files[..], @glob_filters, @type_filters);
+    verify(state.top == 64);
+}
+
+machine test_filters()
+    terminates?
+    crashes? Trap
+{
+    mutable rules: |wignore|::IgnoreSet;
+    mutable globs: |glob|::GlobFilterSet;
+    mutable types: |glob|::FileTypeFilterSet;
+    verify(|wignore|::parse_gitignore_buffer("ignored.py\nignored/\n", 0, @mutable rules));
+    verify(|glob|::add_type_filter(@mutable types, "py", false));
+    verify(|wignore|::filtered_path_allowed(@globs, @types, @rules, ".file.py", "src/.file.py", ".file.py", false, false));
+    verify(!|wignore|::filtered_path_allowed(@globs, @types, @rules, "ignored.py", "src/ignored.py", "ignored.py", false, false));
+    verify(|glob|::add_glob_rule(@mutable globs, "src/*", false, false));
+    verify(|wignore|::filtered_path_allowed(@globs, @types, @rules, "ignored.py", "src/ignored.py", "ignored.py", false, false));
+    verify(!|wignore|::filtered_path_allowed(@globs, @types, @rules, "file.rs", "src/file.rs", "file.rs", false, false));
+    verify(!|wignore|::filtered_path_allowed(@globs, @types, @rules, "ignored", "other/ignored", "ignored", true, false));
+    verify(|wignore|::filtered_path_allowed(@globs, @types, @rules, "ignored", "src/ignored", "ignored", true, false));
+    verify(!|wignore|::filtered_path_allowed(@globs, @types, @rules, "..", "src/..", "..", true, true));
+
+    mutable hidden_rules: |wignore|::IgnoreSet;
+    verify(!|wignore|::has_negated_rules(@hidden_rules));
+    verify(|wignore|::parse_gitignore_buffer("!.github\n!.env\n", 0, @mutable hidden_rules));
+    verify(|wignore|::has_negated_rules(@hidden_rules));
+    verify(!|wignore|::is_ignored_path(@hidden_rules, ".github", ".github", true, false, false));
+    verify(!|wignore|::is_ignored_path(@hidden_rules, ".env", ".env", false, false, false));
+    verify(|wignore|::is_ignored_path(@hidden_rules, ".secret", ".secret", false, false, false));
+    verify(|wignore|::is_ignored_path(@hidden_rules, ".git", ".git", true, false, false));
+    // With --no-ignore, negated ignore rules do not un-hide hidden entries.
+    verify(|wignore|::is_ignored_path(@hidden_rules, ".github", ".github", true, false, true));
+}
+
+machine test_sort()
+    terminates?
+    crashes? Trap
+{
+    let paths: @[u8] = "a0a\\za/z0aa/b";
+    mutable spans: [|types|::MatchSpan; 5];
+    spans[0] = |types|::MatchSpan { start: 0, end: 2 };
+    spans[1] = |types|::MatchSpan { start: 2, end: 5 };
+    spans[2] = |types|::MatchSpan { start: 5, end: 9 };
+    spans[3] = |types|::MatchSpan { start: 9, end: 10 };
+    spans[4] = |types|::MatchSpan { start: 10, end: 13 };
+    |walker|::sort_paths(paths, @mutable spans[0..0]);
+    |walker|::sort_paths(paths, @mutable spans[0..1]);
+    |walker|::sort_paths(paths, @mutable spans[..]);
+    verify(spans[0].start == 9 && spans[1].start == 10 && spans[2].start == 2);
+    verify(spans[3].start == 5 && spans[4].start == 0);
+}
+
+machine test_ancestors()
+    crashes? Trap
+{
+    mutable state: |walker|::WalkState;
+    let root: |walker|::DirectoryIdentity = |walker|::DirectoryIdentity { volume: 3, identifier_low: 2, identifier_high: 1 };
+    let child: |walker|::DirectoryIdentity = |walker|::DirectoryIdentity { volume: 3, identifier_low: 2, identifier_high: 4 };
+    verify(|walker|::record_directory(@mutable state, 0, root));
+    verify(|walker|::record_directory(@mutable state, 1, child));
+    verify(!|walker|::record_directory(@mutable state, 2, root));
+    verify(!|walker|::record_directory(@mutable state, 2, child));
+    verify(|walker|::record_directory(@mutable state, 1, child));
+    verify(!|walker|::record_directory(@mutable state, 64, root));
+}
+
+machine test_dispatch()
+    crashes? Trap
+{
+    let head: |types|::MatchSpan = |wpaths|::partition_work(10, 0, 3);
+    let middle: |types|::MatchSpan = |wpaths|::partition_work(10, 1, 3);
+    let tail: |types|::MatchSpan = |wpaths|::partition_work(10, 2, 3);
+    let idle: |types|::MatchSpan = |wpaths|::partition_work(2, 3, 4);
+    let invalid: |types|::MatchSpan = |wpaths|::partition_work(10, 0, 0);
+    verify(head.start == 0 && head.end == 4);
+    verify(middle.start == 4 && middle.end == 7);
+    verify(tail.start == 7 && tail.end == 10);
+    verify(idle.start == 2 && idle.end == 2 && invalid.start == invalid.end);
+    verify(
+        match |wpaths|::choose_read_mode(0, 0) {
+            |wpaths|::FileReadMode::Skipped -> true,
+            _ -> false
+        }
+    );
+    verify(
+        match |wpaths|::choose_read_mode(9, 10) {
+            |wpaths|::FileReadMode::ReadBuffer -> true,
+            _ -> false
+        }
+    );
+    verify(
+        match |wpaths|::choose_read_mode(10, 10) {
+            |wpaths|::FileReadMode::MemoryMap -> true,
+            _ -> false
+        }
+    );
+    verify(
+        match |wpaths|::choose_read_mode(0x8000_0000_0000_0000u64, 10) {
+            |wpaths|::FileReadMode::TooLarge -> true,
+            _ -> false
+        }
+    );
+}
+
+machine test_gitdir_and_path_resolution()
+    terminates?
+    crashes? Trap
+{
+    mutable parsed: [u8; 256];
+    let abs_len: u64 = |wignore|::parse_gitdir_line("gitdir: /repo/.git/worktrees/z3\n", @mutable parsed[..]);
+    verify(abs_len <= 256 && |slices|::bytes_equal(@parsed[0..abs_len], "/repo/.git/worktrees/z3"));
+    let rel_len: u64 = |wignore|::parse_gitdir_line("gitdir:   ../.git/worktrees/z3   \r\n", @mutable parsed[..]);
+    verify(rel_len <= 256 && |slices|::bytes_equal(@parsed[0..rel_len], "../.git/worktrees/z3"));
+    let win_len: u64 = |wignore|::parse_gitdir_line("gitdir: C:/repo/.git/worktrees/z3\r\nextra\n", @mutable parsed[..]);
+    verify(win_len <= 256 && |slices|::bytes_equal(@parsed[0..win_len], "C:/repo/.git/worktrees/z3"));
+    verify(|wignore|::parse_gitdir_line("notgitdir: /repo/.git\n", @mutable parsed[..]) == 0);
+    verify(|wignore|::parse_gitdir_line("gitdir:   \r\n", @mutable parsed[..]) == 0);
+
+    let common_len: u64 = |wignore|::parse_single_path_line("  ../..  \r\n", @mutable parsed[..]);
+    verify(common_len <= 256 && |slices|::bytes_equal(@parsed[0..common_len], "../.."));
+    verify(|wignore|::parse_single_path_line("   \r\n", @mutable parsed[..]) == 0);
+
+    mutable resolved: [u8; 256];
+    let posix_rel: u64 = |wignore|::resolve_relative_path("/a/b/wt", "../.git/worktrees/z3", @mutable resolved[..]);
+    verify(posix_rel <= 256 && |slices|::bytes_equal(@resolved[0..posix_rel], "/a/b/.git/worktrees/z3"));
+    let posix_abs: u64 = |wignore|::resolve_relative_path("/a/b", "/x/y", @mutable resolved[..]);
+    verify(posix_abs <= 256 && |slices|::bytes_equal(@resolved[0..posix_abs], "/x/y"));
+    let win_ext: u64 = |wignore|::resolve_relative_path("\\\\?\\C:\\repo\\.worktrees\\z3", "../../.git/worktrees/z3", @mutable resolved[..]);
+    verify(win_ext <= 256 && |slices|::bytes_equal(@resolved[0..win_ext], "\\\\?\\C:\\repo\\.git\\worktrees\\z3"));
+    let win_ext_slash: u64 = |wignore|::resolve_relative_path("\\\\?\\C:\\repo\\.worktrees\\z3\\", "../.git", @mutable resolved[..]);
+    verify(win_ext_slash <= 256 && |slices|::bytes_equal(@resolved[0..win_ext_slash], "\\\\?\\C:\\repo\\.worktrees\\.git"));
+    let win_drive: u64 = |wignore|::resolve_relative_path("C:/repo/.git/worktrees/z3", "../..", @mutable resolved[..]);
+    verify(win_drive <= 256 && |slices|::bytes_equal(@resolved[0..win_drive], "C:/repo/.git"));
+    let exclude_join: u64 = |wignore|::resolve_relative_path("\\\\?\\C:\\repo\\.git", "info/exclude", @mutable resolved[..]);
+    verify(exclude_join <= 256 && |slices|::bytes_equal(@resolved[0..exclude_join], "\\\\?\\C:\\repo\\.git\\info\\exclude"));
+    let clamped: u64 = |wignore|::resolve_relative_path("/a", "../../../b", @mutable resolved[..]);
+    verify(clamped <= 256 && |slices|::bytes_equal(@resolved[0..clamped], "/b"));
+}
+
+machine test_gitconfig_parser()
+    terminates?
+    crashes? Trap
+{
+    mutable parsed: [u8; 256];
+    let simple_cfg: @[u8] = "[user]\n\tname = Alice\n\texcludesfile = /wrong/section\n[core]\n\tautocrlf = input\n\texcludesFile = ~/.gitignore_global\n[alias]\n\tst = status\n";
+    let simple_len: u64 = |wignore|::parse_gitconfig_excludesfile(simple_cfg, @mutable parsed[..]);
+    verify(simple_len <= 256 && |slices|::bytes_equal(@parsed[0..simple_len], "~/.gitignore_global"));
+
+    let quoted_cfg: @[u8] = "[CORE]\r\n  excludesfile = \"~/My Config/git ignore\" # trailing comment\r\n";
+    let quoted_len: u64 = |wignore|::parse_gitconfig_excludesfile(quoted_cfg, @mutable parsed[..]);
+    verify(quoted_len <= 256 && |slices|::bytes_equal(@parsed[0..quoted_len], "~/My Config/git ignore"));
+
+    let escaped_cfg: @[u8] = "[core]\n    excludesfile = \"C:\\\\Users\\\\Me\\\\.gitignore\"\n";
+    let escaped_len: u64 = |wignore|::parse_gitconfig_excludesfile(escaped_cfg, @mutable parsed[..]);
+    verify(escaped_len <= 256 && |slices|::bytes_equal(@parsed[0..escaped_len], "C:\\Users\\Me\\.gitignore"));
+
+    let comment_cfg: @[u8] = "[core]\n\texcludesfile = /etc/git/ignore   ; system global\n";
+    let comment_len: u64 = |wignore|::parse_gitconfig_excludesfile(comment_cfg, @mutable parsed[..]);
+    verify(comment_len <= 256 && |slices|::bytes_equal(@parsed[0..comment_len], "/etc/git/ignore"));
+
+    let override_cfg: @[u8] = "[core]\n\texcludesfile = ~/.first\n[core \"sub\"]\n\texcludesfile = ~/.ignored\n[core]\n\texcludesfile = ~/.second\n";
+    let override_len: u64 = |wignore|::parse_gitconfig_excludesfile(override_cfg, @mutable parsed[..]);
+    verify(override_len <= 256 && |slices|::bytes_equal(@parsed[0..override_len], "~/.second"));
+
+    let cleared_cfg: @[u8] = "[core]\n\texcludesfile = ~/.first\n\texcludesfile =\n";
+    verify(|wignore|::parse_gitconfig_excludesfile(cleared_cfg, @mutable parsed[..]) == 0);
+
+    let sub_only_cfg: @[u8] = "[core \"other\"]\n\texcludesfile = ~/.wrong\n";
+    verify(|wignore|::parse_gitconfig_excludesfile(sub_only_cfg, @mutable parsed[..]) == 0);
+
+    mutable expanded: [u8; 256];
+    let posix_exp: u64 = |wignore|::expand_tilde("~/.gitignore_global", "/home/user", @mutable expanded[..]);
+    verify(posix_exp <= 256 && |slices|::bytes_equal(@expanded[0..posix_exp], "/home/user/.gitignore_global"));
+    let win_exp: u64 = |wignore|::expand_tilde("~/.config/git/ignore", "C:\\Users\\Alice", @mutable expanded[..]);
+    verify(win_exp <= 256 && |slices|::bytes_equal(@expanded[0..win_exp], "C:\\Users\\Alice\\.config\\git\\ignore"));
+    let abs_exp: u64 = |wignore|::expand_tilde("/abs/ignore", "/home/user", @mutable expanded[..]);
+    verify(abs_exp <= 256 && |slices|::bytes_equal(@expanded[0..abs_exp], "/abs/ignore"));
+    let other_tilde: u64 = |wignore|::expand_tilde("~other/ignore", "/home/user", @mutable expanded[..]);
+    verify(other_tilde <= 256 && |slices|::bytes_equal(@expanded[0..other_tilde], "~other/ignore"));
+    verify(|wignore|::expand_tilde("~/.gitignore", "", @mutable expanded[..]) == 0);
+}
+
+machine test_precedence_and_edge_cases()
+    terminates?
+    crashes? Trap
+{
+    // Precedence order: global -> .git/info/exclude -> .gitignore.
+    mutable rules: |wignore|::IgnoreSet;
+    |wignore|::truncate_to(@mutable rules, 0);
+    verify(|wignore|::parse_gitignore_buffer("*.bak\n*.global\n*.tmp\n", 0, @mutable rules));
+    verify(|wignore|::parse_gitignore_buffer("*.secret\n!keep.global\n*.tmp\n", 0, @mutable rules));
+    verify(|wignore|::parse_gitignore_buffer("!keep.tmp\n", 0, @mutable rules));
+    verify(|wignore|::is_ignored_by_rules(@rules, "old.bak", "old.bak", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "sub/a.global", "a.global", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "sub/keep.global", "keep.global", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "a.secret", "a.secret", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "drop.tmp", "drop.tmp", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "keep.tmp", "keep.tmp", false));
+
+    // Inherited .git/info/exclude overridden by .gitignore at the same repo root.
+    |wignore|::truncate_to(@mutable rules, 0);
+    verify(|slices|::copy_bytes_range("lib/src/", @mutable rules.ancestor_prefix[..], 0, 4088, 8));
+    verify(|wignore|::parse_rule_buffer("/lib/src/exclude_me.txt\n*.secret\n", 0, @mutable rules, 8));
+    verify(|wignore|::parse_rule_buffer("!/lib/src/exclude_me.txt\n", 0, @mutable rules, 8));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "exclude_me.txt", "exclude_me.txt", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "nested/x.secret", "x.secret", false));
+
+    // Escaped trailing spaces, unescaped trailing spaces, negated !, anchored /foo, dir/, \#, \!.
+    |wignore|::truncate_to(@mutable rules, 0);
+    verify(|wignore|::parse_gitignore_buffer("foo\\ \r\nbar\\   \r\nbaz   \r\n!keep\\ \r\n*.sp\\ \r\n!saved.sp\\ \r\n", 0, @mutable rules));
+    verify(|wignore|::is_ignored_by_rules(@rules, "foo ", "foo ", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "sub/foo ", "foo ", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "foo", "foo", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "bar ", "bar ", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "bar   ", "bar   ", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "bar", "bar", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "baz", "baz", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "baz   ", "baz   ", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "drop.sp ", "drop.sp ", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "saved.sp ", "saved.sp ", false));
+
+    // Negated dir_only (!build/), anchored vs unanchored, escaped \# and \!, and !! literal negation.
+    |wignore|::truncate_to(@mutable rules, 0);
+    verify(|wignore|::parse_gitignore_buffer(
+        "build/\n!build/\nitem\n!item/\n/rootonly\n!/rootonly\n/rootdir/\n!/rootdir/\n\\#hash\n\\!bang\n!!bang\n",
+        0,
+        @mutable rules
+    ));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "build", "build", true));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "sub/build", "build", true));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "item", "item", true));
+    verify(|wignore|::is_ignored_by_rules(@rules, "item", "item", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "rootonly", "rootonly", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "sub/rootonly", "rootonly", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "rootdir", "rootdir", true));
+    verify(|wignore|::is_ignored_by_rules(@rules, "#hash", "#hash", false));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "!bang", "!bang", false));
+
+    // Anchored negation only un-ignores at root, not nested subdirectories.
+    |wignore|::truncate_to(@mutable rules, 0);
+    verify(|wignore|::parse_gitignore_buffer("target\n!/target\n/anchored_dir/\n", 0, @mutable rules));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "target", "target", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "sub/target", "target", false));
+    verify(|wignore|::is_ignored_by_rules(@rules, "anchored_dir", "anchored_dir", true));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "sub/anchored_dir", "anchored_dir", true));
+    verify(!|wignore|::is_ignored_by_rules(@rules, "anchored_dir", "anchored_dir", false));
+
+    // UTF-8 BOM at the beginning of a gitignore buffer is stripped cleanly.
+    |wignore|::truncate_to(@mutable rules, 0);
+    mutable bom_buffer: [u8; 9];
+    bom_buffer[0] = 239;
+    bom_buffer[1] = 187;
+    bom_buffer[2] = 191;
+    bom_buffer[3] = 42;
+    bom_buffer[4] = 46;
+    bom_buffer[5] = 98;
+    bom_buffer[6] = 111;
+    bom_buffer[7] = 109;
+    bom_buffer[8] = 10;
+    verify(|wignore|::parse_gitignore_buffer(@bom_buffer[..], 0, @mutable rules));
+    verify(|wignore|::is_ignored_by_rules(@rules, "a.bom", "a.bom", false));
+}
+
+public machine test_walker()
+    terminates?
+    crashes? Trap
+{
+    test_paths();
+    test_globs();
+    test_rules();
+    test_inherited_rules();
+    test_gitdir_and_path_resolution();
+    test_gitconfig_parser();
+    test_precedence_and_edge_cases();
+    test_discovery();
+    test_filters();
+    test_sort();
+    test_ancestors();
+    test_dispatch();
+}

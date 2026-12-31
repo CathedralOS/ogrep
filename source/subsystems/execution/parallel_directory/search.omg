@@ -1,0 +1,2806 @@
+// Per-file SIMD/scalar buffer search, UTF-16 BOM transcoding via
+// `CathedralOS/Strings`, line/context formatting, and `WorkerSimdMode`
+// implementations for `parallel_directory/`.
+
+use source/application/output.omg;
+use source/foundation/types.omg;
+use source/subsystems/execution/parallel_directory/queues.omg as pdqueues;
+use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
+use source/subsystems/execution/scan_dispatcher.omg;
+use source/subsystems/matching/encoding.omg;
+use source/subsystems/matching/kernels/motif_filter.omg as motif;
+use source/subsystems/matching/kernels/types.omg as ktypes;
+use source/subsystems/matching/literal.omg;
+use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/teddy/teddy.omg;
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use source/subsystems/matching/unicode.omg;
+use source/subsystems/traversal/walker/paths.omg as wpaths;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x32.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {omega}/language/core/numeric/integer.omg;
+use {strings}/encodings/domains.omg as strings_domains;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use source/subsystems/platform/fast_io.omg;
+use {system}/virtual_memory/pages.omg;
+
+public machine begin_record(
+    shared: @|pdtypes|::ParallelShared,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    length: u64
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let locked: bool8 = match length > 3072u64 {
+        true -> {
+            |pdqueues|::acquire_stdout_lock(shared);
+            true
+        },
+        false -> {
+            |pdqueues|::maybe_flush_stdout(shared, writer, out_buf);
+            false
+        }
+    };
+    locked
+}
+
+public machine end_record(
+    shared: @|pdtypes|::ParallelShared,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    locked: bool8
+)
+    reaches |proc_auth|::StandardOutput
+{
+    match locked {
+        true -> {
+            _ = |output|::flush_buffer(@mutable writer.buffer_pos, out_buf);
+            |pdqueues|::release_stdout_lock(shared);
+        },
+        false -> {}
+    };
+}
+
+public machine find_line_hit(
+    content: @[u8],
+    line_start: u64,
+    line_end: u64,
+    search_start: u64,
+    shared: @|pdtypes|::ParallelShared,
+    scratch: @mutable |rtypes|::RegexScratch,
+    dfa_ok: bool8
+) -> |pdtypes|::LineHit
+    terminates?
+    reaches none
+{
+    let found_hit: |pdtypes|::LineHit = match line_start <= line_end && line_end <= content.length && search_start <= line_end {
+        false -> |pdtypes|::LineHit { matched: false, match_start: 0u64, match_end: 0u64 },
+        true -> {
+            let line_slice: @[u8] = @content[line_start..line_end];
+            let relative_start: u64 = search_start -| line_start;
+            match {
+                shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL && shared.config.literal_pattern -> {
+                    let pattern_length: u64 = |pdtypes|::min_u64(shared.literal_len, 256u64);
+                    let pattern: @[u8] = @shared.literal_bytes[0u64..pattern_length];
+                    find_literal_loop(content, line_start, line_end, line_start +| relative_start, shared, pattern)
+                },
+                shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE && !shared.config.whole_word && !shared.config.whole_line -> {
+                    let hit: |ttypes|::TeddyHit = |teddy|::find_teddy(@content[0u64..line_end], line_start +| relative_start, @shared.teddy_searcher);
+                    match hit.found && hit.offset >= line_start && hit.offset +| hit.match_len <= line_end {
+                        true -> |pdtypes|::LineHit {
+                                matched: true,
+                                match_start: hit.offset,
+                                match_end: hit.offset +| hit.match_len
+                            },
+                        false -> |pdtypes|::LineHit { matched: false, match_start: 0u64, match_end: 0u64 }
+                    }
+                },
+                _ -> {
+                    let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                    match !need_span && relative_start == 0u64 {
+                        true -> {
+                            match |regex|::is_match_line_prepared(@shared.program, scratch, line_slice, dfa_ok) {
+                                true -> |pdtypes|::LineHit {
+                                        matched: true,
+                                        match_start: line_start,
+                                        match_end: line_start
+                                    },
+                                false -> |pdtypes|::LineHit { matched: false, match_start: 0u64, match_end: 0u64 }
+                            }
+                        },
+                        false -> {
+                            match |regex|::find_in_line(@shared.program, scratch, line_slice, relative_start) {
+                                |types|::FindSpanResult::NotFound -> |pdtypes|::LineHit { matched: false, match_start: 0u64, match_end: 0u64 },
+                                |types|::FindSpanResult::Found { start, end } ->
+                                    |pdtypes|::LineHit {
+                                        matched: true,
+                                        match_start: line_start +| start,
+                                        match_end: line_start +| end
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    found_hit
+
+    machine find_literal_loop(
+        content: @[u8],
+        line_start: u64,
+        line_end: u64,
+        cursor: u64,
+        shared: @|pdtypes|::ParallelShared,
+        pattern: @[u8]
+    ) -> |pdtypes|::LineHit
+        terminates?
+        reaches none
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = cursor;
+        mutable result_hit: |pdtypes|::LineHit = |pdtypes|::LineHit { matched: false, match_start: 0u64, match_end: 0u64 };
+        match cursor > line_end || line_end > content.length {
+            true -> {},
+            false -> {
+                match |literal|::find_literal_precomputed_ref(@content[0u64..line_end], pattern, cursor, @shared.literal_searcher) {
+                    |types|::FindOffsetResult::NotFound -> {},
+                    |types|::FindOffsetResult::Found { offset } -> {
+                        let match_end: u64 = offset +| pattern.length;
+                        let trimmed: @[u8] = match line_start <= line_end {
+                            true -> |pdtypes|::strip_trailing_cr(@content[line_start..line_end], shared.config.null_delimited),
+                            false -> @content[0u64..0u64]
+                        };
+                        let word_ok: bool8 = !shared.config.whole_word || (offset >= line_start && |pdtypes|::check_word_boundary_mode(
+                            trimmed,
+                            offset -| line_start,
+                            match_end -| line_start,
+                            shared.config.unicode
+                        ));
+                        let line_ok: bool8 = !shared.config.whole_line || (offset == line_start && match_end == line_end);
+                        match word_ok && line_ok && match_end <= line_end {
+                            true -> {
+                                result_hit = |pdtypes|::LineHit { matched: true, match_start: offset, match_end: match_end };
+                            },
+                            false -> {
+                                let next_pos: u64 = offset +| 1u64;
+                                match next_pos <= line_end && next_pos > cursor {
+                                    true -> {
+                                        next_cursor = next_pos;
+                                        should_continue = true;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> find_literal_loop(content, line_start, line_end, next_cursor, shared, pattern),
+            false -> result_hit
+        }
+    }
+}
+
+public machine emit_only_matching(
+    content: @[u8],
+    path: @[u8],
+    line_num: u64,
+    line_start: u64,
+    line_end: u64,
+    shared: @|pdtypes|::ParallelShared,
+    scratch: @mutable |rtypes|::RegexScratch,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    first: |pdtypes|::LineHit
+)
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    step(content, path, line_num, line_start, line_end, shared, scratch, writer, out_buf, content.length +| 1u64, first)
+
+    machine step(
+        content: @[u8],
+        path: @[u8],
+        line_num: u64,
+        line_start: u64,
+        line_end: u64,
+        shared: @|pdtypes|::ParallelShared,
+        scratch: @mutable |rtypes|::RegexScratch,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        previous_end: u64,
+        current: |pdtypes|::LineHit
+    )
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_previous_end: u64 = previous_end;
+        mutable next_hit: |pdtypes|::LineHit = current;
+        match !current.matched || current.match_start > current.match_end || current.match_end > line_end || line_end > content.length {
+            true -> {},
+            false -> {
+                match |types|::report_occurrence(current.match_start, current.match_end, previous_end, content.length) {
+                    false -> {},
+                    true -> {
+                        let locked: bool8 = begin_record(shared, writer, out_buf, current.match_end - current.match_start);
+                        _ = |output|::format_only_matching(writer, out_buf, path, line_num, @content[current.match_start..current.match_end]);
+                        end_record(shared, writer, out_buf, locked);
+                    }
+                };
+                let next_pos: u64 = match current.match_end > current.match_start {
+                    true -> current.match_end,
+                    false -> current.match_end +| 1u64
+                };
+                match next_pos <= line_end {
+                    false -> {},
+                    true -> {
+                        next_previous_end = current.match_end;
+                        next_hit = find_line_hit(content, line_start, line_end, next_pos, shared, scratch, false);
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> step(content, path, line_num, line_start, line_end, shared, scratch, writer, out_buf, next_previous_end, next_hit),
+            false -> {}
+        }
+    }
+}
+
+public machine count_line_hits(
+    content: @[u8],
+    line_start: u64,
+    line_end: u64,
+    shared: @|pdtypes|::ParallelShared,
+    scratch: @mutable |rtypes|::RegexScratch,
+    first: |pdtypes|::LineHit
+) -> u64
+    terminates?
+    reaches none
+{
+    step(content, line_start, line_end, shared, scratch, content.length +| 1u64, first, 0u64)
+
+    machine step(
+        content: @[u8],
+        line_start: u64,
+        line_end: u64,
+        shared: @|pdtypes|::ParallelShared,
+        scratch: @mutable |rtypes|::RegexScratch,
+        previous_end: u64,
+        current: |pdtypes|::LineHit,
+        total: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_previous_end: u64 = previous_end;
+        mutable next_hit: |pdtypes|::LineHit = current;
+        mutable result_total: u64 = total;
+        match !current.matched || current.match_start > current.match_end || current.match_end > line_end || line_end > content.length {
+            true -> {},
+            false -> {
+                let next_total: u64 = match |types|::report_occurrence(current.match_start, current.match_end, previous_end, content.length) {
+                    true -> total +| 1u64,
+                    false -> total
+                };
+                result_total = next_total;
+                let next_pos: u64 = match current.match_end > current.match_start {
+                    true -> current.match_end,
+                    false -> current.match_end +| 1u64
+                };
+                match next_pos <= line_end {
+                    false -> {},
+                    true -> {
+                        next_previous_end = current.match_end;
+                        next_hit = find_line_hit(content, line_start, line_end, next_pos, shared, scratch, false);
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> step(content, line_start, line_end, shared, scratch, next_previous_end, next_hit, result_total),
+            false -> result_total
+        }
+    }
+}
+
+public machine emit_match(
+    content: @[u8],
+    path: @[u8],
+    line_num: u64,
+    line_start: u64,
+    line_end: u64,
+    match_start: u64,
+    match_end: u64,
+    shared: @|pdtypes|::ParallelShared,
+    scratch: @mutable |rtypes|::RegexScratch,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pdtypes|::FileState
+)
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    state.matched_any = true;
+    state.lines_matched = state.lines_matched +| 1u64;
+    match shared.config.output_mode {
+        |types|::OutputMode::CountLines -> {},
+        |types|::OutputMode::CountMatches -> {
+            let count: u64 = match shared.config.invert_match {
+                true -> 1u64,
+                false ->
+                    count_line_hits(
+                        content,
+                        line_start,
+                        line_end,
+                        shared,
+                        scratch,
+                        |pdtypes|::LineHit {
+                            matched: true,
+                            match_start: match_start,
+                            match_end: match_end
+                        }
+                    )
+            };
+            state.matches_found = state.matches_found +| count;
+        },
+        |types|::OutputMode::ListMatchingFiles -> {},
+        |types|::OutputMode::ListNonMatchingFiles -> {},
+        |types|::OutputMode::OnlyMatches -> {
+            match !shared.config.invert_match && !shared.config.quiet {
+                true -> {
+                    emit_only_matching(
+                        content,
+                        path,
+                        line_num,
+                        line_start,
+                        line_end,
+                        shared,
+                        scratch,
+                        writer,
+                        out_buf,
+                        |pdtypes|::LineHit {
+                            matched: true,
+                            match_start: match_start,
+                            match_end: match_end
+                        }
+                    );
+                },
+                false -> {}
+            };
+        },
+        |types|::OutputMode::Lines -> {
+            match !shared.config.quiet && line_start <= line_end && line_end <= content.length {
+                true -> {
+                    let highlight: |types|::MatchSpan = match !shared.config.invert_match && match_start >= line_start && match_end >= match_start
+                            && match_end <= line_end {
+                        true -> |types|::MatchSpan { start: match_start - line_start, end: match_end - line_start },
+                        false -> |types|::MatchSpan { start: 0u64, end: 0u64 }
+                    };
+                    let locked: bool8 = begin_record(shared, writer, out_buf, line_end - line_start);
+                    _ = |output|::format_match_line(writer, out_buf, path, line_num, @content[line_start..line_end], highlight);
+                    end_record(shared, writer, out_buf, locked);
+                    state.last_printed_line = line_num;
+                    state.printed_any = true;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+public machine finalize_file(
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @|pdtypes|::FileState,
+    local: @mutable |pdtypes|::WorkerLocal
+)
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    // The exit status follows the selection of files in --files-without-match.
+    match state.matched_any != (shared.config.output_mode in |types|::OutputMode::ListNonMatchingFiles) {
+        true -> {
+            local.local_match = true;
+            match shared.config.quiet {
+                true -> {
+                    local.local_stop = true;
+                    shared.stop_early.store(1u64, Publish);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    match shared.config.quiet {
+        true -> {},
+        false -> {
+            match shared.config.output_mode {
+                |types|::OutputMode::CountLines -> {
+                    match state.lines_matched > 0u64 {
+                        true -> {
+                            |pdqueues|::maybe_flush_stdout(shared, writer, out_buf);
+                            _ = |output|::format_count_line(writer, out_buf, path, state.lines_matched);
+                        },
+                        false -> {}
+                    };
+                },
+                |types|::OutputMode::CountMatches -> {
+                    match state.matches_found > 0u64 {
+                        true -> {
+                            |pdqueues|::maybe_flush_stdout(shared, writer, out_buf);
+                            _ = |output|::format_count_line(writer, out_buf, path, state.matches_found);
+                        },
+                        false -> {}
+                    };
+                },
+                |types|::OutputMode::ListMatchingFiles -> {
+                    match state.matched_any {
+                        true -> {
+                            |pdqueues|::maybe_flush_stdout(shared, writer, out_buf);
+                            _ = |output|::format_filename_line(writer, out_buf, path);
+                        },
+                        false -> {}
+                    };
+                },
+                |types|::OutputMode::ListNonMatchingFiles -> {
+                    match !state.matched_any {
+                        true -> {
+                            |pdqueues|::maybe_flush_stdout(shared, writer, out_buf);
+                            _ = |output|::format_filename_line(writer, out_buf, path);
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> {}
+            };
+        }
+    };
+}
+
+public trait WorkerSimdMode {
+    machine scan_prefiltered_impl(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        has_known_first: bool8,
+        known_first: u64,
+        binary_checked: bool8,
+        first_line: u64,
+        state: @mutable |pdtypes|::FileState
+    )
+        terminates?
+        reaches |proc_auth|::StandardOutput;
+
+    machine find_first_teddy(
+        content: @[u8],
+        searcher: @|ttypes|::TeddySearcher
+    ) -> |ttypes|::TeddyHit
+        terminates?
+        reaches none;
+
+    machine find_first_literal(
+        content: @[u8],
+        needle: @[u8],
+        searcher: @|ktypes|::LiteralSearcher
+    ) -> |types|::FindOffsetResult
+        terminates?
+        reaches none;
+}
+
+WorkerSimdAvx2 satisfies WorkerSimdMode {
+    machine scan_prefiltered_impl(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        has_known_first: bool8,
+        known_first: u64,
+        binary_checked: bool8,
+        first_line: u64,
+        state: @mutable |pdtypes|::FileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        scan_prefiltered_avx2(content, path, shared, local, writer, out_buf, has_known_first, known_first, binary_checked, first_line, state);
+    }
+
+    machine find_first_teddy(
+        content: @[u8],
+        searcher: @|ttypes|::TeddySearcher
+    ) -> |ttypes|::TeddyHit
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        |teddy|::find_teddy_avx2(content, 0u64, searcher)
+    }
+
+    machine find_first_literal(
+        content: @[u8],
+        needle: @[u8],
+        searcher: @|ktypes|::LiteralSearcher
+    ) -> |types|::FindOffsetResult
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        |literal|::find_literal_precomputed_avx2(content, needle, 0u64, searcher)
+    }
+}
+
+WorkerSimdScalar satisfies WorkerSimdMode {
+    machine scan_prefiltered_impl(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        has_known_first: bool8,
+        known_first: u64,
+        binary_checked: bool8,
+        first_line: u64,
+        state: @mutable |pdtypes|::FileState
+    )
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        scan_prefiltered_scalar(content, path, shared, local, writer, out_buf, has_known_first, known_first, binary_checked, first_line, state);
+    }
+
+    machine find_first_teddy(
+        content: @[u8],
+        searcher: @|ttypes|::TeddySearcher
+    ) -> |ttypes|::TeddyHit
+        terminates?
+        reaches none
+    {
+        |teddy|::find_teddy_scalar(content, 0u64, searcher)
+    }
+
+    machine find_first_literal(
+        content: @[u8],
+        needle: @[u8],
+        searcher: @|ktypes|::LiteralSearcher
+    ) -> |types|::FindOffsetResult
+        terminates?
+        reaches none
+    {
+        |literal|::find_literal_precomputed_ref(content, needle, 0u64, searcher)
+    }
+}
+
+public machine search_buffer_prefiltered<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    has_known_first: bool8,
+    known_first: u64
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    mutable state: |pdtypes|::FileState = |pdtypes|::FileState {
+        lines_matched: 0u64,
+        matches_found: 0u64,
+        last_printed_line: 0u64,
+        printed_any: false,
+        matched_any: false
+    };
+    Simd::scan_prefiltered_impl(content, path, shared, local, writer, out_buf, has_known_first, known_first, false, 1u64, @mutable state);
+    finalize_file(path, shared, writer, out_buf, @state, local);
+}
+
+public machine is_binary_avx2(
+    content: @[u8],
+    config: @|types|::SearchConfig
+) -> bool8
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let binary_found: bool8 = match config.binary_as_text || config.binary_detect || config.null_delimited {
+        true -> false,
+        false -> {
+            let check_len: u64 = |pdtypes|::min_u64(content.length, |pdtypes|::BINARY_CHECK_BYTES);
+            |literal|::contains_nul_byte_avx2(@content[0u64..check_len])
+        }
+    };
+    binary_found
+}
+
+// Streaming readers pass complete records, carrying line and match counts
+// across buffers. Only the first bytes of the file participate in detection.
+public machine scan_prefiltered_avx2(
+    content: @[u8],
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    has_known_first: bool8,
+    known_first: u64,
+    binary_checked: bool8,
+    first_line: u64,
+    state: @mutable |pdtypes|::FileState
+)
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let delim: u8 = shared.delim;
+    let is_teddy: bool8 = shared.is_teddy;
+    let needle_len: u64 = |pdtypes|::min_u64(shared.literal_len, 256u64);
+    let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
+    let simple_lit: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL && !shared.config.whole_word && !shared.config.whole_line;
+    let range_exact_line: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_PREFILTERED && !shared.config.whole_word && !shared.config.whole_line
+        && |scan_dispatcher|::is_exact_line_prefilter(@shared.program, shared.literal_searcher.scan_kind, shared.config.multiline, shared.config.null_delimited);
+    let exact_line_lit: bool8 = simple_lit || range_exact_line;
+    let quick_ok: bool8 = local.quick_ok;
+    let prefix_step: u64 = local.prefix_step;
+    let need_span: bool8 = shared.need_span;
+    let delimiter_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(delim);
+    match is_teddy {
+        true -> {
+            let teddy_pure: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE && !shared.config.whole_word && !shared.config.whole_line;
+            let start_probe: u64 = match has_known_first {
+                true -> known_first,
+                false -> 0u64
+            };
+            match teddy_pure {
+                true ->
+                    match shared.config.output_mode {
+                        |types|::OutputMode::CountLines -> {
+                            let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, start_probe, @shared.teddy_searcher);
+                            match hit.found {
+                                false -> {},
+                                true ->
+                                    match !binary_checked && is_binary_avx2(content, @shared.config) {
+                                        true -> {},
+                                        false -> {
+                                            state.matched_any = true;
+                                            state.lines_matched = count_teddy_lines_avx2(
+                                                content,
+                                                delim,
+                                                @delimiter_vec,
+                                                @shared.teddy_searcher,
+                                                hit,
+                                                shared.config.has_max_matches,
+                                                shared.config.max_matches,
+                                                state.lines_matched
+                                            );
+                                        }
+                                    }
+                            };
+                        },
+                        |types|::OutputMode::CountMatches -> {
+                            let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, start_probe, @shared.teddy_searcher);
+                            match hit.found {
+                                false -> {},
+                                true ->
+                                    match !binary_checked && is_binary_avx2(content, @shared.config) {
+                                        true -> {},
+                                        false -> {
+                                            state.matched_any = true;
+                                            state.matches_found = count_teddy_matches_avx2(content, @shared.teddy_searcher, hit, state.matches_found);
+                                        }
+                                    }
+                            };
+                        },
+                        |types|::OutputMode::ListMatchingFiles -> {
+                            let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, start_probe, @shared.teddy_searcher);
+                            match hit.found {
+                                false -> {},
+                                true ->
+                                    match !binary_checked && is_binary_avx2(content, @shared.config) {
+                                        true -> {},
+                                        false -> {
+                                            state.matched_any = true;
+                                        }
+                                    }
+                            };
+                        },
+                        _ ->
+                            scan_teddy_hits_avx2(
+                                content,
+                                path,
+                                shared,
+                                @mutable local.scratch,
+                                local.dfa_ok,
+                                true,
+                                delim,
+                                @delimiter_vec,
+                                binary_checked,
+                                0u64,
+                                start_probe,
+                                0u64,
+                                first_line,
+                                writer,
+                                out_buf,
+                                state
+                            )
+                    },
+                false ->
+                    scan_teddy_hits_avx2(
+                        content,
+                        path,
+                        shared,
+                        @mutable local.scratch,
+                        local.dfa_ok,
+                        false,
+                        delim,
+                        @delimiter_vec,
+                        binary_checked,
+                        0u64,
+                        start_probe,
+                        0u64,
+                        first_line,
+                        writer,
+                        out_buf,
+                        state
+                    )
+            };
+        },
+        false ->
+            match exact_line_lit {
+                true -> {
+                    match shared.config.output_mode {
+                        |types|::OutputMode::CountLines -> {
+                            let first_hit: |types|::FindOffsetResult = match has_known_first {
+                                true -> |types|::FindOffsetResult::Found { offset: known_first },
+                                false -> |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher)
+                            };
+                            match first_hit {
+                                |types|::FindOffsetResult::NotFound -> {},
+                                |types|::FindOffsetResult::Found { offset } -> {
+                                    match !binary_checked && is_binary_avx2(content, @shared.config) {
+                                        true -> {},
+                                        false -> {
+                                            state.matched_any = true;
+                                            let advance_len: u64 = match |literal|::is_special_prefilter(shared.literal_searcher.scan_kind) {
+                                                true -> shared.literal_searcher.needle_len,
+                                                false -> needle.length
+                                            };
+                                            state.lines_matched = count_literal_lines_avx2(
+                                                content,
+                                                needle,
+                                                advance_len,
+                                                delim,
+                                                @delimiter_vec,
+                                                @shared.literal_searcher,
+                                                offset,
+                                                shared.config.has_max_matches,
+                                                shared.config.max_matches,
+                                                state.lines_matched
+                                            );
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        |types|::OutputMode::CountMatches ->
+                            match simple_lit {
+                                true -> {
+                                    let first_hit: |types|::FindOffsetResult = match has_known_first {
+                                        true -> |types|::FindOffsetResult::Found { offset: known_first },
+                                        false -> |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher)
+                                    };
+                                    match first_hit {
+                                        |types|::FindOffsetResult::NotFound -> {},
+                                        |types|::FindOffsetResult::Found { offset as _ } -> {
+                                            match !binary_checked && is_binary_avx2(content, @shared.config) {
+                                                true -> {},
+                                                false -> {
+                                                    state.matched_any = true;
+                                                    state.matches_found = |literal|::count_literal_in_buffer(content, needle, shared.case_insensitive);
+                                                }
+                                            };
+                                        }
+                                    };
+                                },
+                                false ->
+                                    scan_hits_avx2(
+                                        content,
+                                        path,
+                                        shared,
+                                        @mutable local.scratch,
+                                        local.dfa_ok,
+                                        quick_ok,
+                                        prefix_step,
+                                        need_span,
+                                        needle,
+                                        delim,
+                                        @delimiter_vec,
+                                        binary_checked,
+                                        0u64,
+                                        0u64,
+                                        0u64,
+                                        first_line,
+                                        has_known_first,
+                                        known_first,
+                                        writer,
+                                        out_buf,
+                                        state
+                                    )
+                            },
+                        |types|::OutputMode::ListMatchingFiles -> {
+                            let first_hit: |types|::FindOffsetResult = match has_known_first {
+                                true -> |types|::FindOffsetResult::Found { offset: known_first },
+                                false -> |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher)
+                            };
+                            match first_hit {
+                                |types|::FindOffsetResult::NotFound -> {},
+                                |types|::FindOffsetResult::Found { offset as _ } -> {
+                                    match !binary_checked && is_binary_avx2(content, @shared.config) {
+                                        true -> {},
+                                        false -> {
+                                            state.matched_any = true;
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        _ -> {
+                            scan_hits_avx2(
+                                content,
+                                path,
+                                shared,
+                                @mutable local.scratch,
+                                local.dfa_ok,
+                                quick_ok,
+                                prefix_step,
+                                need_span,
+                                needle,
+                                delim,
+                                @delimiter_vec,
+                                binary_checked,
+                                0u64,
+                                0u64,
+                                0u64,
+                                first_line,
+                                has_known_first,
+                                known_first,
+                                writer,
+                                out_buf,
+                                state
+                            );
+                        }
+                    };
+                },
+                false -> {
+                    scan_hits_avx2(
+                        content,
+                        path,
+                        shared,
+                        @mutable local.scratch,
+                        local.dfa_ok,
+                        quick_ok,
+                        prefix_step,
+                        need_span,
+                        needle,
+                        delim,
+                        @delimiter_vec,
+                        binary_checked,
+                        0u64,
+                        0u64,
+                        0u64,
+                        first_line,
+                        has_known_first,
+                        known_first,
+                        writer,
+                        out_buf,
+                        state
+                    );
+                }
+            }
+    };
+
+    machine count_literal_lines_avx2(
+        content: @[u8],
+        needle: @[u8],
+        advance_len: u64,
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        searcher: @|ktypes|::LiteralSearcher,
+        hit_offset: u64,
+        has_max: bool8,
+        max_count: u64,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        let next_total: u64 = total +| 1u64;
+        mutable should_continue: bool8 = false;
+        mutable next_hit_offset: u64 = hit_offset;
+        match has_max && next_total >= max_count {
+            true -> {},
+            false -> {
+                let after_hit: u64 = hit_offset +| advance_len;
+                let line_end: u64 = match content.length >= 32u64 && after_hit <= content.length - 32u64 {
+                    true -> {
+                        let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, after_hit);
+                        let equal: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, delimiter_vec);
+                        let bits: u32 = |u8x32|::to_bitmask(@equal);
+                        match bits != 0u32 {
+                            true -> after_hit +% (|integer|::trailing_zeros_u32(bits) as u64),
+                            false -> |literal|::find_line_end_avx2_vec(content, after_hit +% 32u64, delim, delimiter_vec)
+                        }
+                    },
+                    false -> |literal|::find_line_end_avx2_vec(content, after_hit, delim, delimiter_vec)
+                };
+                let next_start: u64 = match line_end < content.length {
+                    true -> line_end + 1u64,
+                    false -> content.length
+                };
+                match next_start >= content.length || next_start <= hit_offset {
+                    true -> {},
+                    false ->
+                        match |literal|::find_literal_precomputed_avx2(content, needle, next_start, searcher) {
+                            |types|::FindOffsetResult::NotFound -> {},
+                            |types|::FindOffsetResult::Found { offset } -> {
+                                next_hit_offset = offset;
+                                should_continue = true;
+                            }
+                        }
+                };
+            }
+        };
+        transition should_continue {
+            true -> count_literal_lines_avx2(content, needle, advance_len, delim, delimiter_vec, searcher, next_hit_offset, has_max, max_count, next_total),
+            false -> next_total
+        }
+    }
+
+    machine scan_hits_avx2(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        scratch: @mutable |rtypes|::RegexScratch,
+        dfa_ok: bool8,
+        quick_ok: bool8,
+        prefix_step: u64,
+        need_span: bool8,
+        needle: @[u8],
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        binary_checked: bool8,
+        line_floor: u64,
+        cursor: u64,
+        line_cursor: u64,
+        line_num: u64,
+        has_first: bool8,
+        first_offset: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches) || (state.matched_any && (shared.config.quiet
+            || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable next_binary_checked: bool8 = binary_checked;
+        mutable next_line_floor: u64 = line_floor;
+        mutable next_cursor: u64 = cursor;
+        mutable next_line_cursor: u64 = line_cursor;
+        mutable next_line_num: u64 = line_num;
+        match stop_early || cursor >= content.length {
+            true -> {},
+            false -> {
+                let hit: |types|::FindOffsetResult = match has_first {
+                    true -> |types|::FindOffsetResult::Found { offset: first_offset },
+                    false -> |literal|::find_literal_precomputed_avx2(content, needle, cursor, @shared.literal_searcher)
+                };
+                match hit {
+                    |types|::FindOffsetResult::NotFound -> {},
+                    |types|::FindOffsetResult::Found { offset } -> {
+                        let quick: u8 = match quick_ok {
+                            true -> |regex|::quick_check_prefix_hit(scratch, content, offset),
+                            false -> |rtypes|::PREFIX_HIT_FALLBACK
+                        };
+                        match quick == |rtypes|::PREFIX_HIT_NO {
+                            true -> {
+                                let next_scan: u64 = offset +| prefix_step;
+                                match next_scan < content.length && next_scan > cursor {
+                                    true -> {
+                                        next_cursor = next_scan;
+                                        should_continue = true;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {
+                                let is_bin: bool8 = match binary_checked {
+                                    true -> false,
+                                    false -> is_binary_avx2(content, @shared.config)
+                                };
+                                match is_bin {
+                                    true -> {},
+                                    false -> {
+                                        match quick == |rtypes|::PREFIX_HIT_YES && !need_span && !shared.show_line_number && (shared.config.quiet
+                                                || (shared.config.output_mode in |types|::OutputMode::CountLines) || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)) {
+                                            true -> {
+                                                state.matched_any = true;
+                                                state.lines_matched = state.lines_matched +| 1u64;
+                                                let done_fast: bool8 = shared.config.quiet || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)
+                                                    || (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches);
+                                                match done_fast {
+                                                    true -> {},
+                                                    false -> {
+                                                        let line_end: u64 = |literal|::find_line_end_avx2_vec(
+                                                            content,
+                                                            offset +| needle.length,
+                                                            delim,
+                                                            delimiter_vec
+                                                        );
+                                                        let next_start: u64 = match line_end < content.length {
+                                                            true -> line_end + 1u64,
+                                                            false -> content.length
+                                                        };
+                                                        match next_start > cursor && next_start < content.length {
+                                                            true -> {
+                                                                next_binary_checked = true;
+                                                                next_line_floor = next_start;
+                                                                next_cursor = next_start;
+                                                                next_line_cursor = next_start;
+                                                                should_continue = true;
+                                                            },
+                                                            false -> {}
+                                                        };
+                                                    }
+                                                };
+                                            },
+                                            false -> {
+                                                let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(
+                                                    content,
+                                                    line_floor,
+                                                    offset,
+                                                    needle.length,
+                                                    delim,
+                                                    delimiter_vec
+                                                );
+                                                let delta: u64 = match shared.show_line_number && span.start > line_cursor {
+                                                    true -> |literal|::count_byte_avx2_vec(content, delim, delimiter_vec, line_cursor, span.start),
+                                                    false -> 0u64
+                                                };
+                                                let cur_line_num: u64 = line_num +| delta;
+                                                let next_start: u64 = match span.end < content.length {
+                                                    true -> span.end + 1u64,
+                                                    false -> content.length
+                                                };
+                                                let verify: |pdtypes|::LineHit = match {
+                                                    quick == |rtypes|::PREFIX_HIT_YES && !need_span ->
+                                                        |pdtypes|::LineHit {
+                                                            matched: true,
+                                                            match_start: span.start,
+                                                            match_end: span.start
+                                                        },
+                                                    shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL -> {
+                                                        let end_offset: u64 = offset +| needle.length;
+                                                        match span.start <= span.end && span.end <= content.length && offset >= span.start && end_offset >= offset
+                                                                && end_offset <= span.end {
+                                                            false -> find_line_hit(content, span.start, span.end, offset +| 1u64, shared, scratch, dfa_ok),
+                                                            true -> {
+                                                                let trimmed_len: u64 = |pdtypes|::strip_trailing_cr(
+                                                                    @content[span.start..span.end],
+                                                                    shared.config.null_delimited
+                                                                ).length;
+                                                                let trimmed_end: u64 = span.start +| trimmed_len;
+                                                                let word_ok: bool8 = !shared.config.whole_word || match trimmed_end <= content.length
+                                                                        && span.start <= trimmed_end && offset -| span.start <= end_offset -| span.start
+                                                                        && end_offset -| span.start <= trimmed_end -| span.start {
+                                                                    true ->
+                                                                        |pdtypes|::check_word_boundary_mode(
+                                                                            @content[span.start..trimmed_end],
+                                                                            offset -| span.start,
+                                                                            end_offset -| span.start,
+                                                                            shared.config.unicode
+                                                                        ),
+                                                                    false -> false
+                                                                };
+                                                                let line_ok: bool8 = !shared.config.whole_line || (offset == span.start && end_offset == span.end);
+                                                                match word_ok && line_ok {
+                                                                    true -> |pdtypes|::LineHit { matched: true, match_start: offset, match_end: end_offset },
+                                                                    false ->
+                                                                        find_line_hit(content, span.start, span.end, offset +| 1u64, shared, scratch, dfa_ok)
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    _ -> {
+                                                        match !need_span && span.start <= span.end && span.end <= content.length {
+                                                            true -> {
+                                                                let line_slice: @[u8] = |pdtypes|::strip_trailing_cr(
+                                                                    @content[span.start..span.end],
+                                                                    shared.config.null_delimited
+                                                                );
+                                                                let matched: bool8 = |regex|::is_match_line_from_hit(
+                                                                    @shared.program,
+                                                                    scratch,
+                                                                    line_slice,
+                                                                    offset -| span.start,
+                                                                    dfa_ok
+                                                                );
+                                                                |pdtypes|::LineHit {
+                                                                    matched: matched,
+                                                                    match_start: span.start,
+                                                                    match_end: span.start
+                                                                }
+                                                            },
+                                                            false -> find_line_hit(content, span.start, span.end, span.start, shared, scratch, dfa_ok)
+                                                        }
+                                                    }
+                                                };
+                                                match verify.matched {
+                                                    true -> {
+                                                        emit_match(
+                                                            content,
+                                                            path,
+                                                            cur_line_num,
+                                                            span.start,
+                                                            span.end,
+                                                            verify.match_start,
+                                                            verify.match_end,
+                                                            shared,
+                                                            scratch,
+                                                            writer,
+                                                            out_buf,
+                                                            state
+                                                        );
+                                                    },
+                                                    false -> {}
+                                                };
+                                                match next_start > cursor {
+                                                    true -> {
+                                                        next_binary_checked = true;
+                                                        next_line_floor = next_start;
+                                                        next_cursor = next_start;
+                                                        next_line_cursor = span.start;
+                                                        next_line_num = cur_line_num;
+                                                        should_continue = true;
+                                                    },
+                                                    false -> {}
+                                                };
+                                            }
+                                        };
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                scan_hits_avx2(
+                    content,
+                    path,
+                    shared,
+                    scratch,
+                    dfa_ok,
+                    quick_ok,
+                    prefix_step,
+                    need_span,
+                    needle,
+                    delim,
+                    delimiter_vec,
+                    next_binary_checked,
+                    next_line_floor,
+                    next_cursor,
+                    next_line_cursor,
+                    next_line_num,
+                    false,
+                    0u64,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
+    }
+
+    machine count_teddy_lines_avx2(
+        content: @[u8],
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        searcher: @|ttypes|::TeddySearcher,
+        hit: |ttypes|::TeddyHit,
+        has_max: bool8,
+        max_count: u64,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        let next_total: u64 = total +| 1u64;
+        mutable should_continue: bool8 = false;
+        mutable next_hit: |ttypes|::TeddyHit = hit;
+        match has_max && next_total >= max_count {
+            true -> {},
+            false -> {
+                let after_hit: u64 = hit.offset +| hit.match_len;
+                let line_end: u64 = match content.length >= 32u64 && after_hit <= content.length - 32u64 {
+                    true -> {
+                        let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, after_hit);
+                        let equal: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, delimiter_vec);
+                        let bits: u32 = |u8x32|::to_bitmask(@equal);
+                        match bits != 0u32 {
+                            true -> after_hit +% (|integer|::trailing_zeros_u32(bits) as u64),
+                            false -> |literal|::find_line_end_avx2_vec(content, after_hit +% 32u64, delim, delimiter_vec)
+                        }
+                    },
+                    false -> |literal|::find_line_end_avx2_vec(content, after_hit, delim, delimiter_vec)
+                };
+                let next_start: u64 = match line_end < content.length {
+                    true -> line_end + 1u64,
+                    false -> content.length
+                };
+                match next_start >= content.length || next_start <= hit.offset {
+                    true -> {},
+                    false -> {
+                        let candidate_hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, next_start, searcher);
+                        match candidate_hit.found {
+                            true -> {
+                                next_hit = candidate_hit;
+                                should_continue = true;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> count_teddy_lines_avx2(content, delim, delimiter_vec, searcher, next_hit, has_max, max_count, next_total),
+            false -> next_total
+        }
+    }
+
+    machine count_teddy_matches_avx2(
+        content: @[u8],
+        searcher: @|ttypes|::TeddySearcher,
+        hit: |ttypes|::TeddyHit,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        let next_total: u64 = total +| 1u64;
+        let next_start: u64 = hit.offset +| hit.match_len;
+        mutable should_continue: bool8 = false;
+        mutable next_hit: |ttypes|::TeddyHit = hit;
+        match next_start > hit.offset && next_start < content.length {
+            false -> {},
+            true -> {
+                let candidate_hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, next_start, searcher);
+                match candidate_hit.found {
+                    true -> {
+                        next_hit = candidate_hit;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue {
+            true -> count_teddy_matches_avx2(content, searcher, next_hit, next_total),
+            false -> next_total
+        }
+    }
+
+    machine scan_teddy_hits_avx2(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        scratch: @mutable |rtypes|::RegexScratch,
+        dfa_ok: bool8,
+        teddy_pure: bool8,
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        binary_checked: bool8,
+        cursor: u64,
+        scan_from: u64,
+        line_cursor: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches) || (state.matched_any && (shared.config.quiet
+            || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = cursor;
+        mutable next_line_cursor: u64 = line_cursor;
+        mutable next_line_num: u64 = line_num;
+        match stop_early || cursor >= content.length {
+            true -> {},
+            false -> {
+                let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, scan_from, @shared.teddy_searcher);
+                match !hit.found {
+                    true -> {},
+                    false -> {
+                        let is_bin: bool8 = match binary_checked {
+                            true -> false,
+                            false -> is_binary_avx2(content, @shared.config)
+                        };
+                        match is_bin {
+                            true -> {},
+                            false -> {
+                                let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(
+                                    content,
+                                    cursor,
+                                    hit.offset,
+                                    hit.match_len,
+                                    delim,
+                                    delimiter_vec
+                                );
+                                let delta: u64 = match shared.show_line_number && span.start > line_cursor {
+                                    true -> |literal|::count_byte_avx2_vec(content, delim, delimiter_vec, line_cursor, span.start),
+                                    false -> 0u64
+                                };
+                                let cur_line_num: u64 = line_num +| delta;
+                                let next_start: u64 = match span.end < content.length {
+                                    true -> span.end + 1u64,
+                                    false -> content.length
+                                };
+                                let verify: |pdtypes|::LineHit = match teddy_pure {
+                                    true -> |pdtypes|::LineHit {
+                                            matched: true,
+                                            match_start: hit.offset,
+                                            match_end: hit.offset +| hit.match_len
+                                        },
+                                    false -> {
+                                        let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
+                                            || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                                        match !need_span && span.start <= span.end && span.end <= content.length {
+                                            true -> {
+                                                let line_slice: @[u8] = |pdtypes|::strip_trailing_cr(
+                                                    @content[span.start..span.end],
+                                                    shared.config.null_delimited
+                                                );
+                                                let matched: bool8 = |regex|::is_match_line_prepared(@shared.program, scratch, line_slice, dfa_ok);
+                                                |pdtypes|::LineHit {
+                                                    matched: matched,
+                                                    match_start: span.start,
+                                                    match_end: span.start
+                                                }
+                                            },
+                                            false -> find_line_hit(content, span.start, span.end, span.start, shared, scratch, dfa_ok)
+                                        }
+                                    }
+                                };
+                                match verify.matched {
+                                    true ->
+                                        emit_match(
+                                            content,
+                                            path,
+                                            cur_line_num,
+                                            span.start,
+                                            span.end,
+                                            verify.match_start,
+                                            verify.match_end,
+                                            shared,
+                                            scratch,
+                                            writer,
+                                            out_buf,
+                                            state
+                                        ),
+                                    false -> {}
+                                };
+                                match next_start > cursor {
+                                    true -> {
+                                        next_cursor = next_start;
+                                        next_line_cursor = span.start;
+                                        next_line_num = cur_line_num;
+                                        should_continue = true;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                scan_teddy_hits_avx2(
+                    content,
+                    path,
+                    shared,
+                    scratch,
+                    dfa_ok,
+                    teddy_pure,
+                    delim,
+                    delimiter_vec,
+                    true,
+                    next_cursor,
+                    next_cursor,
+                    next_line_cursor,
+                    next_line_num,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
+    }
+}
+
+public machine scan_prefiltered_scalar(
+    content: @[u8],
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    has_known_first: bool8,
+    known_first: u64,
+    binary_checked: bool8,
+    first_line: u64,
+    state: @mutable |pdtypes|::FileState
+)
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let delim: u8 = shared.delim;
+    let is_teddy: bool8 = shared.is_teddy;
+    let needle_len: u64 = |pdtypes|::min_u64(shared.literal_len, 256u64);
+    let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
+    let simple_lit: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL && !shared.config.whole_word && !shared.config.whole_line;
+    let quick_ok: bool8 = local.quick_ok;
+    let prefix_step: u64 = local.prefix_step;
+    let need_span: bool8 = shared.need_span;
+    match is_teddy {
+        true -> {
+            let teddy_pure: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE && !shared.config.whole_word && !shared.config.whole_line;
+            let start_probe: u64 = match has_known_first {
+                true -> known_first,
+                false -> 0u64
+            };
+            scan_teddy_hits_scalar(
+                content,
+                path,
+                shared,
+                @mutable local.scratch,
+                local.dfa_ok,
+                teddy_pure,
+                delim,
+                binary_checked,
+                0u64,
+                start_probe,
+                0u64,
+                first_line,
+                writer,
+                out_buf,
+                state
+            );
+        },
+        false ->
+            match simple_lit {
+                true -> {
+                    match shared.config.output_mode {
+                        |types|::OutputMode::CountLines -> {
+                            let first_hit: |types|::FindOffsetResult = match has_known_first {
+                                true -> |types|::FindOffsetResult::Found { offset: known_first },
+                                false -> |literal|::find_literal_precomputed_ref(content, needle, 0u64, @shared.literal_searcher)
+                            };
+                            match first_hit {
+                                |types|::FindOffsetResult::NotFound -> {},
+                                |types|::FindOffsetResult::Found { offset } -> {
+                                    match !binary_checked && |pdtypes|::is_binary(content, @shared.config) {
+                                        true -> {},
+                                        false -> {
+                                            state.matched_any = true;
+                                            state.lines_matched = count_literal_lines(
+                                                content,
+                                                needle,
+                                                delim,
+                                                @shared.literal_searcher,
+                                                offset,
+                                                shared.config.has_max_matches,
+                                                shared.config.max_matches,
+                                                state.lines_matched
+                                            );
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        |types|::OutputMode::CountMatches -> {
+                            let first_hit: |types|::FindOffsetResult = match has_known_first {
+                                true -> |types|::FindOffsetResult::Found { offset: known_first },
+                                false -> |literal|::find_literal_precomputed_ref(content, needle, 0u64, @shared.literal_searcher)
+                            };
+                            match first_hit {
+                                |types|::FindOffsetResult::NotFound -> {},
+                                |types|::FindOffsetResult::Found { offset as _ } -> {
+                                    match !binary_checked && |pdtypes|::is_binary(content, @shared.config) {
+                                        true -> {},
+                                        false -> {
+                                            state.matched_any = true;
+                                            state.matches_found = |literal|::count_literal_in_buffer(content, needle, shared.case_insensitive);
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        |types|::OutputMode::ListMatchingFiles -> {
+                            let first_hit: |types|::FindOffsetResult = match has_known_first {
+                                true -> |types|::FindOffsetResult::Found { offset: known_first },
+                                false -> |literal|::find_literal_precomputed_ref(content, needle, 0u64, @shared.literal_searcher)
+                            };
+                            match first_hit {
+                                |types|::FindOffsetResult::NotFound -> {},
+                                |types|::FindOffsetResult::Found { offset as _ } -> {
+                                    match !binary_checked && |pdtypes|::is_binary(content, @shared.config) {
+                                        true -> {},
+                                        false -> {
+                                            state.matched_any = true;
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        _ -> {
+                            scan_hits(
+                                content,
+                                path,
+                                shared,
+                                @mutable local.scratch,
+                                local.dfa_ok,
+                                quick_ok,
+                                prefix_step,
+                                need_span,
+                                needle,
+                                delim,
+                                binary_checked,
+                                0u64,
+                                0u64,
+                                0u64,
+                                first_line,
+                                has_known_first,
+                                known_first,
+                                writer,
+                                out_buf,
+                                state
+                            );
+                        }
+                    };
+                },
+                false -> {
+                    scan_hits(
+                        content,
+                        path,
+                        shared,
+                        @mutable local.scratch,
+                        local.dfa_ok,
+                        quick_ok,
+                        prefix_step,
+                        need_span,
+                        needle,
+                        delim,
+                        binary_checked,
+                        0u64,
+                        0u64,
+                        0u64,
+                        first_line,
+                        has_known_first,
+                        known_first,
+                        writer,
+                        out_buf,
+                        state
+                    );
+                }
+            }
+    };
+
+    machine count_literal_lines(
+        content: @[u8],
+        needle: @[u8],
+        delim: u8,
+        searcher: @|ktypes|::LiteralSearcher,
+        hit_offset: u64,
+        has_max: bool8,
+        max_count: u64,
+        total: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        let next_total: u64 = total +| 1u64;
+        mutable should_continue: bool8 = false;
+        mutable next_hit_offset: u64 = hit_offset;
+        match has_max && next_total >= max_count {
+            true -> {},
+            false -> {
+                let line_end: u64 = match |literal|::find_byte(content, delim, hit_offset +| needle.length) {
+                    |types|::FindOffsetResult::Found { offset } -> offset,
+                    |types|::FindOffsetResult::NotFound -> content.length
+                };
+                let next_start: u64 = match line_end < content.length {
+                    true -> line_end + 1u64,
+                    false -> content.length
+                };
+                match next_start >= content.length || next_start <= hit_offset {
+                    true -> {},
+                    false ->
+                        match |literal|::find_literal_precomputed_ref(content, needle, next_start, searcher) {
+                            |types|::FindOffsetResult::NotFound -> {},
+                            |types|::FindOffsetResult::Found { offset } -> {
+                                next_hit_offset = offset;
+                                should_continue = true;
+                            }
+                        }
+                };
+            }
+        };
+        transition should_continue {
+            true -> count_literal_lines(content, needle, delim, searcher, next_hit_offset, has_max, max_count, next_total),
+            false -> next_total
+        }
+    }
+
+    machine scan_hits(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        scratch: @mutable |rtypes|::RegexScratch,
+        dfa_ok: bool8,
+        quick_ok: bool8,
+        prefix_step: u64,
+        need_span: bool8,
+        needle: @[u8],
+        delim: u8,
+        binary_checked: bool8,
+        line_floor: u64,
+        cursor: u64,
+        line_cursor: u64,
+        line_num: u64,
+        has_first: bool8,
+        first_offset: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches) || (state.matched_any && (shared.config.quiet
+            || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable next_binary_checked: bool8 = binary_checked;
+        mutable next_line_floor: u64 = line_floor;
+        mutable next_cursor: u64 = cursor;
+        mutable next_line_cursor: u64 = line_cursor;
+        mutable next_line_num: u64 = line_num;
+        match stop_early || cursor >= content.length {
+            true -> {},
+            false -> {
+                let hit: |types|::FindOffsetResult = match has_first {
+                    true -> |types|::FindOffsetResult::Found { offset: first_offset },
+                    false -> |literal|::find_literal_precomputed_ref(content, needle, cursor, @shared.literal_searcher)
+                };
+                match hit {
+                    |types|::FindOffsetResult::NotFound -> {},
+                    |types|::FindOffsetResult::Found { offset } -> {
+                        let quick: u8 = match quick_ok {
+                            true -> |regex|::quick_check_prefix_hit(scratch, content, offset),
+                            false -> |rtypes|::PREFIX_HIT_FALLBACK
+                        };
+                        match quick == |rtypes|::PREFIX_HIT_NO {
+                            true -> {
+                                let next_scan: u64 = offset +| prefix_step;
+                                match next_scan < content.length && next_scan > cursor {
+                                    true -> {
+                                        next_cursor = next_scan;
+                                        should_continue = true;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {
+                                let is_bin: bool8 = match binary_checked {
+                                    true -> false,
+                                    false -> |pdtypes|::is_binary(content, @shared.config)
+                                };
+                                match is_bin {
+                                    true -> {},
+                                    false -> {
+                                        let span: |types|::MatchSpan = |literal|::find_line_bounds_from(
+                                            content,
+                                            line_floor,
+                                            offset,
+                                            needle.length,
+                                            shared.config.null_delimited
+                                        );
+                                        let delta: u64 = match shared.show_line_number && span.start > line_cursor {
+                                            true -> |literal|::count_byte(content, delim, line_cursor, span.start),
+                                            false -> 0u64
+                                        };
+                                        let cur_line_num: u64 = line_num +| delta;
+                                        let next_start: u64 = match span.end < content.length {
+                                            true -> span.end + 1u64,
+                                            false -> content.length
+                                        };
+                                        let verify: |pdtypes|::LineHit = match {
+                                            quick == |rtypes|::PREFIX_HIT_YES && !need_span ->
+                                                |pdtypes|::LineHit {
+                                                    matched: true,
+                                                    match_start: span.start,
+                                                    match_end: span.start
+                                                },
+                                            shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL -> {
+                                                let end_offset: u64 = offset +| needle.length;
+                                                match span.start <= span.end && span.end <= content.length && offset >= span.start && end_offset >= offset
+                                                        && end_offset <= span.end {
+                                                    false -> find_line_hit(content, span.start, span.end, offset +| 1u64, shared, scratch, dfa_ok),
+                                                    true -> {
+                                                        let trimmed_len: u64 = |pdtypes|::strip_trailing_cr(
+                                                            @content[span.start..span.end],
+                                                            shared.config.null_delimited
+                                                        ).length;
+                                                        let trimmed_end: u64 = span.start +| trimmed_len;
+                                                        let word_ok: bool8 = !shared.config.whole_word || match trimmed_end <= content.length
+                                                                && span.start <= trimmed_end && offset -| span.start <= end_offset -| span.start
+                                                                && end_offset -| span.start <= trimmed_end -| span.start {
+                                                            true ->
+                                                                |pdtypes|::check_word_boundary_mode(
+                                                                    @content[span.start..trimmed_end],
+                                                                    offset -| span.start,
+                                                                    end_offset -| span.start,
+                                                                    shared.config.unicode
+                                                                ),
+                                                            false -> false
+                                                        };
+                                                        let line_ok: bool8 = !shared.config.whole_line || (offset == span.start && end_offset == span.end);
+                                                        match word_ok && line_ok {
+                                                            true -> |pdtypes|::LineHit { matched: true, match_start: offset, match_end: end_offset },
+                                                            false -> find_line_hit(content, span.start, span.end, offset +| 1u64, shared, scratch, dfa_ok)
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            _ -> {
+                                                match !need_span && span.start <= span.end && span.end <= content.length {
+                                                    true -> {
+                                                        let line_slice: @[u8] = |pdtypes|::strip_trailing_cr(
+                                                            @content[span.start..span.end],
+                                                            shared.config.null_delimited
+                                                        );
+                                                        let matched: bool8 = |regex|::is_match_line_from_hit(
+                                                            @shared.program,
+                                                            scratch,
+                                                            line_slice,
+                                                            offset -| span.start,
+                                                            dfa_ok
+                                                        );
+                                                        |pdtypes|::LineHit {
+                                                            matched: matched,
+                                                            match_start: span.start,
+                                                            match_end: span.start
+                                                        }
+                                                    },
+                                                    false -> find_line_hit(content, span.start, span.end, span.start, shared, scratch, dfa_ok)
+                                                }
+                                            }
+                                        };
+                                        match verify.matched {
+                                            true -> {
+                                                emit_match(
+                                                    content,
+                                                    path,
+                                                    cur_line_num,
+                                                    span.start,
+                                                    span.end,
+                                                    verify.match_start,
+                                                    verify.match_end,
+                                                    shared,
+                                                    scratch,
+                                                    writer,
+                                                    out_buf,
+                                                    state
+                                                );
+                                            },
+                                            false -> {}
+                                        };
+                                        match next_start > cursor {
+                                            true -> {
+                                                next_binary_checked = true;
+                                                next_line_floor = next_start;
+                                                next_cursor = next_start;
+                                                next_line_cursor = span.start;
+                                                next_line_num = cur_line_num;
+                                                should_continue = true;
+                                            },
+                                            false -> {}
+                                        };
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                scan_hits(
+                    content,
+                    path,
+                    shared,
+                    scratch,
+                    dfa_ok,
+                    quick_ok,
+                    prefix_step,
+                    need_span,
+                    needle,
+                    delim,
+                    next_binary_checked,
+                    next_line_floor,
+                    next_cursor,
+                    next_line_cursor,
+                    next_line_num,
+                    false,
+                    0u64,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
+    }
+
+    machine scan_teddy_hits_scalar(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        scratch: @mutable |rtypes|::RegexScratch,
+        dfa_ok: bool8,
+        teddy_pure: bool8,
+        delim: u8,
+        binary_checked: bool8,
+        cursor: u64,
+        scan_from: u64,
+        line_cursor: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches) || (state.matched_any && (shared.config.quiet
+            || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = cursor;
+        mutable next_line_cursor: u64 = line_cursor;
+        mutable next_line_num: u64 = line_num;
+        match stop_early || cursor >= content.length {
+            true -> {},
+            false -> {
+                let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_scalar(content, scan_from, @shared.teddy_searcher);
+                match !hit.found {
+                    true -> {},
+                    false -> {
+                        let is_bin: bool8 = match binary_checked {
+                            true -> false,
+                            false -> |pdtypes|::is_binary(content, @shared.config)
+                        };
+                        match is_bin {
+                            true -> {},
+                            false -> {
+                                let span: |types|::MatchSpan = |literal|::find_line_bounds_from(
+                                    content,
+                                    cursor,
+                                    hit.offset,
+                                    hit.match_len,
+                                    shared.config.null_delimited
+                                );
+                                let delta: u64 = match shared.show_line_number && span.start > line_cursor {
+                                    true -> |literal|::count_byte(content, delim, line_cursor, span.start),
+                                    false -> 0u64
+                                };
+                                let cur_line_num: u64 = line_num +| delta;
+                                let next_start: u64 = match span.end < content.length {
+                                    true -> span.end + 1u64,
+                                    false -> content.length
+                                };
+                                let verify: |pdtypes|::LineHit = match teddy_pure {
+                                    true -> |pdtypes|::LineHit {
+                                            matched: true,
+                                            match_start: hit.offset,
+                                            match_end: hit.offset +| hit.match_len
+                                        },
+                                    false -> {
+                                        let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
+                                            || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                                        match !need_span && span.start <= span.end && span.end <= content.length {
+                                            true -> {
+                                                let line_slice: @[u8] = |pdtypes|::strip_trailing_cr(
+                                                    @content[span.start..span.end],
+                                                    shared.config.null_delimited
+                                                );
+                                                let matched: bool8 = |regex|::is_match_line_prepared(@shared.program, scratch, line_slice, dfa_ok);
+                                                |pdtypes|::LineHit {
+                                                    matched: matched,
+                                                    match_start: span.start,
+                                                    match_end: span.start
+                                                }
+                                            },
+                                            false -> find_line_hit(content, span.start, span.end, span.start, shared, scratch, dfa_ok)
+                                        }
+                                    }
+                                };
+                                match verify.matched {
+                                    true ->
+                                        emit_match(
+                                            content,
+                                            path,
+                                            cur_line_num,
+                                            span.start,
+                                            span.end,
+                                            verify.match_start,
+                                            verify.match_end,
+                                            shared,
+                                            scratch,
+                                            writer,
+                                            out_buf,
+                                            state
+                                        ),
+                                    false -> {}
+                                };
+                                match next_start > cursor {
+                                    true -> {
+                                        next_cursor = next_start;
+                                        next_line_cursor = span.start;
+                                        next_line_num = cur_line_num;
+                                        should_continue = true;
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                scan_teddy_hits_scalar(
+                    content,
+                    path,
+                    shared,
+                    scratch,
+                    dfa_ok,
+                    teddy_pure,
+                    delim,
+                    true,
+                    next_cursor,
+                    next_cursor,
+                    next_line_cursor,
+                    next_line_num,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
+    }
+}
+
+public machine search_buffer_lines<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    mutable state: |pdtypes|::FileState = |pdtypes|::FileState {
+        lines_matched: 0u64,
+        matches_found: 0u64,
+        last_printed_line: 0u64,
+        printed_any: false,
+        matched_any: false
+    };
+    let delim: u8 = |pdtypes|::delimiter_byte(shared.config.null_delimited);
+    let dfa_ok: bool8 = local.dfa_ok;
+    let fast_regex_bool: bool8 = dfa_ok && shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT && !shared.need_span;
+    let file_is_ascii: bool8 = match fast_regex_bool && shared.program.uses_unicode {
+        true ->
+            match NEEDS_AVX2 {
+                true -> |unicode|::is_pure_ascii_avx2(content),
+                false -> |unicode|::is_pure_ascii(content)
+            },
+        false -> false
+    };
+    let ascii_fast_ok: bool8 = fast_regex_bool && !shared.config.invert_match && (!shared.program.uses_unicode || file_is_ascii);
+    let min_len: u64 = match ascii_fast_ok {
+        true -> local.min_match_len,
+        false -> 0u64
+    };
+    let use_motif_filter: bool8 = NEEDS_AVX2 && ascii_fast_ok && local.motif_plan.ready;
+    match {
+        use_motif_filter && content.length < min_len -> {},
+        use_motif_filter ->
+            scan_motif_batches(
+                content,
+                path,
+                shared,
+                @local.motif_plan,
+                @mutable local.motif_candidates[..],
+                @mutable local.scratch,
+                dfa_ok,
+                file_is_ascii,
+                0u64,
+                1u64,
+                writer,
+                out_buf,
+                @mutable state
+            ),
+        _ ->
+            scan_line(
+                content,
+                path,
+                shared,
+                @mutable local.scratch,
+                delim,
+                dfa_ok,
+                fast_regex_bool,
+                file_is_ascii,
+                min_len,
+                0u64,
+                1u64,
+                writer,
+                out_buf,
+                @mutable state
+            )
+    };
+    finalize_file(path, shared, writer, out_buf, @state, local);
+
+    machine scan_motif_batches(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        plan: @|motif|::MotifFilterPlan,
+        candidates: @mutable [|motif|::CandidateSpan],
+        scratch: @mutable |rtypes|::RegexScratch,
+        dfa_ok: bool8,
+        file_is_ascii: bool8,
+        offset: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches) || (state.matched_any && (shared.config.quiet
+            || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles) || (shared.config.output_mode in |types|::OutputMode::ListNonMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = offset;
+        mutable next_line_num: u64 = line_num;
+        match NEEDS_AVX2 && !stop_early && offset < content.length {
+            false -> {},
+            true -> {
+                let batch: |motif|::CandidateBatchResult = |literal|::collect_motif_candidates_avx2(content, offset, line_num, plan, candidates);
+                verify_candidates(
+                    content,
+                    path,
+                    shared,
+                    candidates,
+                    0u64,
+                    |pdtypes|::min_u64(batch.count, candidates.length),
+                    scratch,
+                    dfa_ok,
+                    file_is_ascii,
+                    writer,
+                    out_buf,
+                    state
+                );
+                match batch.next_offset > offset && batch.next_offset < content.length {
+                    true -> {
+                        next_offset = batch.next_offset;
+                        next_line_num = batch.next_line_num;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue && next_offset <= content.length {
+            true ->
+                scan_motif_batches(content, path, shared, plan, candidates, scratch, dfa_ok, file_is_ascii, next_offset, next_line_num, writer, out_buf, state),
+            false -> {}
+        }
+    }
+
+    machine verify_candidates(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        candidates: @[|motif|::CandidateSpan],
+        idx: u64,
+        count: u64,
+        scratch: @mutable |rtypes|::RegexScratch,
+        dfa_ok: bool8,
+        file_is_ascii: bool8,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        requires idx <= count && count <= candidates.length
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches) || (state.matched_any && (shared.config.quiet
+            || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles) || (shared.config.output_mode in |types|::OutputMode::ListNonMatchingFiles)));
+        match stop_early || idx >= count {
+            true -> {},
+            false -> {
+                let cand: |motif|::CandidateSpan = candidates[idx];
+                match cand.start <= cand.end && cand.end <= content.length {
+                    true -> {
+                        let line_slice: @[u8] = |pdtypes|::strip_trailing_cr(@content[cand.start..cand.end], shared.config.null_delimited);
+                        match |regex|::is_match_line_prepared_ascii(@shared.program, scratch, line_slice, dfa_ok, file_is_ascii) {
+                            true -> {
+                                emit_match(content, path, cand.line_num, cand.start, cand.end, cand.start, cand.start, shared, scratch, writer, out_buf, state);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                verify_candidates(content, path, shared, candidates, idx + 1u64, count, scratch, dfa_ok, file_is_ascii, writer, out_buf, state)
+            }
+        };
+    }
+
+    machine scan_line(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        scratch: @mutable |rtypes|::RegexScratch,
+        delim: u8,
+        dfa_ok: bool8,
+        fast_regex_bool: bool8,
+        file_is_ascii: bool8,
+        min_len: u64,
+        line_start: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop_early: bool8 = (shared.config.has_max_matches && state.lines_matched >= shared.config.max_matches) || (state.matched_any && (shared.config.quiet
+            || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles) || (shared.config.output_mode in |types|::OutputMode::ListNonMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable next_line_start: u64 = line_start;
+        mutable next_line_num: u64 = line_num;
+        match stop_early || line_start >= content.length {
+            true -> {},
+            false -> {
+                let delim_found: |types|::FindOffsetResult = match NEEDS_AVX2 {
+                    true -> |literal|::find_byte_avx2(content, delim, line_start),
+                    false -> |literal|::find_byte(content, delim, line_start)
+                };
+                let line_end: u64 = match delim_found {
+                    |types|::FindOffsetResult::Found { offset } -> offset,
+                    |types|::FindOffsetResult::NotFound -> content.length
+                };
+                let next_start: u64 = match line_end < content.length {
+                    true -> line_end + 1u64,
+                    false -> content.length
+                };
+                let too_short: bool8 = min_len > 0u64 && line_end >= line_start && (line_end - line_start) < min_len;
+                let hit: |pdtypes|::LineHit = match {
+                    too_short -> |pdtypes|::LineHit {
+                            matched: false,
+                            match_start: line_start,
+                            match_end: line_start
+                        },
+                    fast_regex_bool && line_start <= line_end && line_end <= content.length -> {
+                        let line_slice: @[u8] = |pdtypes|::strip_trailing_cr(@content[line_start..line_end], shared.config.null_delimited);
+                        let matched: bool8 = |regex|::is_match_line_prepared_ascii(@shared.program, scratch, line_slice, dfa_ok, file_is_ascii);
+                        |pdtypes|::LineHit {
+                            matched: matched,
+                            match_start: line_start,
+                            match_end: line_start
+                        }
+                    },
+                    _ -> find_line_hit(content, line_start, line_end, line_start, shared, scratch, dfa_ok)
+                };
+                let selected: bool8 = match shared.config.invert_match {
+                    true -> !hit.matched,
+                    false -> hit.matched
+                };
+                match selected {
+                    true -> {
+                        emit_match(content, path, line_num, line_start, line_end, hit.match_start, hit.match_end, shared, scratch, writer, out_buf, state);
+                    },
+                    false -> {}
+                };
+                match next_start > line_start {
+                    true -> {
+                        next_line_start = next_start;
+                        next_line_num = line_num +| 1u64;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                scan_line(
+                    content,
+                    path,
+                    shared,
+                    scratch,
+                    delim,
+                    dfa_ok,
+                    fast_regex_bool,
+                    file_is_ascii,
+                    min_len,
+                    next_line_start,
+                    next_line_num,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
+    }
+}
+
+public machine buffer_has_prefilter_hit<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    shared: @|pdtypes|::ParallelShared
+) -> bool8
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let has_hit: bool8 = match shared.is_teddy {
+        true ->
+            match NEEDS_AVX2 {
+                true -> |teddy|::find_teddy_avx2(content, 0u64, @shared.teddy_searcher).found,
+                false -> |teddy|::find_teddy(content, 0u64, @shared.teddy_searcher).found
+            },
+        false -> {
+            let needle_len: u64 = |pdtypes|::min_u64(shared.literal_len, 256u64);
+            let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
+            let found: |types|::FindOffsetResult = match NEEDS_AVX2 {
+                true -> |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher),
+                false -> |literal|::find_literal_precomputed_ref(content, needle, 0u64, @shared.literal_searcher)
+            };
+            found in |types|::FindOffsetResult::Found
+        }
+    };
+    has_hit
+}
+
+public machine search_buffer_context<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    mutable state: |pdtypes|::FileState = |pdtypes|::FileState {
+        lines_matched: 0u64,
+        matches_found: 0u64,
+        last_printed_line: 0u64,
+        printed_any: false,
+        matched_any: false
+    };
+    let delim: u8 = |pdtypes|::delimiter_byte(shared.config.null_delimited);
+    let dfa_ok: bool8 = local.dfa_ok;
+    let before_cap: u64 = |pdtypes|::min_u64(shared.config.context_before, 64u64);
+    let after_cap: u64 = shared.config.context_after;
+    mutable ring_starts: [u64; 64];
+    mutable ring_ends: [u64; 64];
+    mutable ring_nums: [u64; 64];
+    scan_context_line(
+        content,
+        path,
+        shared,
+        @mutable local.scratch,
+        delim,
+        dfa_ok,
+        before_cap,
+        after_cap,
+        @mutable ring_starts,
+        @mutable ring_ends,
+        @mutable ring_nums,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+        writer,
+        out_buf,
+        @mutable state
+    );
+    finalize_file(path, shared, writer, out_buf, @state, local);
+
+    machine emit_context_record(
+        content: @[u8],
+        path: @[u8],
+        line_num: u64,
+        line_start: u64,
+        line_end: u64,
+        shared: @|pdtypes|::ParallelShared,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        match line_start <= line_end && line_end <= content.length {
+            true -> {
+                let locked: bool8 = begin_record(shared, writer, out_buf, line_end - line_start);
+                _ = |output|::format_context_line(writer, out_buf, path, line_num, @content[line_start..line_end]);
+                end_record(shared, writer, out_buf, locked);
+                state.last_printed_line = line_num;
+                state.printed_any = true;
+            },
+            false -> {}
+        };
+    }
+
+    machine flush_before_ring(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        ring_starts: @[u64; 64],
+        ring_ends: @[u64; 64],
+        ring_nums: @[u64; 64],
+        before_cap: u64,
+        ring_head: u64,
+        ring_count: u64,
+        step_index: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        requires before_cap > 0u64 && before_cap <= 64u64 && ring_count <= before_cap && step_index <= ring_count
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        match step_index == ring_count {
+            true -> {},
+            false -> {
+                let slot: u64 = (ring_head +| step_index) % before_cap;
+                let r_num: u64 = ring_nums[slot];
+                match r_num > state.last_printed_line {
+                    true -> {
+                        emit_context_record(content, path, r_num, ring_starts[slot], ring_ends[slot], shared, writer, out_buf, state);
+                    },
+                    false -> {}
+                };
+                flush_before_ring(
+                    content,
+                    path,
+                    shared,
+                    ring_starts,
+                    ring_ends,
+                    ring_nums,
+                    before_cap,
+                    ring_head,
+                    ring_count,
+                    step_index + 1u64,
+                    writer,
+                    out_buf,
+                    state
+                )
+            }
+        };
+    }
+
+    machine scan_context_line(
+        content: @[u8],
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        scratch: @mutable |rtypes|::RegexScratch,
+        delim: u8,
+        dfa_ok: bool8,
+        before_cap: u64,
+        after_cap: u64,
+        ring_starts: @mutable [u64; 64],
+        ring_ends: @mutable [u64; 64],
+        ring_nums: @mutable [u64; 64],
+        ring_head: u64,
+        ring_count: u64,
+        after_remaining: u64,
+        line_start: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pdtypes|::FileState
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires before_cap <= 64u64 && ring_count <= before_cap && ring_head < 64u64
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_line_start: u64 = line_start;
+        mutable next_line_num: u64 = line_num;
+        mutable next_ring_head: u64 = ring_head;
+        mutable next_ring_count: u64 = ring_count;
+        mutable next_after: u64 = after_remaining;
+        match line_start >= content.length {
+            true -> {},
+            false -> {
+                let delim_found: |types|::FindOffsetResult = match NEEDS_AVX2 {
+                    true -> |literal|::find_byte_avx2(content, delim, line_start),
+                    false -> |literal|::find_byte(content, delim, line_start)
+                };
+                let line_end: u64 = match delim_found {
+                    |types|::FindOffsetResult::Found { offset } -> offset,
+                    |types|::FindOffsetResult::NotFound -> content.length
+                };
+                let next_start: u64 = match line_end < content.length {
+                    true -> line_end + 1u64,
+                    false -> content.length
+                };
+                let hit: |pdtypes|::LineHit = find_line_hit(content, line_start, line_end, line_start, shared, scratch, dfa_ok);
+                match hit.matched {
+                    true -> {
+                        let first_line: u64 = match before_cap > 0u64 && ring_count > 0u64 {
+                            true -> ring_nums[ring_head],
+                            false -> line_num
+                        };
+                        match state.printed_any && state.last_printed_line > 0u64 && first_line > state.last_printed_line +| 1u64 {
+                            true -> {
+                                let sep_locked: bool8 = begin_record(shared, writer, out_buf, 3u64);
+                                _ = |output|::format_context_separator(writer, out_buf);
+                                end_record(shared, writer, out_buf, sep_locked);
+                            },
+                            false -> {}
+                        };
+                        match before_cap > 0u64 && ring_count > 0u64 {
+                            true -> {
+                                flush_before_ring(
+                                    content,
+                                    path,
+                                    shared,
+                                    ring_starts,
+                                    ring_ends,
+                                    ring_nums,
+                                    before_cap,
+                                    ring_head,
+                                    ring_count,
+                                    0u64,
+                                    writer,
+                                    out_buf,
+                                    state
+                                );
+                            },
+                            false -> {}
+                        };
+                        next_ring_head = 0u64;
+                        next_ring_count = 0u64;
+                        emit_match(content, path, line_num, line_start, line_end, hit.match_start, hit.match_end, shared, scratch, writer, out_buf, state);
+                        next_after = after_cap;
+                    },
+                    false ->
+                        match after_remaining > 0u64 {
+                            true -> {
+                                emit_context_record(content, path, line_num, line_start, line_end, shared, writer, out_buf, state);
+                                next_after = after_remaining - 1u64;
+                            },
+                            false ->
+                                match before_cap > 0u64 {
+                                    true -> {
+                                        match ring_count < before_cap {
+                                            true -> {
+                                                let write_slot: u64 = (ring_head +| ring_count) % before_cap;
+                                                ring_starts[write_slot] = line_start;
+                                                ring_ends[write_slot] = line_end;
+                                                ring_nums[write_slot] = line_num;
+                                                next_ring_count = ring_count + 1u64;
+                                            },
+                                            false -> {
+                                                ring_starts[ring_head] = line_start;
+                                                ring_ends[ring_head] = line_end;
+                                                ring_nums[ring_head] = line_num;
+                                                next_ring_head = (ring_head + 1u64) % before_cap;
+                                            }
+                                        };
+                                    },
+                                    false -> {}
+                                }
+                        }
+                };
+                match next_start > line_start {
+                    true -> {
+                        next_line_start = next_start;
+                        next_line_num = line_num +| 1u64;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue && next_ring_count <= before_cap && next_ring_head < 64u64 {
+            true ->
+                scan_context_line(
+                    content,
+                    path,
+                    shared,
+                    scratch,
+                    delim,
+                    dfa_ok,
+                    before_cap,
+                    after_cap,
+                    ring_starts,
+                    ring_ends,
+                    ring_nums,
+                    next_ring_head,
+                    next_ring_count,
+                    next_after,
+                    next_line_start,
+                    next_line_num,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
+    }
+}
+
+public machine has_auto_utf16_bom(
+    content: @[u8],
+    config: @|types|::SearchConfig
+) -> bool8
+    reaches none
+{
+    content.length >= 2u64 && content[0u64] >= 0xFEu8 && (config.input_encoding in |types|::InputEncoding::Auto) && |encoding|::has_transcodable_bom(content)
+}
+
+public machine search_worker_buffer<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+{
+    match has_auto_utf16_bom(content, @shared.config) {
+        true -> {
+            let cap: u64 = |encoding|::utf8_output_capacity_bound(content.length);
+            match |pages|::allocate_bytes(cap) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> {
+                    local.local_error = true;
+                },
+                |pages|::ZeroedAllocation::<u8>::Ready { storage as decoded_page } -> {
+                    mutable decoded_buf: |pages|::PageBuffer<u8> = move decoded_page;
+                    let decoded_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable decoded_buf);
+                    match |encoding|::decode_to_utf8(shared.config.input_encoding, |strings_domains|::TranscodeMode::Lossy, content, decoded_slice) {
+                        |encoding|::DecodeToUtf8Outcome::Transcoded { written_length, had_replacements as _ } -> {
+                            let used: u64 = |pdtypes|::min_u64(written_length, decoded_slice.length);
+                            search_worker_buffer_utf8::<Simd, NEEDS_AVX2>(@decoded_slice[0u64..used], path, shared, local, writer, out_buf);
+                        },
+                        |encoding|::DecodeToUtf8Outcome::Passthrough { offset } -> {
+                            let start: u64 = |pdtypes|::min_u64(offset, content.length);
+                            search_worker_buffer_utf8::<Simd, NEEDS_AVX2>(@content[start..content.length], path, shared, local, writer, out_buf);
+                        },
+                        _ -> {
+                            local.local_error = true;
+                        }
+                    };
+                    |pages|::release_plain::<u8>(move decoded_buf);
+                }
+            };
+        },
+        false -> search_worker_buffer_utf8::<Simd,
+        NEEDS_AVX2>(content, path, shared, local, writer, out_buf)
+    };
+}
+
+public machine search_worker_buffer_utf8<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    content: @[u8],
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    match content.length == 0u64 {
+        true -> {
+            let empty_state: |pdtypes|::FileState = |pdtypes|::FileState {
+                lines_matched: 0u64,
+                matches_found: 0u64,
+                last_printed_line: 0u64,
+                printed_any: false,
+                matched_any: false
+            };
+            finalize_file(path, shared, writer, out_buf, @empty_state, local);
+        },
+        false -> {
+            let has_context: bool8 = shared.config.context_before > 0u64 || shared.config.context_after > 0u64;
+            match has_context {
+                true -> {
+                    let maybe_matches: bool8 = !shared.can_prefilter || buffer_has_prefilter_hit::<Simd, NEEDS_AVX2>(content, shared);
+                    match maybe_matches {
+                        false -> {},
+                        true -> {
+                            let is_bin: bool8 = match NEEDS_AVX2 {
+                                true -> is_binary_avx2(content, @shared.config),
+                                false -> |pdtypes|::is_binary(content, @shared.config)
+                            };
+                            match is_bin {
+                                true -> {},
+                                false -> search_buffer_context::<Simd,
+                                NEEDS_AVX2>(content, path, shared, local, writer, out_buf)
+                            }
+                        }
+                    }
+                },
+                false ->
+                    match shared.can_prefilter {
+                        true -> search_buffer_prefiltered::<Simd,
+                        NEEDS_AVX2>(content, path, shared, local, writer, out_buf, false, 0u64), false -> {
+                            let is_bin: bool8 = match NEEDS_AVX2 {
+                                true -> is_binary_avx2(content, @shared.config),
+                                false -> |pdtypes|::is_binary(content, @shared.config)
+                            };
+                            match is_bin {
+                                true -> {},
+                                false -> search_buffer_lines::<Simd,
+                                NEEDS_AVX2>(content, path, shared, local, writer, out_buf)
+                            }
+                        }
+                    }
+            }
+        }
+    };
+}
+
+public machine search_worker_file<const Simd: WorkerSimdMode, const NEEDS_AVX2: bool8>(
+    path: @[u8],
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal,
+    read_buf: @mutable [u8],
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+{
+    match shared.config.list_files {
+        true -> {
+            |pdqueues|::maybe_flush_stdout(shared, writer, out_buf);
+            _ = |output|::format_filename_line(writer, out_buf, path);
+            local.local_match = true;
+        },
+        false ->
+            match blocks? |fast_io|::PlatformFastIo::read_file_direct(path, read_buf) {
+                |fs|::IoResult::Error { kind as _ } -> {
+                    local.local_error = true;
+                },
+                |fs|::IoResult::Ok { count } ->
+                    match count < read_buf.length {
+                        true -> search_worker_buffer::<Simd,
+                        NEEDS_AVX2>(@read_buf[0u64..count], path, shared, local, writer, out_buf), false ->
+                            blocks? search_large_file(path, shared, local, writer, out_buf)
+                    }
+            }
+    };
+
+    // The small read filled its buffer. Reserve one extra byte so growth
+    // between the size query and the read is never mistaken for EOF.
+    machine search_large_file(
+        path: @[u8],
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8]
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let capacity: u64 = blocks? |wpaths|::file_read_capacity(path);
+        let deferred: bool8 = shared.allow_big_file_defer && capacity >= |pdtypes|::BIG_FILE_MIN_BYTES && |pdqueues|::try_defer_big_file(shared, path);
+        match {
+            deferred -> {},
+            capacity == 0u64 -> {
+                local.local_error = true;
+            },
+            _ ->
+                match |pages|::allocate_bytes(capacity) {
+                    |pages|::ZeroedAllocation::<u8>::Failed -> {
+                        local.local_error = true;
+                    },
+                    |pages|::ZeroedAllocation::<u8>::Ready { storage as large_page } -> {
+                        mutable large_buf: |pages|::PageBuffer<u8> = move large_page;
+                        let large_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable large_buf);
+                        match blocks? |wpaths|::read_file(path, large_slice) {
+                            |fs|::IoResult::Ok { count } ->
+                                match count < large_slice.length {
+                                    true -> search_worker_buffer::<Simd,
+                                    NEEDS_AVX2>(@large_slice[0u64..count], path, shared, local, writer, out_buf), false -> {
+                                        local.local_error = true;
+                                    }
+                                },
+                            |fs|::IoResult::Error { kind as _ } -> {
+                                local.local_error = true;
+                            }
+                        };
+                        |pages|::release_plain::<u8>(move large_buf);
+                    }
+                }
+        };
+    }
+}

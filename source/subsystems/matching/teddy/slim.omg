@@ -1,0 +1,1814 @@
+// 8-bucket Slim Teddy stream-major 128-byte SIMD and scalar scanners.
+//
+// Consumes `TeddySearcher` prepared by `teddy/types.omg` and is dispatched
+// through `source/subsystems/matching/teddy/teddy.omg`.
+
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x16.omg;
+use {hardware}/simd/u8x32.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+
+public machine nibble_lookup32(
+    stream: @[u8],
+    offset: u64,
+    low_table: @|simd|::Lanes<u8, 32>,
+    high_table: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream.length >= 32u64 && offset <= stream.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream, offset);
+    let low_nibbles: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@chunk, nibble_mask);
+    let shifted_bytes: |simd|::Lanes<u8, 32> = |u8x32|::shift_right_words::<4u64>(@chunk);
+    let high_nibbles: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@shifted_bytes, nibble_mask);
+    let low_buckets: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(low_table, @low_nibbles);
+    let high_buckets: |simd|::Lanes<u8, 32> = |u8x32|::shuffle_bytes(high_table, @high_nibbles);
+    |u8x32|::bit_and(@low_buckets, @high_buckets)
+}
+
+machine teddy2_lanes32(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream_first.length >= 32u64 && offset <= stream_first.length - 32u64
+    requires stream_second.length >= 32u64 && offset <= stream_second.length - 32u64
+    reaches none
+{
+    let mask_first: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+    let mask_second: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset, low_table_second, high_table_second, nibble_mask);
+    |u8x32|::bit_and(@mask_first, @mask_second)
+}
+
+machine teddy3_lanes32(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    low_table_third: @|simd|::Lanes<u8, 32>,
+    high_table_third: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream_first.length >= 32u64 && offset <= stream_first.length - 32u64
+    requires stream_second.length >= 32u64 && offset <= stream_second.length - 32u64
+    requires stream_third.length >= 32u64 && offset <= stream_third.length - 32u64
+    reaches none
+{
+    let mask_first: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+    let mask_second: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset, low_table_second, high_table_second, nibble_mask);
+    let mask_pair: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@mask_first, @mask_second);
+    let mask_third: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset, low_table_third, high_table_third, nibble_mask);
+    |u8x32|::bit_and(@mask_pair, @mask_third)
+}
+
+// :Arm64ZeroCheck
+// Parameterized by use_neon (!cpu_supports(Sse2)) so all six targets compile
+// with zero unreachable-branch warnings while Omega's native backend folds
+// the constant branch.
+// ARM64 uses 4-insn lane folding (orr.16b + fmov + mov.d + orr) instead of
+// 26-insn NEON equal_mask + to_bitmask == 0xffffffff; AVX2 uses 2 insns.
+public machine any_nonzero_u8x32(
+    vec: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>,
+    use_neon: bool8
+) -> bool8
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let has_nonzero: bool8 = match use_neon {
+        true -> {
+            let low_half: |simd|::Lanes<u8, 16> = |u8x32|::low(vec);
+            let high_half: |simd|::Lanes<u8, 16> = |u8x32|::high(vec);
+            let folded: |simd|::Lanes<u8, 16> = |u8x16|::bit_or(@low_half, @high_half);
+            (|u8x16|::low_u64(@folded) | |u8x16|::high_u64(@folded)) != 0u64
+        },
+        false -> {
+            let eq_zero: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(vec, zero_vec);
+            |u8x32|::to_bitmask(@eq_zero) != 0xFFFF_FFFFu32
+        }
+    };
+    has_nonzero
+}
+
+// :Arm64ZeroCheck
+public machine nonzero_mask_u8x32(
+    vec: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>,
+    use_neon: bool8
+) -> u32
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let mask_bits: u32 = match use_neon {
+        true ->
+            match any_nonzero_u8x32(vec, zero_vec, true) {
+                false -> 0u32,
+                true -> {
+                    let eq_zero: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(vec, zero_vec);
+                    |u8x32|::to_bitmask(@eq_zero) ^ 0xFFFF_FFFFu32
+                }
+            },
+        false -> {
+            let eq_zero: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(vec, zero_vec);
+            |u8x32|::to_bitmask(@eq_zero) ^ 0xFFFF_FFFFu32
+        }
+    };
+    mask_bits
+}
+
+machine finish_teddy_hit_128(
+    offset: u64,
+    next_offset: u64,
+    candidates0: @|simd|::Lanes<u8, 32>,
+    candidates1: @|simd|::Lanes<u8, 32>,
+    candidates2: @|simd|::Lanes<u8, 32>,
+    candidates3: @|simd|::Lanes<u8, 32>,
+    any_01: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>,
+    use_neon: bool8
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let hit_block: |ttypes|::TeddyBlock = match any_nonzero_u8x32(any_01, zero_vec, use_neon) {
+        true -> {
+            let mask0: u64 = nonzero_mask_u8x32(candidates0, zero_vec, use_neon) as u64;
+            let mask1: u64 = nonzero_mask_u8x32(candidates1, zero_vec, use_neon) as u64;
+            |ttypes|::TeddyBlock {
+                base: offset,
+                next: offset +| 64u64,
+                hit_mask: mask0 | (mask1 << 32u64)
+            }
+        },
+        false -> {
+            let mask2: u64 = nonzero_mask_u8x32(candidates2, zero_vec, use_neon) as u64;
+            let mask3: u64 = nonzero_mask_u8x32(candidates3, zero_vec, use_neon) as u64;
+            |ttypes|::TeddyBlock {
+                base: offset +| 64u64,
+                next: next_offset,
+                hit_mask: mask2 | (mask3 << 32u64)
+            }
+        }
+    };
+    hit_block
+}
+
+machine scan_teddy3_full_blocks_128(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    low_table_third: @|simd|::Lanes<u8, 32>,
+    high_table_third: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+    terminates by limit - offset
+{
+    let use_neon: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2);
+    // :StreamMajor128B
+    // Evaluate all four 32-byte chunks of each stream before moving to the
+    // next stream so only one (lo_mask, hi_mask) table pair is live at a
+    // time. LICM can then keep the nibble tables in vector registers with
+    // zero in-loop reloads or spills on x86-64 and ARM64.
+    let stream0_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+    let stream0_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 32u64, low_table_first, high_table_first, nibble_mask);
+    let stream0_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 64u64, low_table_first, high_table_first, nibble_mask);
+    let stream0_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 96u64, low_table_first, high_table_first, nibble_mask);
+
+    let stream1_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset, low_table_second, high_table_second, nibble_mask);
+    let pair_0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_0, @stream1_0);
+    let stream1_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 32u64, low_table_second, high_table_second, nibble_mask);
+    let pair_1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_1, @stream1_1);
+    let stream1_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 64u64, low_table_second, high_table_second, nibble_mask);
+    let pair_2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_2, @stream1_2);
+    let stream1_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 96u64, low_table_second, high_table_second, nibble_mask);
+    let pair_3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_3, @stream1_3);
+
+    let stream2_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset, low_table_third, high_table_third, nibble_mask);
+    let candidates0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@pair_0, @stream2_0);
+    let stream2_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset + 32u64, low_table_third, high_table_third, nibble_mask);
+    let candidates1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@pair_1, @stream2_1);
+    let any_01: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates0, @candidates1);
+    let stream2_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset + 64u64, low_table_third, high_table_third, nibble_mask);
+    let candidates2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@pair_2, @stream2_2);
+    let stream2_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset + 96u64, low_table_third, high_table_third, nibble_mask);
+    let candidates3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@pair_3, @stream2_3);
+    let any_23: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates2, @candidates3);
+    let any_all: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@any_01, @any_23);
+    let has_hit: bool8 = any_nonzero_u8x32(@any_all, zero_vec, use_neon);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        !has_hit && next_offset <= end_128 ->
+            scan_teddy3_full_blocks_128(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                end_128,
+                next_offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                low_table_third,
+                high_table_third,
+                nibble_mask,
+                zero_vec
+            ),
+        !has_hit -> |ttypes|::TeddyBlock { base: next_offset, next: next_offset, hit_mask: 0u64 },
+        _ -> finish_teddy_hit_128(offset, next_offset, @candidates0, @candidates1, @candidates2, @candidates3, @any_01, zero_vec, use_neon)
+    }
+}
+
+machine scan_teddy3_full_tail32(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    low_table_third: @|simd|::Lanes<u8, 32>,
+    high_table_third: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+    terminates by limit - offset
+{
+    let hit_mask: u32 = match limit >= 32u64 && offset <= limit - 32u64 {
+        true -> {
+            let candidates: |simd|::Lanes<u8, 32> = teddy3_lanes32(
+                stream_first,
+                stream_second,
+                stream_third,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                low_table_third,
+                high_table_third,
+                nibble_mask
+            );
+            nonzero_mask_u8x32(@candidates, zero_vec, !|x86|::cpu_supports(|x86|::Feature::Sse2))
+        },
+        false -> 0u32
+    };
+    transition {
+        limit >= 32u64 && offset <= limit - 32u64 && hit_mask != 0u32 -> |ttypes|::TeddyBlock {
+                base: offset,
+                next: offset + 32u64,
+                hit_mask: hit_mask as u64
+            },
+        limit >= 32u64 && offset <= limit - 32u64 ->
+            scan_teddy3_full_tail32(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                offset + 32u64,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                low_table_third,
+                high_table_third,
+                nibble_mask,
+                zero_vec
+            ),
+        _ -> |ttypes|::TeddyBlock { base: offset, next: offset, hit_mask: 0u64 }
+    }
+}
+
+machine scan_teddy3_full_blocks(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    low_table_third: @|simd|::Lanes<u8, 32>,
+    high_table_third: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+{
+    let result_block: |ttypes|::TeddyBlock = match limit >= 128u64 && offset <= limit - 128u64 {
+        true -> {
+            let end_128: u64 = limit - 128u64;
+            let block: |ttypes|::TeddyBlock = scan_teddy3_full_blocks_128(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                end_128,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                low_table_third,
+                high_table_third,
+                nibble_mask,
+                zero_vec
+            );
+            match block.hit_mask != 0u64 || block.next > limit {
+                true -> block,
+                false ->
+                    scan_teddy3_full_tail32(
+                        stream_first,
+                        stream_second,
+                        stream_third,
+                        limit,
+                        block.next,
+                        low_table_first,
+                        high_table_first,
+                        low_table_second,
+                        high_table_second,
+                        low_table_third,
+                        high_table_third,
+                        nibble_mask,
+                        zero_vec
+                    )
+            }
+        },
+        false ->
+            scan_teddy3_full_tail32(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                low_table_third,
+                high_table_third,
+                nibble_mask,
+                zero_vec
+            )
+    };
+    result_block
+}
+
+machine filter_teddy3_hit_128(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    next_offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>,
+    candidates0: @|simd|::Lanes<u8, 32>,
+    candidates1: @|simd|::Lanes<u8, 32>,
+    candidates2: @|simd|::Lanes<u8, 32>,
+    candidates3: @|simd|::Lanes<u8, 32>,
+    any_01: @|simd|::Lanes<u8, 32>,
+    any_23: @|simd|::Lanes<u8, 32>,
+    use_neon: bool8
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128 && next_offset == offset + 128u64
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+    terminates by limit - next_offset
+{
+    let mask01: u64 = match any_nonzero_u8x32(any_01, zero_vec, use_neon) {
+        false -> 0u64,
+        true -> {
+            let mask0: u64 = filter_teddy3_lane32(stream_third, offset, candidates0, searcher, nibble_mask, zero_vec) as u64;
+            let mask1: u64 = filter_teddy3_lane32(stream_third, offset + 32u64, candidates1, searcher, nibble_mask, zero_vec) as u64;
+            mask0 | (mask1 << 32u64)
+        }
+    };
+    let mask23: u64 = match mask01 == 0u64 && any_nonzero_u8x32(any_23, zero_vec, use_neon) {
+        false -> 0u64,
+        true -> {
+            let mask2: u64 = filter_teddy3_lane32(stream_third, offset + 64u64, candidates2, searcher, nibble_mask, zero_vec) as u64;
+            let mask3: u64 = filter_teddy3_lane32(stream_third, offset + 96u64, candidates3, searcher, nibble_mask, zero_vec) as u64;
+            mask2 | (mask3 << 32u64)
+        }
+    };
+    transition {
+        mask01 != 0u64 -> |ttypes|::TeddyBlock { base: offset, next: offset + 64u64, hit_mask: mask01 },
+        mask23 != 0u64 -> |ttypes|::TeddyBlock { base: offset + 64u64, next: next_offset, hit_mask: mask23 },
+        next_offset <= end_128 ->
+            scan_teddy3_blocks_128(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                end_128,
+                next_offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                searcher,
+                nibble_mask,
+                zero_vec
+            ),
+        _ -> |ttypes|::TeddyBlock { base: next_offset, next: next_offset, hit_mask: 0u64 }
+    }
+}
+
+machine scan_teddy3_blocks_128(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+    terminates by limit - offset
+{
+    // :StreamMajor128B
+    // Scan only the two rarest columns (gap0, gap1) in the hot loop; on a
+    // candidate 128B block, filter the already-computed bucket lanes against
+    // gap2 in a cold helper so misses never construct |ttypes|::TeddyBlock.
+    let use_neon: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2);
+    let stream0_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+    let stream0_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 32u64, low_table_first, high_table_first, nibble_mask);
+    let stream0_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 64u64, low_table_first, high_table_first, nibble_mask);
+    let stream0_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 96u64, low_table_first, high_table_first, nibble_mask);
+
+    let stream1_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset, low_table_second, high_table_second, nibble_mask);
+    let candidates0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_0, @stream1_0);
+    let stream1_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 32u64, low_table_second, high_table_second, nibble_mask);
+    let candidates1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_1, @stream1_1);
+    let any_01: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates0, @candidates1);
+    let stream1_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 64u64, low_table_second, high_table_second, nibble_mask);
+    let candidates2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_2, @stream1_2);
+    let stream1_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 96u64, low_table_second, high_table_second, nibble_mask);
+    let candidates3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_3, @stream1_3);
+    let any_23: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates2, @candidates3);
+    let any_all: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@any_01, @any_23);
+    let has_hit: bool8 = any_nonzero_u8x32(@any_all, zero_vec, use_neon);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        !has_hit && next_offset <= end_128 ->
+            scan_teddy3_blocks_128(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                end_128,
+                next_offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                searcher,
+                nibble_mask,
+                zero_vec
+            ),
+        !has_hit -> |ttypes|::TeddyBlock { base: next_offset, next: next_offset, hit_mask: 0u64 },
+        _ ->
+            filter_teddy3_hit_128(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                end_128,
+                offset,
+                next_offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                searcher,
+                nibble_mask,
+                zero_vec,
+                @candidates0,
+                @candidates1,
+                @candidates2,
+                @candidates3,
+                @any_01,
+                @any_23,
+                use_neon
+            )
+    }
+}
+
+machine filter_teddy3_lane32(
+    stream_third: @[u8],
+    offset: u64,
+    candidates: @|simd|::Lanes<u8, 32>,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> u32
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream_third.length >= 32u64 && offset <= stream_third.length - 32u64
+    reaches none
+{
+    let use_neon: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2);
+    let filtered_mask: u32 = match any_nonzero_u8x32(candidates, zero_vec, use_neon) {
+        false -> 0u32,
+        true -> {
+            let third_lanes: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset, @searcher.lo_mask[2u64], @searcher.hi_mask[2u64], nibble_mask);
+            let exact: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(candidates, @third_lanes);
+            nonzero_mask_u8x32(@exact, zero_vec, use_neon)
+        }
+    };
+    filtered_mask
+}
+
+machine scan_teddy3_tail32(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+    terminates by limit - offset
+{
+    let filtered_mask: u32 = match limit >= 32u64 && offset <= limit - 32u64 {
+        true -> {
+            let candidates: |simd|::Lanes<u8, 32> = teddy2_lanes32(
+                stream_first,
+                stream_second,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask
+            );
+            filter_teddy3_lane32(stream_third, offset, @candidates, searcher, nibble_mask, zero_vec)
+        },
+        false -> 0u32
+    };
+    transition {
+        limit >= 32u64 && offset <= limit - 32u64 && filtered_mask != 0u32 ->
+            |ttypes|::TeddyBlock {
+                base: offset,
+                next: offset + 32u64,
+                hit_mask: filtered_mask as u64
+            },
+        limit >= 32u64 && offset <= limit - 32u64 ->
+            scan_teddy3_tail32(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                offset + 32u64,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                searcher,
+                nibble_mask,
+                zero_vec
+            ),
+        _ -> |ttypes|::TeddyBlock { base: offset, next: offset, hit_mask: 0u64 }
+    }
+}
+
+machine scan_teddy3_blocks(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+{
+    let result_block: |ttypes|::TeddyBlock = match limit >= 128u64 && offset <= limit - 128u64 {
+        true -> {
+            let end_128: u64 = limit - 128u64;
+            let block: |ttypes|::TeddyBlock = scan_teddy3_blocks_128(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                end_128,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                searcher,
+                nibble_mask,
+                zero_vec
+            );
+            match block.hit_mask != 0u64 || block.next > limit {
+                true -> block,
+                false ->
+                    scan_teddy3_tail32(
+                        stream_first,
+                        stream_second,
+                        stream_third,
+                        limit,
+                        block.next,
+                        low_table_first,
+                        high_table_first,
+                        low_table_second,
+                        high_table_second,
+                        searcher,
+                        nibble_mask,
+                        zero_vec
+                    )
+            }
+        },
+        false ->
+            scan_teddy3_tail32(
+                stream_first,
+                stream_second,
+                stream_third,
+                limit,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                searcher,
+                nibble_mask,
+                zero_vec
+            )
+    };
+    result_block
+}
+
+machine scan_teddy2_blocks_128(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream_first.length && limit <= stream_second.length
+    reaches none
+    terminates by limit - offset
+{
+    // :StreamMajor128B
+    let use_neon: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2);
+    let stream0_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+    let stream0_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 32u64, low_table_first, high_table_first, nibble_mask);
+    let stream0_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 64u64, low_table_first, high_table_first, nibble_mask);
+    let stream0_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 96u64, low_table_first, high_table_first, nibble_mask);
+
+    let stream1_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset, low_table_second, high_table_second, nibble_mask);
+    let candidates0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_0, @stream1_0);
+    let stream1_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 32u64, low_table_second, high_table_second, nibble_mask);
+    let candidates1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_1, @stream1_1);
+    let any_01: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates0, @candidates1);
+    let stream1_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 64u64, low_table_second, high_table_second, nibble_mask);
+    let candidates2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_2, @stream1_2);
+    let stream1_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 96u64, low_table_second, high_table_second, nibble_mask);
+    let candidates3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_3, @stream1_3);
+    let any_23: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates2, @candidates3);
+    let any_all: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@any_01, @any_23);
+    let has_hit: bool8 = any_nonzero_u8x32(@any_all, zero_vec, use_neon);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        !has_hit && next_offset <= end_128 ->
+            scan_teddy2_blocks_128(
+                stream_first,
+                stream_second,
+                limit,
+                end_128,
+                next_offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask,
+                zero_vec
+            ),
+        !has_hit -> |ttypes|::TeddyBlock { base: next_offset, next: next_offset, hit_mask: 0u64 },
+        _ -> finish_teddy_hit_128(offset, next_offset, @candidates0, @candidates1, @candidates2, @candidates3, @any_01, zero_vec, use_neon)
+    }
+}
+
+machine scan_teddy2_tail32(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    limit: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_first.length && limit <= stream_second.length
+    reaches none
+    terminates by limit - offset
+{
+    let hit_mask: u32 = match limit >= 32u64 && offset <= limit - 32u64 {
+        true -> {
+            let candidates: |simd|::Lanes<u8, 32> = teddy2_lanes32(
+                stream_first,
+                stream_second,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask
+            );
+            nonzero_mask_u8x32(@candidates, zero_vec, !|x86|::cpu_supports(|x86|::Feature::Sse2))
+        },
+        false -> 0u32
+    };
+    transition {
+        limit >= 32u64 && offset <= limit - 32u64 && hit_mask != 0u32 -> |ttypes|::TeddyBlock {
+                base: offset,
+                next: offset + 32u64,
+                hit_mask: hit_mask as u64
+            },
+        limit >= 32u64 && offset <= limit - 32u64 ->
+            scan_teddy2_tail32(
+                stream_first,
+                stream_second,
+                limit,
+                offset + 32u64,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask,
+                zero_vec
+            ),
+        _ -> |ttypes|::TeddyBlock { base: offset, next: offset, hit_mask: 0u64 }
+    }
+}
+
+machine scan_teddy2_blocks(
+    stream_first: @[u8],
+    stream_second: @[u8],
+    limit: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_first.length && limit <= stream_second.length
+    reaches none
+{
+    let result_block: |ttypes|::TeddyBlock = match limit >= 128u64 && offset <= limit - 128u64 {
+        true -> {
+            let end_128: u64 = limit - 128u64;
+            let block: |ttypes|::TeddyBlock = scan_teddy2_blocks_128(
+                stream_first,
+                stream_second,
+                limit,
+                end_128,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask,
+                zero_vec
+            );
+            match block.hit_mask != 0u64 || block.next > limit {
+                true -> block,
+                false ->
+                    scan_teddy2_tail32(
+                        stream_first,
+                        stream_second,
+                        limit,
+                        block.next,
+                        low_table_first,
+                        high_table_first,
+                        low_table_second,
+                        high_table_second,
+                        nibble_mask,
+                        zero_vec
+                    )
+            }
+        },
+        false ->
+            scan_teddy2_tail32(
+                stream_first,
+                stream_second,
+                limit,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask,
+                zero_vec
+            )
+    };
+    result_block
+}
+
+machine scan_teddy1_blocks_128(
+    stream_first: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream_first.length
+    reaches none
+    terminates by limit - offset
+{
+    let use_neon: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2);
+    let candidates0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+    let candidates1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 32u64, low_table_first, high_table_first, nibble_mask);
+    let candidates2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 64u64, low_table_first, high_table_first, nibble_mask);
+    let candidates3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 96u64, low_table_first, high_table_first, nibble_mask);
+    let any_01: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates0, @candidates1);
+    let any_23: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates2, @candidates3);
+    let any_all: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@any_01, @any_23);
+    let has_hit: bool8 = any_nonzero_u8x32(@any_all, zero_vec, use_neon);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        !has_hit && next_offset <= end_128 ->
+            scan_teddy1_blocks_128(stream_first, limit, end_128, next_offset, low_table_first, high_table_first, nibble_mask, zero_vec),
+        !has_hit -> |ttypes|::TeddyBlock { base: next_offset, next: next_offset, hit_mask: 0u64 },
+        _ -> finish_teddy_hit_128(offset, next_offset, @candidates0, @candidates1, @candidates2, @candidates3, @any_01, zero_vec, use_neon)
+    }
+}
+
+machine scan_teddy1_tail32(
+    stream_first: @[u8],
+    limit: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_first.length
+    reaches none
+    terminates by limit - offset
+{
+    let hit_mask: u32 = match limit >= 32u64 && offset <= limit - 32u64 {
+        true -> {
+            let candidates: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+            nonzero_mask_u8x32(@candidates, zero_vec, !|x86|::cpu_supports(|x86|::Feature::Sse2))
+        },
+        false -> 0u32
+    };
+    transition {
+        limit >= 32u64 && offset <= limit - 32u64 && hit_mask != 0u32 -> |ttypes|::TeddyBlock {
+                base: offset,
+                next: offset + 32u64,
+                hit_mask: hit_mask as u64
+            },
+        limit >= 32u64 && offset <= limit - 32u64 ->
+            scan_teddy1_tail32(stream_first, limit, offset + 32u64, low_table_first, high_table_first, nibble_mask, zero_vec),
+        _ -> |ttypes|::TeddyBlock { base: offset, next: offset, hit_mask: 0u64 }
+    }
+}
+
+machine scan_teddy1_blocks(
+    stream_first: @[u8],
+    limit: u64,
+    offset: u64,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_first.length
+    reaches none
+{
+    let result_block: |ttypes|::TeddyBlock = match limit >= 128u64 && offset <= limit - 128u64 {
+        true -> {
+            let end_128: u64 = limit - 128u64;
+            let block: |ttypes|::TeddyBlock = scan_teddy1_blocks_128(
+                stream_first,
+                limit,
+                end_128,
+                offset,
+                low_table_first,
+                high_table_first,
+                nibble_mask,
+                zero_vec
+            );
+            match block.hit_mask != 0u64 || block.next > limit {
+                true -> block,
+                false -> scan_teddy1_tail32(stream_first, limit, block.next, low_table_first, high_table_first, nibble_mask, zero_vec)
+            }
+        },
+        false -> scan_teddy1_tail32(stream_first, limit, offset, low_table_first, high_table_first, nibble_mask, zero_vec)
+    };
+    result_block
+}
+
+machine delim_eq32(
+    stream_delim: @[u8],
+    offset: u64,
+    delim_vec: @|simd|::Lanes<u8, 32>
+) -> |simd|::Lanes<u8, 32>
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires stream_delim.length >= 32u64 && offset <= stream_delim.length - 32u64
+    reaches none
+{
+    let chunk: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream_delim, offset);
+    |u8x32|::equal_mask(@chunk, delim_vec)
+}
+
+machine scan_teddy_anchored1_blocks_128(
+    stream_delim: @[u8],
+    stream_first: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    delim_vec: @|simd|::Lanes<u8, 32>,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream_delim.length && limit <= stream_first.length
+    reaches none
+    terminates by limit - offset
+{
+    let use_neon: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2);
+    let delim0: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset, delim_vec);
+    let delim1: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset + 32u64, delim_vec);
+    let delim2: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset + 64u64, delim_vec);
+    let delim3: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset + 96u64, delim_vec);
+
+    let stream0_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+    let candidates0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim0, @stream0_0);
+    let stream0_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 32u64, low_table_first, high_table_first, nibble_mask);
+    let candidates1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim1, @stream0_1);
+    let any_01: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates0, @candidates1);
+    let stream0_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 64u64, low_table_first, high_table_first, nibble_mask);
+    let candidates2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim2, @stream0_2);
+    let stream0_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 96u64, low_table_first, high_table_first, nibble_mask);
+    let candidates3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim3, @stream0_3);
+    let any_23: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates2, @candidates3);
+    let any_all: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@any_01, @any_23);
+    let has_hit: bool8 = any_nonzero_u8x32(@any_all, zero_vec, use_neon);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        !has_hit && next_offset <= end_128 ->
+            scan_teddy_anchored1_blocks_128(
+                stream_delim,
+                stream_first,
+                limit,
+                end_128,
+                next_offset,
+                delim_vec,
+                low_table_first,
+                high_table_first,
+                nibble_mask,
+                zero_vec
+            ),
+        !has_hit -> |ttypes|::TeddyBlock { base: next_offset, next: next_offset, hit_mask: 0u64 },
+        _ -> finish_teddy_hit_128(offset, next_offset, @candidates0, @candidates1, @candidates2, @candidates3, @any_01, zero_vec, use_neon)
+    }
+}
+
+machine scan_teddy_anchored1_tail32(
+    stream_delim: @[u8],
+    stream_first: @[u8],
+    limit: u64,
+    offset: u64,
+    delim_vec: @|simd|::Lanes<u8, 32>,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_delim.length && limit <= stream_first.length
+    reaches none
+    terminates by limit - offset
+{
+    let hit_mask: u32 = match limit >= 32u64 && offset <= limit - 32u64 {
+        true -> {
+            let delim_eq: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset, delim_vec);
+            let stream0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+            let candidates: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim_eq, @stream0);
+            nonzero_mask_u8x32(@candidates, zero_vec, !|x86|::cpu_supports(|x86|::Feature::Sse2))
+        },
+        false -> 0u32
+    };
+    transition {
+        limit >= 32u64 && offset <= limit - 32u64 && hit_mask != 0u32 -> |ttypes|::TeddyBlock {
+                base: offset,
+                next: offset + 32u64,
+                hit_mask: hit_mask as u64
+            },
+        limit >= 32u64 && offset <= limit - 32u64 ->
+            scan_teddy_anchored1_tail32(stream_delim, stream_first, limit, offset + 32u64, delim_vec, low_table_first, high_table_first, nibble_mask, zero_vec),
+        _ -> |ttypes|::TeddyBlock { base: offset, next: offset, hit_mask: 0u64 }
+    }
+}
+
+machine scan_teddy_anchored1_blocks(
+    stream_delim: @[u8],
+    stream_first: @[u8],
+    limit: u64,
+    offset: u64,
+    delim_vec: @|simd|::Lanes<u8, 32>,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_delim.length && limit <= stream_first.length
+    reaches none
+{
+    let result_block: |ttypes|::TeddyBlock = match limit >= 128u64 && offset <= limit - 128u64 {
+        true -> {
+            let end_128: u64 = limit - 128u64;
+            let block: |ttypes|::TeddyBlock = scan_teddy_anchored1_blocks_128(
+                stream_delim,
+                stream_first,
+                limit,
+                end_128,
+                offset,
+                delim_vec,
+                low_table_first,
+                high_table_first,
+                nibble_mask,
+                zero_vec
+            );
+            match block.hit_mask != 0u64 || block.next > limit {
+                true -> block,
+                false ->
+                    scan_teddy_anchored1_tail32(
+                        stream_delim,
+                        stream_first,
+                        limit,
+                        block.next,
+                        delim_vec,
+                        low_table_first,
+                        high_table_first,
+                        nibble_mask,
+                        zero_vec
+                    )
+            }
+        },
+        false -> scan_teddy_anchored1_tail32(stream_delim, stream_first, limit, offset, delim_vec, low_table_first, high_table_first, nibble_mask, zero_vec)
+    };
+    result_block
+}
+
+machine scan_teddy_anchored2_blocks_128(
+    stream_delim: @[u8],
+    stream_first: @[u8],
+    stream_second: @[u8],
+    limit: u64,
+    end_128: u64,
+    offset: u64,
+    delim_vec: @|simd|::Lanes<u8, 32>,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit <= stream_delim.length && limit <= stream_first.length && limit <= stream_second.length
+    reaches none
+    terminates by limit - offset
+{
+    let use_neon: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2);
+    let delim0: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset, delim_vec);
+    let delim1: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset + 32u64, delim_vec);
+    let delim2: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset + 64u64, delim_vec);
+    let delim3: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset + 96u64, delim_vec);
+
+    let s0_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
+    let p0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim0, @s0_0);
+    let s0_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 32u64, low_table_first, high_table_first, nibble_mask);
+    let p1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim1, @s0_1);
+    let s0_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 64u64, low_table_first, high_table_first, nibble_mask);
+    let p2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim2, @s0_2);
+    let s0_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 96u64, low_table_first, high_table_first, nibble_mask);
+    let p3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim3, @s0_3);
+
+    let s1_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset, low_table_second, high_table_second, nibble_mask);
+    let candidates0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@p0, @s1_0);
+    let s1_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 32u64, low_table_second, high_table_second, nibble_mask);
+    let candidates1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@p1, @s1_1);
+    let any_01: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates0, @candidates1);
+    let s1_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 64u64, low_table_second, high_table_second, nibble_mask);
+    let candidates2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@p2, @s1_2);
+    let s1_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 96u64, low_table_second, high_table_second, nibble_mask);
+    let candidates3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@p3, @s1_3);
+    let any_23: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates2, @candidates3);
+    let any_all: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@any_01, @any_23);
+    let has_hit: bool8 = any_nonzero_u8x32(@any_all, zero_vec, use_neon);
+    let next_offset: u64 = offset + 128u64;
+    transition {
+        !has_hit && next_offset <= end_128 ->
+            scan_teddy_anchored2_blocks_128(
+                stream_delim,
+                stream_first,
+                stream_second,
+                limit,
+                end_128,
+                next_offset,
+                delim_vec,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask,
+                zero_vec
+            ),
+        !has_hit -> |ttypes|::TeddyBlock { base: next_offset, next: next_offset, hit_mask: 0u64 },
+        _ -> finish_teddy_hit_128(offset, next_offset, @candidates0, @candidates1, @candidates2, @candidates3, @any_01, zero_vec, use_neon)
+    }
+}
+
+machine scan_teddy_anchored2_tail32(
+    stream_delim: @[u8],
+    stream_first: @[u8],
+    stream_second: @[u8],
+    limit: u64,
+    offset: u64,
+    delim_vec: @|simd|::Lanes<u8, 32>,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_delim.length && limit <= stream_first.length && limit <= stream_second.length
+    reaches none
+    terminates by limit - offset
+{
+    let hit_mask: u32 = match limit >= 32u64 && offset <= limit - 32u64 {
+        true -> {
+            let delim_eq: |simd|::Lanes<u8, 32> = delim_eq32(stream_delim, offset, delim_vec);
+            let pair: |simd|::Lanes<u8, 32> = teddy2_lanes32(
+                stream_first,
+                stream_second,
+                offset,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask
+            );
+            let candidates: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@delim_eq, @pair);
+            nonzero_mask_u8x32(@candidates, zero_vec, !|x86|::cpu_supports(|x86|::Feature::Sse2))
+        },
+        false -> 0u32
+    };
+    transition {
+        limit >= 32u64 && offset <= limit - 32u64 && hit_mask != 0u32 -> |ttypes|::TeddyBlock {
+                base: offset,
+                next: offset + 32u64,
+                hit_mask: hit_mask as u64
+            },
+        limit >= 32u64 && offset <= limit - 32u64 ->
+            scan_teddy_anchored2_tail32(
+                stream_delim,
+                stream_first,
+                stream_second,
+                limit,
+                offset + 32u64,
+                delim_vec,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask,
+                zero_vec
+            ),
+        _ -> |ttypes|::TeddyBlock { base: offset, next: offset, hit_mask: 0u64 }
+    }
+}
+
+machine scan_teddy_anchored2_blocks(
+    stream_delim: @[u8],
+    stream_first: @[u8],
+    stream_second: @[u8],
+    limit: u64,
+    offset: u64,
+    delim_vec: @|simd|::Lanes<u8, 32>,
+    low_table_first: @|simd|::Lanes<u8, 32>,
+    high_table_first: @|simd|::Lanes<u8, 32>,
+    low_table_second: @|simd|::Lanes<u8, 32>,
+    high_table_second: @|simd|::Lanes<u8, 32>,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= limit
+    requires limit <= stream_delim.length && limit <= stream_first.length && limit <= stream_second.length
+    reaches none
+{
+    let result_block: |ttypes|::TeddyBlock = match limit >= 128u64 && offset <= limit - 128u64 {
+        true -> {
+            let end_128: u64 = limit - 128u64;
+            let block: |ttypes|::TeddyBlock = scan_teddy_anchored2_blocks_128(
+                stream_delim,
+                stream_first,
+                stream_second,
+                limit,
+                end_128,
+                offset,
+                delim_vec,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask,
+                zero_vec
+            );
+            match block.hit_mask != 0u64 || block.next > limit {
+                true -> block,
+                false ->
+                    scan_teddy_anchored2_tail32(
+                        stream_delim,
+                        stream_first,
+                        stream_second,
+                        limit,
+                        block.next,
+                        delim_vec,
+                        low_table_first,
+                        high_table_first,
+                        low_table_second,
+                        high_table_second,
+                        nibble_mask,
+                        zero_vec
+                    )
+            }
+        },
+        false ->
+            scan_teddy_anchored2_tail32(
+                stream_delim,
+                stream_first,
+                stream_second,
+                limit,
+                offset,
+                delim_vec,
+                low_table_first,
+                high_table_first,
+                low_table_second,
+                high_table_second,
+                nibble_mask,
+                zero_vec
+            )
+    };
+    result_block
+}
+
+machine search_teddy_anchored1_avx2(
+    haystack: @[u8],
+    stream_first: @[u8],
+    hit_limit: u64,
+    delim_limit: u64,
+    delim_offset: u64,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires hit_limit <= haystack.length && delim_limit < hit_limit && delim_offset <= delim_limit
+    requires delim_limit <= haystack.length && delim_limit <= stream_first.length
+    reaches none
+    terminates by delim_limit - delim_offset
+{
+    let block: |ttypes|::TeddyBlock = scan_teddy_anchored1_blocks(
+        haystack,
+        stream_first,
+        delim_limit,
+        delim_offset,
+        @searcher.delim_vec,
+        @searcher.lo_mask[0u64],
+        @searcher.hi_mask[0u64],
+        nibble_mask,
+        zero_vec
+    );
+    let next_offset: u64 = block.next;
+    let hit: |ttypes|::TeddyHit = match next_offset <= delim_limit && block.base != next_offset {
+        true -> |ttypes|::verify_candidate_mask_anchored(haystack, searcher, hit_limit, block.base, block.hit_mask),
+        false -> |ttypes|::teddy_miss()
+    };
+    transition {
+        next_offset > delim_limit -> |ttypes|::teddy_miss(),
+        block.base == next_offset -> scan_teddy_scalar(haystack, searcher, hit_limit, next_offset + 1u64),
+        hit.found -> hit,
+        next_offset > delim_offset -> search_teddy_anchored1_avx2(haystack, stream_first, hit_limit, delim_limit, next_offset, searcher, nibble_mask, zero_vec),
+        _ -> |ttypes|::teddy_miss()
+    }
+}
+
+machine search_teddy_anchored2_avx2(
+    haystack: @[u8],
+    stream_first: @[u8],
+    stream_second: @[u8],
+    hit_limit: u64,
+    delim_limit: u64,
+    delim_offset: u64,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires hit_limit <= haystack.length && delim_limit < hit_limit && delim_offset <= delim_limit
+    requires delim_limit <= haystack.length && delim_limit <= stream_first.length && delim_limit <= stream_second.length
+    reaches none
+    terminates by delim_limit - delim_offset
+{
+    let block: |ttypes|::TeddyBlock = scan_teddy_anchored2_blocks(
+        haystack,
+        stream_first,
+        stream_second,
+        delim_limit,
+        delim_offset,
+        @searcher.delim_vec,
+        @searcher.lo_mask[0u64],
+        @searcher.hi_mask[0u64],
+        @searcher.lo_mask[1u64],
+        @searcher.hi_mask[1u64],
+        nibble_mask,
+        zero_vec
+    );
+    let next_offset: u64 = block.next;
+    let hit: |ttypes|::TeddyHit = match next_offset <= delim_limit && block.base != next_offset {
+        true -> |ttypes|::verify_candidate_mask_anchored(haystack, searcher, hit_limit, block.base, block.hit_mask),
+        false -> |ttypes|::teddy_miss()
+    };
+    transition {
+        next_offset > delim_limit -> |ttypes|::teddy_miss(),
+        block.base == next_offset -> scan_teddy_scalar(haystack, searcher, hit_limit, next_offset + 1u64),
+        hit.found -> hit,
+        next_offset > delim_offset ->
+            search_teddy_anchored2_avx2(haystack, stream_first, stream_second, hit_limit, delim_limit, next_offset, searcher, nibble_mask, zero_vec),
+        _ -> |ttypes|::teddy_miss()
+    }
+}
+
+machine scan_teddy_scalar(
+    haystack: @[u8],
+    searcher: @|ttypes|::TeddySearcher,
+    limit: u64,
+    offset: u64
+) -> |ttypes|::TeddyHit
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires offset <= limit && limit <= haystack.length
+    reaches none
+    terminates by limit - offset
+{
+    let hit: |ttypes|::TeddyHit = match offset < limit && offset < haystack.length && searcher.min_len <= haystack.length - offset {
+        true -> |ttypes|::verify_at_offset(haystack, searcher, offset),
+        false -> |ttypes|::teddy_miss()
+    };
+    transition {
+        offset == limit -> |ttypes|::teddy_miss(),
+        !(offset < haystack.length && searcher.min_len <= haystack.length - offset) -> |ttypes|::teddy_miss(),
+        hit.found -> hit,
+        _ -> scan_teddy_scalar(haystack, searcher, limit, offset + 1u64)
+    }
+}
+
+machine search_teddy3_full_avx2(
+    haystack: @[u8],
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires offset <= limit && limit <= haystack.length
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+    terminates by limit - offset
+{
+    let block: |ttypes|::TeddyBlock = scan_teddy3_full_blocks(
+        stream_first,
+        stream_second,
+        stream_third,
+        limit,
+        offset,
+        @searcher.lo_mask[0u64],
+        @searcher.hi_mask[0u64],
+        @searcher.lo_mask[1u64],
+        @searcher.hi_mask[1u64],
+        @searcher.lo_mask[2u64],
+        @searcher.hi_mask[2u64],
+        nibble_mask,
+        zero_vec
+    );
+    let next_offset: u64 = block.next;
+    let hit: |ttypes|::TeddyHit = match next_offset <= limit && block.base != next_offset {
+        true -> |ttypes|::verify_candidate_mask(haystack, searcher, limit, block.base, block.hit_mask),
+        false -> |ttypes|::teddy_miss()
+    };
+    transition {
+        next_offset > limit -> |ttypes|::teddy_miss(),
+        block.base == next_offset -> scan_teddy_scalar(haystack, searcher, limit, next_offset),
+        hit.found -> hit,
+        next_offset > offset ->
+            search_teddy3_full_avx2(haystack, stream_first, stream_second, stream_third, limit, next_offset, searcher, nibble_mask, zero_vec),
+        _ -> |ttypes|::teddy_miss()
+    }
+}
+
+machine search_teddy3_avx2(
+    haystack: @[u8],
+    stream_first: @[u8],
+    stream_second: @[u8],
+    stream_third: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires offset <= limit && limit <= haystack.length
+    requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
+    reaches none
+    terminates by limit - offset
+{
+    let block: |ttypes|::TeddyBlock = scan_teddy3_blocks(
+        stream_first,
+        stream_second,
+        stream_third,
+        limit,
+        offset,
+        @searcher.lo_mask[0u64],
+        @searcher.hi_mask[0u64],
+        @searcher.lo_mask[1u64],
+        @searcher.hi_mask[1u64],
+        searcher,
+        nibble_mask,
+        zero_vec
+    );
+    let next_offset: u64 = block.next;
+    let hit: |ttypes|::TeddyHit = match next_offset <= limit && block.base != next_offset {
+        true -> |ttypes|::verify_candidate_mask(haystack, searcher, limit, block.base, block.hit_mask),
+        false -> |ttypes|::teddy_miss()
+    };
+    transition {
+        next_offset > limit -> |ttypes|::teddy_miss(),
+        block.base == next_offset -> scan_teddy_scalar(haystack, searcher, limit, next_offset),
+        hit.found -> hit,
+        next_offset > offset -> search_teddy3_avx2(haystack, stream_first, stream_second, stream_third, limit, next_offset, searcher, nibble_mask, zero_vec),
+        _ -> |ttypes|::teddy_miss()
+    }
+}
+
+machine search_teddy2_avx2(
+    haystack: @[u8],
+    stream_first: @[u8],
+    stream_second: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires offset <= limit && limit <= haystack.length
+    requires limit <= stream_first.length && limit <= stream_second.length
+    reaches none
+    terminates by limit - offset
+{
+    let block: |ttypes|::TeddyBlock = scan_teddy2_blocks(
+        stream_first,
+        stream_second,
+        limit,
+        offset,
+        @searcher.lo_mask[0u64],
+        @searcher.hi_mask[0u64],
+        @searcher.lo_mask[1u64],
+        @searcher.hi_mask[1u64],
+        nibble_mask,
+        zero_vec
+    );
+    let next_offset: u64 = block.next;
+    let hit: |ttypes|::TeddyHit = match next_offset <= limit && block.base != next_offset {
+        true -> |ttypes|::verify_candidate_mask(haystack, searcher, limit, block.base, block.hit_mask),
+        false -> |ttypes|::teddy_miss()
+    };
+    transition {
+        next_offset > limit -> |ttypes|::teddy_miss(),
+        block.base == next_offset -> scan_teddy_scalar(haystack, searcher, limit, next_offset),
+        hit.found -> hit,
+        next_offset > offset -> search_teddy2_avx2(haystack, stream_first, stream_second, limit, next_offset, searcher, nibble_mask, zero_vec),
+        _ -> |ttypes|::teddy_miss()
+    }
+}
+
+machine search_teddy1_avx2(
+    haystack: @[u8],
+    stream_first: @[u8],
+    limit: u64,
+    offset: u64,
+    searcher: @|ttypes|::TeddySearcher,
+    nibble_mask: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>
+) -> |ttypes|::TeddyHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires offset <= limit && limit <= haystack.length
+    requires limit <= stream_first.length
+    reaches none
+    terminates by limit - offset
+{
+    let block: |ttypes|::TeddyBlock = scan_teddy1_blocks(stream_first, limit, offset, @searcher.lo_mask[0u64], @searcher.hi_mask[0u64], nibble_mask, zero_vec);
+    let next_offset: u64 = block.next;
+    let hit: |ttypes|::TeddyHit = match next_offset <= limit && block.base != next_offset {
+        true -> |ttypes|::verify_candidate_mask(haystack, searcher, limit, block.base, block.hit_mask),
+        false -> |ttypes|::teddy_miss()
+    };
+    transition {
+        next_offset > limit -> |ttypes|::teddy_miss(),
+        block.base == next_offset -> scan_teddy_scalar(haystack, searcher, limit, next_offset),
+        hit.found -> hit,
+        next_offset > offset -> search_teddy1_avx2(haystack, stream_first, limit, next_offset, searcher, nibble_mask, zero_vec),
+        _ -> |ttypes|::teddy_miss()
+    }
+}
+
+public machine find_teddy_scalar(
+    haystack: @[u8],
+    start_offset: u64,
+    searcher: @|ttypes|::TeddySearcher
+) -> |ttypes|::TeddyHit
+    reaches none
+{
+    let hit_result: |ttypes|::TeddyHit = match {
+        !searcher.valid || searcher.min_len == 0u64 || searcher.gap0 >= searcher.min_len || searcher.gap1 >= searcher.min_len || searcher.gap2 >= searcher.min_len ->
+            |ttypes|::teddy_miss(),
+        start_offset > haystack.length || searcher.min_len > haystack.length - start_offset -> |ttypes|::teddy_miss(),
+        _ -> {
+            let limit: u64 = (haystack.length - searcher.min_len) + 1u64;
+            match start_offset < limit && limit <= haystack.length {
+                true -> scan_teddy_scalar(haystack, searcher, limit, start_offset),
+                false -> |ttypes|::teddy_miss()
+            }
+        }
+    };
+    hit_result
+}
+
+// :Avx2Precondition
+public machine find_teddy_avx2(
+    haystack: @[u8],
+    start_offset: u64,
+    searcher: @|ttypes|::TeddySearcher
+) -> |ttypes|::TeddyHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let hit_result: |ttypes|::TeddyHit = match {
+        !searcher.valid || searcher.min_len == 0u64 || searcher.gap0 >= searcher.min_len || searcher.gap1 >= searcher.min_len || searcher.gap2 >= searcher.min_len ->
+            |ttypes|::teddy_miss(),
+        start_offset > haystack.length || searcher.min_len > haystack.length - start_offset -> |ttypes|::teddy_miss(),
+        _ -> {
+            let limit: u64 = (haystack.length - searcher.min_len) + 1u64;
+            match {
+                start_offset >= limit || limit > haystack.length -> |ttypes|::teddy_miss(),
+                searcher.line_anchored -> {
+                    let hit0: |ttypes|::TeddyHit = match start_offset == 0u64 {
+                        true -> |ttypes|::verify_at_offset(haystack, searcher, 0u64),
+                        false -> |ttypes|::teddy_miss()
+                    };
+                    match hit0.found {
+                        true -> hit0,
+                        false -> {
+                            let scan_start: u64 = match start_offset == 0u64 {
+                                true -> 1u64,
+                                false -> start_offset
+                            };
+                            match {
+                                scan_start >= limit -> |ttypes|::teddy_miss(),
+                                limit - scan_start < 32u64 -> scan_teddy_scalar(haystack, searcher, limit, scan_start),
+                                _ -> {
+                                    let delim_start: u64 = scan_start - 1u64;
+                                    let delim_limit: u64 = limit - 1u64;
+                                    let s0_off: u64 = 1u64 + searcher.gap0;
+                                    let s1_off: u64 = 1u64 + searcher.gap1;
+                                    let stream_first: @[u8] = @haystack[s0_off..];
+                                    match {
+                                        searcher.pattern_count > 8u64 && searcher.fingerprint_len >= 2u64 && s1_off <= haystack.length -> {
+                                            let stream_second: @[u8] = @haystack[s1_off..];
+                                            search_teddy_anchored2_avx2(
+                                                haystack,
+                                                stream_first,
+                                                stream_second,
+                                                limit,
+                                                delim_limit,
+                                                delim_start,
+                                                searcher,
+                                                @searcher.nibble_mask,
+                                                @searcher.zero_vec
+                                            )
+                                        },
+                                        _ ->
+                                            search_teddy_anchored1_avx2(
+                                                haystack,
+                                                stream_first,
+                                                limit,
+                                                delim_limit,
+                                                delim_start,
+                                                searcher,
+                                                @searcher.nibble_mask,
+                                                @searcher.zero_vec
+                                            )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                limit - start_offset < 32u64 -> scan_teddy_scalar(haystack, searcher, limit, start_offset),
+                _ -> {
+                    let stream_first: @[u8] = @haystack[searcher.gap0..];
+                    match {
+                        searcher.fingerprint_len == 3u64 -> {
+                            let stream_second: @[u8] = @haystack[searcher.gap1..];
+                            let stream_third: @[u8] = @haystack[searcher.gap2..];
+                            match limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length {
+                                true ->
+                                    match searcher.use_full_3stream {
+                                        true ->
+                                            search_teddy3_full_avx2(
+                                                haystack,
+                                                stream_first,
+                                                stream_second,
+                                                stream_third,
+                                                limit,
+                                                start_offset,
+                                                searcher,
+                                                @searcher.nibble_mask,
+                                                @searcher.zero_vec
+                                            ),
+                                        false ->
+                                            search_teddy3_avx2(
+                                                haystack,
+                                                stream_first,
+                                                stream_second,
+                                                stream_third,
+                                                limit,
+                                                start_offset,
+                                                searcher,
+                                                @searcher.nibble_mask,
+                                                @searcher.zero_vec
+                                            )
+                                    },
+                                false -> |ttypes|::teddy_miss()
+                            }
+                        },
+                        searcher.fingerprint_len == 2u64 -> {
+                            let stream_second: @[u8] = @haystack[searcher.gap1..];
+                            match limit <= stream_first.length && limit <= stream_second.length {
+                                true ->
+                                    search_teddy2_avx2(
+                                        haystack,
+                                        stream_first,
+                                        stream_second,
+                                        limit,
+                                        start_offset,
+                                        searcher,
+                                        @searcher.nibble_mask,
+                                        @searcher.zero_vec
+                                    ),
+                                false -> |ttypes|::teddy_miss()
+                            }
+                        },
+                        searcher.fingerprint_len == 1u64 -> {
+                            match limit <= stream_first.length {
+                                true -> search_teddy1_avx2(haystack, stream_first, limit, start_offset, searcher, @searcher.nibble_mask, @searcher.zero_vec),
+                                false -> |ttypes|::teddy_miss()
+                            }
+                        },
+                        _ -> |ttypes|::teddy_miss()
+                    }
+                }
+            }
+        }
+    };
+    hit_result
+}

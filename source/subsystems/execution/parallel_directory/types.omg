@@ -1,0 +1,373 @@
+// Shared state, per-worker scratch structures, matcher constants, and leaf
+// helpers for `parallel_directory/`.
+
+use source/foundation/types.omg;
+use source/subsystems/matching/kernels/motif_filter.omg as motif;
+use source/subsystems/matching/kernels/types.omg as ktypes;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use source/subsystems/platform/fast_io.omg;
+use source/subsystems/traversal/glob.omg;
+use source/subsystems/traversal/walker/ignore.omg as wignore;
+use source/subsystems/matching/literal.omg;
+use source/subsystems/matching/unicode.omg;
+
+public const MAX_WORKERS: u64 = 64u64;
+public const DEFAULT_MAX_WORKERS: u64 = 16u64;
+public const DIR_QUEUE_WORDS_CAP: u64 = 0x8000u64; // 64 slots * 512 u64 words (4 KiB) per path.
+public const RULE_SCOPE_CAP: u64 = 0x0200u64; // Max shared nested ignore scopes before private-stack fallback.
+public const RULE_ARENA_WORDS_CAP: u64 = 0x4000u64; // 128 KiB bump arena for packed nested ignore deltas.
+// @Robustness: Spin counts are empirically tuned for NVMe/page-cache walks;
+// under extreme I/O stall a tail worker may retire early, leaving remaining work
+// on the active workers (correct, never deadlocks, only reduces tail concurrency).
+public const STARTUP_IDLE_ROUNDS: u64 = 0x0004_0000u64;
+public const TAIL_IDLE_ROUNDS: u64 = 0x8000u64;
+public const WORKER_READ_CAP: u64 = 0x0004_0000u64; // 256 KiB reusable per-worker read buffer; files >= this stream.
+public const WORKER_OUT_CAP: u64 = 0x0001_0000u64; // 64 KiB private stdout staging buffer per worker.
+public const WORKER_FLUSH_THRESHOLD: u64 = 0xC000u64; // Try non-blocking flush at 48 KiB; 16 KiB headroom avoids blocking.
+public const WORKER_PATH_STORAGE_CAP: u64 = 0x0040_0000u64; // 4 MiB demand-paged per-worker LIFO private directory stack.
+public const BINARY_CHECK_BYTES: u64 = 0x2000u64; // Matches ripgrep's 8 KiB NUL-byte binary heuristic.
+public const BIG_FILE_MIN_BYTES: u64 = 0x0200_0000u64; // 32 MiB threshold to defer giant files inside dir walks to parallel_file.
+public const BIG_FILE_CAP: u64 = 16u64; // Up to 16 giant files deferred per directory walk.
+public const BIG_FILE_WORDS_CAP: u64 = 0x2000u64; // 16 slots * 512 u64 words (4 KiB) per deferred big file path.
+public const SLOT_FLAG_FILE_BATCH: u64 = 0x0001_0000_0000_0000u64; // Bit 48 of shared_dir_meta: payload is a packed file batch.
+public const FILE_BATCH_TARGET_BYTES: u64 = 0x0800u64; // Target payload size (~100 filenames) per stolen file batch.
+
+public const MATCHER_PURE_LITERAL: u64 = 0u64;
+public const MATCHER_REGEX_PREFILTERED: u64 = 1u64;
+public const MATCHER_REGEX_DIRECT: u64 = 2u64;
+public const MATCHER_TEDDY_PURE: u64 = 3u64;
+public const MATCHER_TEDDY_PREFILTERED: u64 = 4u64;
+
+// Keep CLI-owned filters borrowed through the final thread join.
+public data FilterReferences<'filters> [copy] {
+    case Unfiltered;
+    case Filtered(glob_filters: @'filters |glob|::GlobFilterSet, type_filters: @'filters |glob|::FileTypeFilterSet);
+}
+
+public data RootIgnoreRules<'rules> [copy] {
+    case Empty;
+    case Loaded(rules: @'rules |wignore|::IgnoreSet);
+}
+
+// Shared state owned on the launcher's stack and borrowed read-only by all
+// worker threads until the final join_worker completes.
+public data ParallelShared<'filters> {
+    // --- Hot cross-core atomics (each isolated on a 128-byte line to prevent
+    //     false sharing across cores and x86/ARM64 adjacent-line prefetchers) ---
+    occupied_slots: AtomicU64; // Bitmask of reserved/in-use queue slots (cleared only after reader copies path).
+    pad_occupied_0: u64;
+    pad_occupied_1: u64;
+    pad_occupied_2: u64;
+    pad_occupied_3: u64;
+    pad_occupied_4: u64;
+    pad_occupied_5: u64;
+    pad_occupied_6: u64;
+    pad_occupied_7: u64;
+    pad_occupied_8: u64;
+    pad_occupied_9: u64;
+    pad_occupied_10: u64;
+    pad_occupied_11: u64;
+    pad_occupied_12: u64;
+    pad_occupied_13: u64;
+    pad_occupied_14: u64;
+
+    pending_dirs: AtomicU64; // In-flight directories (queued + currently walking); zero means global done.
+    pad_pend_0: u64;
+    pad_pend_1: u64;
+    pad_pend_2: u64;
+    pad_pend_3: u64;
+    pad_pend_4: u64;
+    pad_pend_5: u64;
+    pad_pend_6: u64;
+    pad_pend_7: u64;
+    pad_pend_8: u64;
+    pad_pend_9: u64;
+    pad_pend_10: u64;
+    pad_pend_11: u64;
+    pad_pend_12: u64;
+    pad_pend_13: u64;
+    pad_pend_14: u64;
+
+    ready_slots: AtomicU64; // Bitmask of slots whose path/meta are published and claimable by thieves.
+    pad_ready_0: u64;
+    pad_ready_1: u64;
+    pad_ready_2: u64;
+    pad_ready_3: u64;
+    pad_ready_4: u64;
+    pad_ready_5: u64;
+    pad_ready_6: u64;
+    pad_ready_7: u64;
+    pad_ready_8: u64;
+    pad_ready_9: u64;
+    pad_ready_10: u64;
+    pad_ready_11: u64;
+    pad_ready_12: u64;
+    pad_ready_13: u64;
+    pad_ready_14: u64;
+
+    stdout_lock: AtomicU64; // 0 = unlocked, 1 = held while flushing a worker's stdout buffer or long record.
+    pad_lock_0: u64;
+    pad_lock_1: u64;
+    pad_lock_2: u64;
+    pad_lock_3: u64;
+    pad_lock_4: u64;
+    pad_lock_5: u64;
+    pad_lock_6: u64;
+    pad_lock_7: u64;
+    pad_lock_8: u64;
+    pad_lock_9: u64;
+    pad_lock_10: u64;
+    pad_lock_11: u64;
+    pad_lock_12: u64;
+    pad_lock_13: u64;
+    pad_lock_14: u64;
+
+    had_match: AtomicU64; // Sticky 0 -> 1 once any worker reports a match (or non-match for -L).
+    pad_match_0: u64;
+    pad_match_1: u64;
+    pad_match_2: u64;
+    pad_match_3: u64;
+    pad_match_4: u64;
+    pad_match_5: u64;
+    pad_match_6: u64;
+    pad_match_7: u64;
+    pad_match_8: u64;
+    pad_match_9: u64;
+    pad_match_10: u64;
+    pad_match_11: u64;
+    pad_match_12: u64;
+    pad_match_13: u64;
+    pad_match_14: u64;
+
+    // --- Low-frequency status flags & pool size ---
+    had_error: AtomicU64; // Sticky 0 -> 1 on any I/O, path-length, or allocation error.
+    stop_early: AtomicU64; // Sticky 0 -> 1 on --quiet match so other workers bail out cleanly.
+    worker_count: u64; // Total workers including main thread (1..=MAX_WORKERS).
+
+    // --- Immutable search configuration & precompiled matchers (read-only after spawn) ---
+    config: |types|::SearchConfig;
+    has_glob_or_type_filters: bool8; // True when explicit glob/type filters can override hidden/ignored skips.
+    allow_relative_reads: bool8; // True when !list_files && !has_glob_or_type_filters; enables openat/NtOpenFile.
+    filters: FilterReferences<'filters>;
+    root_rules: RootIgnoreRules<'filters>;
+    root_in_git_repo: bool8; // True when root or an ancestor contains a .git marker (enables .gitignore).
+    matcher_kind: u64; // One of MATCHER_* constants above.
+    case_insensitive: bool8;
+    delim: u8; // 0x0A ('\n') or 0x00 for --null-data.
+    is_teddy: bool8;
+    can_prefilter: bool8; // True when literal/Teddy can scan whole buffers before splitting lines.
+    can_stream_large_base: bool8; // True when large relative files can stream via 256 KiB read_buf.
+    allow_big_file_defer: bool8; // True when >= 4 MiB files can be deferred to parallel_file after join.
+    need_span: bool8; // True when match start/end offsets are required (color, -o, --count-matches).
+    literal_searcher: |ktypes|::LiteralSearcher;
+    teddy_searcher: |ttypes|::TeddySearcher;
+    // Full fixed string or extracted regex hint, matching literal_searcher.
+    literal_bytes: [u8; 256];
+    literal_len: u64; // Active prefix length in literal_bytes (0..=256).
+    program: |rtypes|::RegexProgram;
+    show_filename: bool8;
+    show_line_number: bool8;
+    use_color: bool8;
+
+    root_len: u64; // Byte length of search root prefix used to slice relative paths for ignore rules.
+    glob_path_start: u64; // Byte offset where glob-matched path begins (0 when no glob filters).
+
+    // --- Lock-free 64-slot shared directory / file-batch queue (:SharedDirQueue) ---
+    // :SharedDirQueue: Producers claim a bit in occupied_slots (Receive), write
+    // path words + meta (NoOrdering), increment pending_dirs (Publish), then set
+    // the bit in ready_slots (Publish). Consumers clear ready_slots (Receive),
+    // read meta + path words (NoOrdering), then clear occupied_slots (Publish).
+    // Meta packs: bits [0..16) = payload len, [16..32) = depth, [32..48) = rule_scope,
+    // bit 48 = SLOT_FLAG_FILE_BATCH (packed parent + filenames instead of directory path).
+    shared_dir_meta: [AtomicU64; 64];
+    shared_dir_words: [AtomicU64; 32768]; // 512 u64 words (4096 B) per slot, indexed by (slot << 9).
+
+    // --- Lock-free deferred giant-file table (>= 4 MiB -> parallel_file after join) ---
+    big_file_count: AtomicU64;
+    big_file_lens: [AtomicU64; 16];
+    big_file_words: [AtomicU64; 8192]; // 16 slots * 512 u64 words (4096 B) per path.
+
+    // --- Lock-free bump-allocated nested .gitignore delta pool (:DeltaScopePool) ---
+    // :DeltaScopePool: Scope IDs are 1-based (0 = root rules only). Publishers
+    // bump next_rule_scope and next_rule_word (NoOrdering), write packed header
+    // + pattern words (NoOrdering), then publish shared_rule_meta[scope - 1]
+    // with bit 63 set (Publish). Consumers load meta (Receive) and replay delta
+    // rules above root_rule_count. Once either counter hits its cap, publication
+    // returns 0 and the subtree stays on the worker's private stack.
+    next_worker_id: AtomicU64; // Assigns unique worker indices to spread slot_shift across the 64-bit mask.
+    next_rule_scope: AtomicU64; // Bump index into shared_rule_meta (0..RULE_SCOPE_CAP).
+    next_rule_word: AtomicU64; // Bump cursor into shared_rule_words (0..RULE_ARENA_WORDS_CAP).
+    shared_rule_meta: [AtomicU64; 512]; // Bit 63 = ready; [0..24) = word_offset, [24..40) = delta_count, [40..63) = words.
+    shared_rule_words: [AtomicU64; 16384];
+}
+
+public data ParallelOutcome [copy] {
+    had_match: bool8;
+    had_error: bool8;
+    seeded: bool8;
+    deferred_count: u64;
+}
+
+// Per-worker mutable state allocated once on OS pages in parallel_worker_main
+// (:WorkerScratchNoZero). Never shared across threads.
+public data WorkerLocal {
+    // --- Matcher & ignore state ---
+    scratch: |rtypes|::RegexScratch;
+    rules: |wignore|::IgnoreSet; // [0..root_rule_count) = immutable root prefix; tail = current nested scope.
+    root_rule_count: u64; // Truncate watermark restored between stolen subtrees.
+    shared_rule_scope: u64; // Cached 1-based scope ID (:DeltaScopePool) matching shared_rule_count, or 0.
+    shared_rule_count: u64; // Rule count at the time shared_rule_scope was published/loaded.
+
+    // --- Queue & OS handle state ---
+    slot_shift: u64; // (worker_id * 4) & 63; spreads queue slot probes across the 64-bit mask.
+    rel_open: |fast_io|::FastRelativeOpenState; // Reusable NT OBJECT_ATTRIBUTES / POSIX openat scratch.
+    dir_top: u64; // Downward-growing LIFO stack cursor into 64 KiB dir_storage (starts at length).
+
+    // --- Hoisted regex fast-path flags (computed once in init_worker_matcher) ---
+    dfa_ok: bool8;
+    quick_ok: bool8; // True when quick_check_prefix_hit can reject/accept prefix hits inline.
+    prefix_step: u64; // Safe advance distance on PREFIX_HIT_NO without missing overlapping hits.
+    min_match_len: u64; // Exact ShiftOr minimum match length (0 when unavailable).
+    motif_plan: |motif|::MotifFilterPlan; // Precomputed AVX2 L2-window Stage 1 candidate filter.
+    motif_candidates: [|motif|::CandidateSpan; 128]; // Reusable L1-resident Stage 1 -> Stage 2 candidate list.
+
+    // --- Worker-local outcome flags (merged into ParallelShared once on exit) ---
+    local_match: bool8;
+    local_error: bool8;
+    local_stop: bool8;
+}
+
+// :WorkerScratchNoZero: Omega zero-initializes local stack arrays on entry to
+// every machine. Keeping WorkerPathScratch (~13 KiB), WorkerDirBuffers (128 KiB),
+// and WorkerLocal allocated once in parallel_worker_main avoids ~735 MB of
+// redundant stack memset(0) across an 86k-file directory walk. WorkerPathScratch
+// stays separate from WorkerLocal so path borrows never alias mutable WorkerLocal.
+public data WorkerPathScratch {
+    child_path: [u8; 4096]; // Joined child path buffer (max path length 4096).
+    rel_path: [u8; 4096]; // Root-relative path for anchored ignore checks & delta-rule decoding.
+    batch_pack: [u8; 4096]; // Reusable file-batch packing buffer for flat-dir offloading.
+    name_buf: [u8; 765]; // UTF-8 decoded dirent name (Windows UTF-16LE max 255 units * 3 UTF-8 bytes).
+}
+
+// Primary dirent batch buffer plus a dedicated EOF-probe buffer so
+// discover_rules checks for a second batch without copying primary bytes out
+// and back on every directory (:WorkerScratchNoZero).
+public data WorkerDirBuffers {
+    primary: |fast_io|::FastDirBuffer;
+    probe: |fast_io|::FastDirBuffer;
+}
+
+// Bounded main-thread BFS queue for probe_quiet_early (up to 32 dirs / depth 4 / 24 files).
+public data ProbeQueue {
+    count: u64; // Enqueued directories (0..=32).
+    used: u64; // Bytes used in packed paths arena (0..=16384).
+    files_checked: u64; // Stop probing at 24 files to hand off to full worker pool.
+    paths: [u8; 16384];
+    spans: [|types|::MatchSpan; 32];
+    depths: [u64; 32];
+}
+
+public data FileState [copy] {
+    lines_matched: u64;
+    matches_found: u64;
+    last_printed_line: u64;
+    printed_any: bool8;
+    matched_any: bool8;
+}
+
+public data LineHit [copy] {
+    matched: bool8;
+    match_start: u64; // Absolute byte offset into content (valid when matched == true).
+    match_end: u64; // Exclusive byte offset into content (== match_start when !need_span).
+}
+
+public machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    reaches none
+    ensures result <= left && result <= right
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+public machine delimiter_byte(
+    null_data: bool8
+) -> u8
+    reaches none
+{
+    transition null_data {
+        true -> 0u8,
+        false -> 10u8
+    }
+}
+
+public machine strip_trailing_cr(
+    line: @[u8],
+    null_data: bool8
+) -> @[u8]
+    reaches none
+{
+    transition !null_data && line.length > 0u64 && line[line.length - 1u64] == 13u8 {
+        true -> @line[0u64..(line.length - 1u64)],
+        false -> line
+    }
+}
+
+public machine check_word_boundary_mode(
+    line: @[u8],
+    start: u64,
+    end: u64,
+    use_unicode: bool8
+) -> bool8
+    reaches none
+{
+    let boundary_matches: bool8 = match start <= end && end <= line.length {
+        false -> false,
+        true -> {
+            let before_non_ascii: bool8 = use_unicode && start > 0u64 && line[start - 1u64] >= 128u8;
+            let after_non_ascii: bool8 = use_unicode && end < line.length && line[end] >= 128u8;
+            match !before_non_ascii && !after_non_ascii {
+                true -> |literal|::check_word_boundary(line, start, end),
+                false -> {
+                    let before_ok: bool8 = match start == 0u64 {
+                        true -> true,
+                        false -> {
+                            let prev: |unicode|::DecodedCodepoint = |unicode|::decode_utf8_prev(line, start);
+                            !prev.valid || !|unicode|::unicode_is_word(prev.codepoint)
+                        }
+                    };
+                    let after_ok: bool8 = match end >= line.length {
+                        true -> true,
+                        false -> {
+                            let next: |unicode|::DecodedCodepoint = |unicode|::decode_utf8(line, end);
+                            !next.valid || !|unicode|::unicode_is_word(next.codepoint)
+                        }
+                    };
+                    before_ok && after_ok
+                }
+            }
+        }
+    };
+    boundary_matches
+}
+
+public machine is_binary(
+    content: @[u8],
+    config: @|types|::SearchConfig
+) -> bool8
+    reaches none
+{
+    let binary_found: bool8 = match config.binary_as_text || config.binary_detect || config.null_delimited {
+        true -> false,
+        false -> {
+            let limit: u64 = min_u64(content.length, BINARY_CHECK_BYTES);
+            |literal|::contains_nul_byte(@content[0u64..limit])
+        }
+    };
+    binary_found
+}

@@ -1,0 +1,478 @@
+// Path normalization, joining, hidden-name helpers, glob matching, and
+// portable `{system}` file-reading/mapping helpers for `walker/`.
+
+use source/foundation/types.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg as slices;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/filesystem/mapping.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/worker_pool/worker_pool_state.omg as workers;
+
+public machine is_dot_or_dotdot(
+    entry_name: @[u8]
+) -> bool8
+    reaches none
+{
+    |slices|::bytes_equal(entry_name, ".") || |slices|::bytes_equal(entry_name, "..")
+}
+
+public machine is_hidden_name(
+    entry_name: @[u8]
+) -> bool8
+    reaches none
+{
+    entry_name.length > 0 && entry_name[0] == 46 && !is_dot_or_dotdot(entry_name)
+}
+
+public machine is_git_dir_name(
+    entry_name: @[u8]
+) -> bool8
+    reaches none
+{
+    |slices|::bytes_equal(entry_name, ".git")
+}
+
+public machine should_skip_entry(
+    entry_name: @[u8],
+    is_dir: bool8,
+    hidden: bool8,
+    no_ignore: bool8
+) -> bool8
+    reaches none
+{
+    // --no-ignore only bypasses rules. .git follows the normal hidden policy.
+    is_dot_or_dotdot(entry_name) || (!hidden && is_hidden_name(entry_name))
+}
+
+public machine normalize_separator(
+    byte: u8
+) -> u8
+    reaches none
+{
+    transition byte == 92 {
+        true -> 47,
+        false -> byte
+    }
+}
+
+public machine path_separator(
+    path: @[u8],
+    end: u64
+) -> u8
+    requires end <= path.length
+    terminates by end
+    reaches none
+{
+    let is_separator: bool8 = end > 0 && normalize_separator(path[end - 1]) == 47;
+    transition {
+        end == 0 -> 47,
+        is_separator -> path[end - 1],
+        _ -> path_separator(path, end - 1)
+    }
+}
+
+// entry_name is one directory component. Prefer the last separator in base.
+public machine join_path(
+    base_path: @[u8],
+    entry_name: @[u8],
+    output: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let strip_leading_separator: bool8 = base_path.length > 0 && normalize_separator(base_path[base_path.length - 1]) == 47 && entry_name.length > 0
+        && normalize_separator(entry_name[0]) == 47;
+    transition entry_name.length > 0 && strip_leading_separator {
+        true -> join_component(base_path, @entry_name[1..entry_name.length], output),
+        false -> join_component(base_path, entry_name, output)
+    }
+}
+
+machine join_component(
+    base_path: @[u8],
+    entry_name: @[u8],
+    output: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let prefix: u64 = base_path.length;
+    let insert: bool8 = prefix > 0 && normalize_separator(base_path[prefix - 1]) != 47 && entry_name.length > 0 && normalize_separator(entry_name[0]) != 47;
+    let result_value: u64 = match {
+        prefix > output.length -> 0,
+        insert && prefix >= output.length -> 0,
+        _ -> {
+            let offset: u64 = match insert && prefix < output.length {
+                true -> prefix + 1,
+                false -> prefix
+            };
+            match offset <= output.length && entry_name.length <= output.length - offset {
+                false -> 0,
+                true -> {
+                    _ = |slices|::copy_bytes_range(base_path, output, 0, 0, prefix);
+                    match insert && prefix < output.length {
+                        true -> {
+                            output[prefix] = path_separator(base_path, prefix);
+                        },
+                        false -> {}
+                    };
+                    _ = |slices|::copy_bytes_range(entry_name, output, 0, offset, entry_name.length);
+                    offset + entry_name.length
+                }
+            }
+        }
+    };
+    result_value
+}
+
+public data FileReadMode [copy] {
+    case ReadBuffer;
+    case MemoryMap;
+    case TooLarge;
+    case Skipped;
+}
+
+public machine choose_read_mode(
+    file_size: u64,
+    map_threshold: u64
+) -> FileReadMode
+    reaches none
+{
+    transition {
+        file_size == 0 -> FileReadMode::Skipped,
+        file_size > 0x7FFF_FFFF_FFFF_FFFFu64 -> FileReadMode::TooLarge,
+        file_size >= map_threshold -> FileReadMode::MemoryMap,
+        _ -> FileReadMode::ReadBuffer
+    }
+}
+
+// Reuse the pool's half-open range and remainder distribution exactly.
+public machine partition_work(
+    total_files: u64,
+    worker_index: u64,
+    worker_count: u64
+) -> |types|::MatchSpan
+    reaches none
+{
+    let span: |workers|::WorkerRange = |workers|::partition_for_worker(total_files, worker_count, worker_index);
+    |types|::MatchSpan { start: span.start, end: span.end }
+}
+
+// A successful class match returns the pattern cursor just past ']'.
+machine scan_class(
+    pattern: @[u8],
+    cursor: u64,
+    value: u8,
+    inverted: bool8,
+    found: bool8
+) -> u64
+    terminates?
+    reaches none
+{
+    transition {
+        cursor >= pattern.length -> 0,
+        pattern[cursor] == 93 && found != inverted -> cursor + 1,
+        pattern[cursor] == 93 -> 0,
+        cursor + 1 < pattern.length && cursor + 2 < pattern.length && pattern[cursor + 1] == 45 && pattern[cursor + 2] != 93 ->
+            scan_class(pattern, cursor + 3, value, inverted, found || (pattern[cursor] <= value && value <= pattern[cursor + 2])),
+        _ -> scan_class(pattern, cursor + 1, value, inverted, found || pattern[cursor] == value)
+    }
+}
+
+machine match_atom(
+    pattern: @[u8],
+    cursor: u64,
+    value: u8
+) -> u64
+    terminates?
+    reaches none
+{
+    let result_value: u64 = match {
+        cursor >= pattern.length -> 0,
+        value == 47 && normalize_separator(pattern[cursor]) != 47 -> 0,
+        pattern[cursor] == 91 -> {
+            let first: u64 = cursor + 1;
+            match first < pattern.length && pattern[first] == 33 {
+                true -> scan_class(pattern, first + 1, value, true, false),
+                false -> scan_class(pattern, first, value, false, false)
+            }
+        },
+        pattern[cursor] == 63 || normalize_separator(pattern[cursor]) == value -> cursor + 1,
+        _ -> 0
+    };
+    result_value
+}
+
+public machine glob_match(
+    pattern: @[u8],
+    text: @[u8]
+) -> bool8
+    terminates?
+    reaches none
+{
+    glob_loop(pattern, text, 0, 0, 0, 0, 0, 0, false)
+}
+
+// Tail loop with just two retry positions. '*' can only extend inside a
+// component. '**/' retries at component boundaries, including zero segments.
+// Each retry advances its checkpoint. No stack of star choices is explored.
+machine glob_loop(
+    pattern: @[u8],
+    text: @[u8],
+    cursor: u64,
+    position: u64,
+    star: u64,
+    retry: u64,
+    recursive_star: u64,
+    restart: u64,
+    segments: bool8
+) -> bool8
+    terminates?
+    reaches none
+{
+    let at_end: bool8 = cursor == pattern.length && position == text.length;
+    let is_star: bool8 = !at_end && cursor < pattern.length && pattern[cursor] == 42;
+    let after: u64 = match cursor < pattern.length {
+        true -> cursor + 1,
+        false -> cursor
+    };
+    let is_double_star: bool8 = is_star && after < pattern.length && pattern[after] == 42;
+    let suffix: u64 = match after < pattern.length {
+        true -> after + 1,
+        false -> after
+    };
+    let is_dir_star: bool8 = is_double_star && cursor < pattern.length && suffix < pattern.length && normalize_separator(pattern[suffix]) == 47
+        && (cursor == 0 || normalize_separator(pattern[cursor - 1]) == 47);
+    let next_cursor: u64 = match !at_end && !is_star && position < text.length {
+        true -> match_atom(pattern, cursor, normalize_separator(text[position])),
+        false -> 0
+    };
+    let can_retry_star: bool8 = !at_end && !is_star && !(next_cursor > 0 && position < text.length) && star > 0 && retry < text.length && normalize_separator(text[retry]) != 47;
+    let boundary: u64 = match !at_end && !is_star && !(next_cursor > 0 && position < text.length) && !can_retry_star && recursive_star > 0 && restart < text.length {
+        true ->
+            match segments {
+                true -> find_separator(text, restart),
+                false -> restart
+            },
+        false -> text.length
+    };
+    transition {
+        cursor == pattern.length && position == text.length -> true,
+        cursor < pattern.length && pattern[cursor] == 42 && !is_double_star ->
+            glob_loop(pattern, text, after, position, after, position, recursive_star, restart, segments),
+        cursor < pattern.length && pattern[cursor] == 42 && suffix < pattern.length && is_dir_star ->
+            glob_loop(pattern, text, suffix + 1, position, 0, 0, suffix + 1, position, true),
+        cursor < pattern.length && pattern[cursor] == 42 -> glob_loop(pattern, text, suffix, position, 0, 0, suffix, position, false),
+        next_cursor > 0 && position < text.length -> glob_loop(pattern, text, next_cursor, position + 1, star, retry, recursive_star, restart, segments),
+        can_retry_star && retry < text.length -> glob_loop(pattern, text, star, retry + 1, star, retry + 1, recursive_star, restart, segments),
+        recursive_star > 0 && restart < text.length && boundary < text.length ->
+            glob_loop(pattern, text, recursive_star, boundary + 1, 0, 0, recursive_star, boundary + 1, segments),
+        _ -> false
+    }
+}
+
+public machine find_separator(
+    path: @[u8],
+    cursor: u64
+) -> u64
+    terminates?
+    reaches none
+{
+    let is_separator: bool8 = cursor < path.length && normalize_separator(path[cursor]) == 47;
+    transition {
+        cursor >= path.length || is_separator -> cursor,
+        _ -> find_separator(path, cursor + 1)
+    }
+}
+
+machine fill_buffer(
+    file: |fs|::File,
+    output: @mutable [u8],
+    offset: u64
+) -> |fs|::IoResult
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead
+{
+    let read_outcome: |fs|::IoResult = match offset < output.length {
+        false -> |fs|::IoResult::Ok { count: 0 },
+        true -> {
+            let remaining: u64 = output.length - offset;
+            blocks? |fs|::Filesystem::read(file, @mutable output[offset..output.length], remaining)
+        }
+    };
+    mutable read_count: u64 = 0;
+    mutable read_error_kind: |fs|::ErrorKind = |fs|::ErrorKind::Other;
+    let is_error: bool8 = match read_outcome {
+        |fs|::IoResult::Error { kind } -> {
+            read_error_kind = kind;
+            true
+        },
+        |fs|::IoResult::Ok { count } -> {
+            read_count = count;
+            false
+        }
+    };
+    transition {
+        offset >= output.length -> |fs|::IoResult::Ok { count: offset },
+        is_error -> |fs|::IoResult::Error { kind: read_error_kind },
+        read_count == 0 -> |fs|::IoResult::Ok { count: offset },
+        read_count > output.length - offset -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::Other },
+        _ -> blocks? fill_buffer(file, output, offset + read_count)
+    }
+}
+
+// Single-read fast path for synchronous local regular files fitting within `output`.
+// Falls back cleanly to `read_file` in callers whenever `count == output.length`.
+public machine read_file_once(
+    path: @[u8],
+    output: @mutable [u8]
+) -> |fs|::IoResult
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let result_value: |fs|::IoResult = match |bytes|::no_nul(path) {
+        false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::InvalidInput },
+        true ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Error { kind } -> |fs|::IoResult::Error { kind: kind },
+                |fs|::OpenResult::Ok { file } -> {
+                    let result: |fs|::IoResult = blocks? |fs|::Filesystem::read(file, output, output.length);
+                    match blocks? |fs|::Filesystem::close(file) {
+                        |fs|::UnitResult::Ok -> result,
+                        |fs|::UnitResult::Error { kind } -> |fs|::IoResult::Error { kind: kind }
+                    }
+                }
+            }
+    };
+    result_value
+}
+
+// Include a probe byte so a file growing during the read cannot silently
+// produce a partial result. Zero denotes unavailable metadata.
+public machine file_read_capacity(
+    path: @[u8]
+) -> u64
+    blocks?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: u64 = match |bytes|::no_nul(path) {
+        false -> 0u64,
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                |fs|::MetadataResult::Error { kind as _ } -> 0u64,
+                |fs|::MetadataResult::Ok { meta } ->
+                    match meta.length >= 0i64 {
+                        true -> (meta.length as u64) +| 1u64,
+                        false -> 0u64
+                    }
+            }
+    };
+    result_value
+}
+
+// Read through short reads to EOF or the supplied capacity. A full buffer
+// is a prefix unless the caller knows the file length or reserves a probe byte.
+public machine read_file(
+    path: @[u8],
+    output: @mutable [u8]
+) -> |fs|::IoResult
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    let result_value: |fs|::IoResult = match |bytes|::no_nul(path) {
+        false -> |fs|::IoResult::Error { kind: |fs|::ErrorKind::InvalidInput },
+        true ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Error { kind } -> |fs|::IoResult::Error { kind: kind },
+                |fs|::OpenResult::Ok { file } -> {
+                    let result: |fs|::IoResult = blocks? fill_buffer(file, output, 0);
+                    match blocks? |fs|::Filesystem::close(file) {
+                        |fs|::UnitResult::Ok -> result,
+                        |fs|::UnitResult::Error { kind } -> |fs|::IoResult::Error { kind: kind }
+                    }
+                }
+            }
+    };
+    result_value
+}
+
+// The view outlives its descriptor. Use mapping::length/read on the returned
+// linear Mapping and finish with blocks? |mapping|::unmap(move mapping).
+public machine map_file(
+    path: @[u8]
+) -> |mapping|::MapResult
+    blocks?
+    reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery + |vm|::OsPageMemory
+{
+    let result_value: |mapping|::MapResult = match |bytes|::no_nul(path) {
+        false -> |mapping|::MapResult::Error,
+        true ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Error { kind as _ } -> |mapping|::MapResult::Error,
+                |fs|::OpenResult::Ok { file } -> {
+                    let view: |mapping|::MapResult = blocks? |mapping|::map(file);
+                    _ = blocks? |fs|::Filesystem::close(file);
+                    move view
+                }
+            }
+    };
+    move result_value
+}
+
+public machine glob_path_start(
+    root: @[u8]
+) -> u64
+    blocks?
+    terminates?
+    reaches |fs_auth|::FilesystemMetadataQuery
+{
+    let result_value: u64 = match {
+        root.length == 0 -> 0,
+        normalize_separator(root[0]) != 47 && (root.length < 3 || root[1] != 58 || normalize_separator(root[2]) != 47) -> 0,
+        _ -> {
+            mutable working_directory: [u8; 4096];
+            match blocks? |fs|::Filesystem::canonicalize("." as + |paths|::Path, @mutable working_directory[..]) {
+                |fs|::UnitResult::Error { kind as _ } -> 0,
+                |fs|::UnitResult::Ok -> {
+                    // Windows canonicalization includes the extended path prefix.
+                    match |slices|::bytes_equal(@working_directory[0..4], "\\\\?\\") && root.length >= 2 && root[1] == 58 {
+                        true -> working_directory_prefix(root, @working_directory[4..4096], 0),
+                        false -> working_directory_prefix(root, @working_directory[..], 0)
+                    }
+                }
+            }
+        }
+    };
+    result_value
+}
+
+machine working_directory_prefix(
+    root: @[u8],
+    directory: @[u8],
+    offset: u64
+) -> u64
+    terminates?
+    reaches none
+{
+    let at_end: bool8 = offset < directory.length && offset <= root.length && directory[offset] == 0;
+    let end_value: u64 = match offset < directory.length && offset <= root.length && directory[offset] == 0 {
+        false -> 0,
+        true ->
+            match {
+                offset == root.length || (offset > 0 && normalize_separator(root[offset - 1]) == 47) -> offset,
+                offset < root.length && normalize_separator(root[offset]) == 47 -> offset + 1,
+                _ -> 0
+            }
+    };
+    let bytes_differ: bool8 = !at_end && offset < directory.length && offset < root.length && normalize_separator(directory[offset]) != normalize_separator(root[offset]);
+    transition {
+        offset >= directory.length || offset > root.length -> 0,
+        at_end -> end_value,
+        offset >= root.length || bytes_differ -> 0,
+        _ -> working_directory_prefix(root, directory, offset + 1)
+    }
+}

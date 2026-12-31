@@ -1,0 +1,73 @@
+// Public entry facade for Teddy SIMD multi-literal prefiltering and matching
+// (2..=256 non-empty patterns totaling up to 16 KiB, zero RawMemory, exact
+// leftmost-first alternation priority).
+//
+// Module layout under `source/subsystems/matching/teddy/`:
+//   - types.omg : TeddySearcher, TeddyHit, BYTE_RANK rare-column prep, verifier
+//   - slim.omg  : 8-bucket stream-major 128B Slim Teddy AVX2/NEON + scalar
+//   - tests.omg : Unit test suite registered in `source/tests.omg`
+
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use source/subsystems/matching/teddy/slim.omg;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+
+public machine prepare_teddy_anchored(
+    pattern_bytes: @[u8],
+    starts: @[u64],
+    lengths: @[u64],
+    count: u64,
+    case_insensitive: bool8,
+    line_anchored: bool8,
+    delimiter: u8
+) -> |ttypes|::TeddySearcher
+    reaches none
+{
+    |ttypes|::prepare_teddy_anchored(pattern_bytes, starts, lengths, count, case_insensitive, line_anchored, delimiter)
+}
+
+public machine prepare_teddy(
+    pattern_bytes: @[u8],
+    starts: @[u64],
+    lengths: @[u64],
+    count: u64,
+    case_insensitive: bool8
+) -> |ttypes|::TeddySearcher
+    reaches none
+{
+    |ttypes|::prepare_teddy(pattern_bytes, starts, lengths, count, case_insensitive)
+}
+
+public machine find_teddy_scalar(
+    haystack: @[u8],
+    start_offset: u64,
+    searcher: @|ttypes|::TeddySearcher
+) -> |ttypes|::TeddyHit
+    reaches none
+{
+    |slim|::find_teddy_scalar(haystack, start_offset, searcher)
+}
+
+public machine find_teddy_avx2(
+    haystack: @[u8],
+    start_offset: u64,
+    searcher: @|ttypes|::TeddySearcher
+) -> |ttypes|::TeddyHit
+    requires !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2)
+    reaches none
+{
+    |slim|::find_teddy_avx2(haystack, start_offset, searcher)
+}
+
+public machine find_teddy(
+    haystack: @[u8],
+    start_offset: u64,
+    searcher: @|ttypes|::TeddySearcher
+) -> |ttypes|::TeddyHit
+    reaches none
+{
+    let use_simd: bool8 = |x86|::cpu_supports(|x86|::Feature::Avx2) || !|x86|::cpu_supports(|x86|::Feature::Sse2);
+    transition use_simd {
+        true -> find_teddy_avx2(haystack, start_offset, searcher),
+        false -> find_teddy_scalar(haystack, start_offset, searcher)
+    }
+}

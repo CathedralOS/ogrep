@@ -1,0 +1,1532 @@
+// Chunk-level AVX2/NEON literal, Teddy, motif-filter, and regex scanners for
+// `parallel_file/`.
+
+use source/application/output.omg;
+use source/foundation/types.omg;
+use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
+use source/subsystems/execution/parallel_file/types.omg as pftypes;
+use source/subsystems/execution/scan_dispatcher.omg;
+use source/subsystems/matching/kernels/motif_filter.omg as motif;
+use source/subsystems/matching/literal.omg;
+use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/teddy/teddy.omg;
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use source/subsystems/matching/unicode.omg;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x32.omg;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {omega}/language/core/numeric/integer.omg;
+
+public machine search_chunk(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    delim: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>,
+    dfa_ok: bool8,
+    scratch: @mutable |rtypes|::RegexScratch,
+    motif_plan: @|motif|::MotifFilterPlan,
+    motif_candidates: @mutable [|motif|::CandidateSpan],
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState,
+    base_line_num: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    // A direct regex uses the empty needle, which finds the cursor itself.
+    // scan_hits_chunk_avx2 verifies the entire line and advances past its
+    // delimiter, so every record is checked without a separate hot loop.
+    let needle_len: u64 = |pftypes|::min_u64(shared.literal_len, 256u64);
+    let needle: @[u8] = @shared.literal_bytes[0u64..needle_len];
+    let is_teddy: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE || shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PREFILTERED;
+    let simple_lit: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL && !shared.config.whole_word && !shared.config.whole_line;
+    let range_exact_line: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_PREFILTERED && !shared.config.whole_word && !shared.config.whole_line
+        && |scan_dispatcher|::is_exact_line_prefilter(@shared.program, shared.literal_searcher.scan_kind, shared.config.multiline, shared.config.null_delimited);
+    let exact_line_lit: bool8 = simple_lit || range_exact_line;
+    let updated_line_num: u64 = match {
+        is_teddy -> {
+            let teddy_pure: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE && !shared.config.whole_word && !shared.config.whole_line;
+            match teddy_pure {
+                true ->
+                    match shared.config.output_mode {
+                        |types|::OutputMode::CountLines -> {
+                            let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, 0u64, @shared.teddy_searcher);
+                            match hit.found {
+                                false -> base_line_num,
+                                true -> {
+                                    state.matched_any = true;
+                                    match shared.config.quiet {
+                                        true -> {
+                                            shared.stop_early.store(1u64, Publish);
+                                            base_line_num
+                                        },
+                                        false -> {
+                                            state.lines_matched = count_teddy_lines_avx2(
+                                                content,
+                                                delim,
+                                                delimiter_vec,
+                                                @shared.teddy_searcher,
+                                                hit,
+                                                state.lines_matched
+                                            );
+                                            base_line_num
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        |types|::OutputMode::CountMatches -> {
+                            let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, 0u64, @shared.teddy_searcher);
+                            match hit.found {
+                                false -> base_line_num,
+                                true -> {
+                                    state.matched_any = true;
+                                    match shared.config.quiet {
+                                        true -> {
+                                            shared.stop_early.store(1u64, Publish);
+                                        },
+                                        false -> {
+                                            state.matches_found = count_teddy_matches_avx2(content, @shared.teddy_searcher, hit, state.matches_found);
+                                        }
+                                    };
+                                    base_line_num
+                                }
+                            }
+                        },
+                        |types|::OutputMode::ListMatchingFiles -> {
+                            let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, 0u64, @shared.teddy_searcher);
+                            match hit.found {
+                                false -> base_line_num,
+                                true -> {
+                                    state.matched_any = true;
+                                    shared.stop_early.store(1u64, Publish);
+                                    base_line_num
+                                }
+                            }
+                        },
+                        _ -> {
+                            match shared.plain_lines {
+                                true -> {
+                                    scan_plain_teddy(shared, content, delim, delimiter_vec, 0u64, false, 0u64, 0u64, writer, out_buf, state);
+                                    base_line_num
+                                },
+                                false ->
+                                    scan_teddy_hits_chunk_avx2(
+                                        shared,
+                                        content,
+                                        delim,
+                                        delimiter_vec,
+                                        true,
+                                        dfa_ok,
+                                        scratch,
+                                        0u64,
+                                        base_line_num,
+                                        writer,
+                                        out_buf,
+                                        state
+                                    )
+                            }
+                        }
+                    },
+                false -> scan_teddy_hits_chunk_avx2(shared, content, delim, delimiter_vec, false, dfa_ok, scratch, 0u64, base_line_num, writer, out_buf, state)
+            }
+        },
+        exact_line_lit -> {
+            match shared.config.output_mode {
+                |types|::OutputMode::CountLines -> {
+                    let counted: |scan_dispatcher|::CountScanResult = |scan_dispatcher|::dispatch_count_literal_lines(
+                        content,
+                        needle,
+                        delim,
+                        delimiter_vec,
+                        @shared.literal_searcher,
+                        false,
+                        shared.config.quiet,
+                        false,
+                        0u64,
+                        state.lines_matched
+                    );
+                    match counted.matched_any {
+                        true -> {
+                            state.matched_any = true;
+                            match shared.config.quiet {
+                                true -> {
+                                    shared.stop_early.store(1u64, Publish);
+                                },
+                                false -> {
+                                    state.lines_matched = counted.count;
+                                }
+                            };
+                        },
+                        false -> {}
+                    };
+                    base_line_num
+                },
+                |types|::OutputMode::CountMatches ->
+                    match simple_lit {
+                        true -> {
+                            let counted: |scan_dispatcher|::CountScanResult = |scan_dispatcher|::dispatch_count_literal_matches(
+                                content,
+                                needle,
+                                shared.case_insensitive,
+                                @shared.literal_searcher,
+                                false,
+                                shared.config.quiet,
+                                state.matches_found
+                            );
+                            match counted.matched_any {
+                                true -> {
+                                    state.matched_any = true;
+                                    match shared.config.quiet {
+                                        true -> {
+                                            shared.stop_early.store(1u64, Publish);
+                                        },
+                                        false -> {
+                                            state.matches_found = counted.count;
+                                        }
+                                    };
+                                },
+                                false -> {}
+                            };
+                            base_line_num
+                        },
+                        false -> {
+                            let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                            scan_hits_chunk_avx2(
+                                shared,
+                                content,
+                                needle,
+                                delim,
+                                delimiter_vec,
+                                dfa_ok,
+                                scratch,
+                                false,
+                                1u64,
+                                need_span,
+                                0u64,
+                                0u64,
+                                base_line_num,
+                                writer,
+                                out_buf,
+                                state
+                            )
+                        }
+                    },
+                |types|::OutputMode::ListMatchingFiles -> {
+                    match |literal|::find_literal_precomputed_avx2(content, needle, 0u64, @shared.literal_searcher) {
+                        |types|::FindOffsetResult::NotFound -> base_line_num,
+                        |types|::FindOffsetResult::Found { offset as _ } -> {
+                            state.matched_any = true;
+                            shared.stop_early.store(1u64, Publish);
+                            base_line_num
+                        }
+                    }
+                },
+                _ -> {
+                    let has_effective_len: bool8 = |literal|::is_special_prefilter(shared.literal_searcher.scan_kind) || needle.length > 0u64;
+                    match shared.plain_lines && has_effective_len {
+                        true -> {
+                            mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
+                                matched_any: state.matched_any,
+                                streaming: state.streaming,
+                                deferred: state.deferred,
+                                resume_offset: state.resume_offset,
+                                chunk_start: state.chunk_start
+                            };
+                            |scan_dispatcher|::dispatch_scan_plain_literal::<|scan_dispatcher|::ChunkOutputSink>(
+                                content,
+                                needle,
+                                @shared.literal_searcher,
+                                delim,
+                                delimiter_vec,
+                                writer,
+                                out_buf,
+                                @mutable sink_state
+                            );
+                            state.matched_any = sink_state.matched_any;
+                            state.deferred = sink_state.deferred;
+                            state.resume_offset = sink_state.resume_offset;
+                            base_line_num
+                        },
+                        false -> {
+                            let need_span: bool8 = !simple_lit && (shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
+                                || (shared.config.output_mode in |types|::OutputMode::CountMatches));
+                            scan_hits_chunk_avx2(
+                                shared,
+                                content,
+                                needle,
+                                delim,
+                                delimiter_vec,
+                                dfa_ok,
+                                scratch,
+                                false,
+                                1u64,
+                                need_span,
+                                0u64,
+                                0u64,
+                                base_line_num,
+                                writer,
+                                out_buf,
+                                state
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        _ -> {
+            let is_regex_prefiltered: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_PREFILTERED;
+            let quick_ok: bool8 = is_regex_prefiltered && |literal|::allows_quick_prefix_check(shared.literal_searcher.scan_kind) && |regex|::can_quick_check_prefix_hit(
+                scratch,
+                delim
+            );
+            let prefix_step: u64 = |regex|::anchored_prefix_step(scratch);
+            match {
+                is_regex_prefiltered && !shared.config.quiet && (shared.config.output_mode in |types|::OutputMode::CountLines) -> {
+                    let counted: |scan_dispatcher|::CountScanResult = |scan_dispatcher|::dispatch_count_regex_lines(
+                        content,
+                        needle,
+                        delim,
+                        delimiter_vec,
+                        @shared.literal_searcher,
+                        @shared.program,
+                        dfa_ok,
+                        scratch,
+                        false,
+                        false,
+                        0u64,
+                        state.lines_matched
+                    );
+                    match counted.matched_any {
+                        true -> {
+                            state.matched_any = true;
+                            state.lines_matched = counted.count;
+                        },
+                        false -> {}
+                    };
+                    base_line_num
+                },
+                is_regex_prefiltered && shared.plain_lines && (needle.length > 0u64 || |literal|::is_special_prefilter(shared.literal_searcher.scan_kind)) -> {
+                    mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
+                        matched_any: state.matched_any,
+                        streaming: state.streaming,
+                        deferred: state.deferred,
+                        resume_offset: state.resume_offset,
+                        chunk_start: state.chunk_start
+                    };
+                    |scan_dispatcher|::dispatch_scan_plain_regex::<|scan_dispatcher|::ChunkOutputSink>(
+                        content,
+                        needle,
+                        @shared.literal_searcher,
+                        @shared.program,
+                        dfa_ok,
+                        scratch,
+                        delim,
+                        delimiter_vec,
+                        quick_ok,
+                        prefix_step,
+                        writer,
+                        out_buf,
+                        @mutable sink_state
+                    );
+                    state.matched_any = sink_state.matched_any;
+                    state.deferred = sink_state.deferred;
+                    state.resume_offset = sink_state.resume_offset;
+                    base_line_num
+                },
+                _ -> {
+                    let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                    let is_regex_direct: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT;
+                    let chunk_is_ascii: bool8 = match is_regex_direct && dfa_ok && !need_span && motif_plan.ready && shared.program.uses_unicode {
+                        true -> |unicode|::is_pure_ascii_avx2(content),
+                        false -> false
+                    };
+                    let use_motif_filter: bool8 = is_regex_direct && dfa_ok && !need_span && motif_plan.ready && (!shared.program.uses_unicode
+                        || chunk_is_ascii);
+                    match use_motif_filter {
+                        true ->
+                            scan_motif_batches_chunk(
+                                shared,
+                                content,
+                                motif_plan,
+                                motif_candidates,
+                                scratch,
+                                dfa_ok,
+                                chunk_is_ascii,
+                                0u64,
+                                base_line_num,
+                                writer,
+                                out_buf,
+                                state
+                            ),
+                        false ->
+                            scan_hits_chunk_avx2(
+                                shared,
+                                content,
+                                needle,
+                                delim,
+                                delimiter_vec,
+                                dfa_ok,
+                                scratch,
+                                quick_ok,
+                                prefix_step,
+                                need_span,
+                                0u64,
+                                0u64,
+                                base_line_num,
+                                writer,
+                                out_buf,
+                                state
+                            )
+                    }
+                }
+            }
+        }
+    };
+    updated_line_num
+}
+
+machine scan_motif_batches_chunk(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    plan: @|motif|::MotifFilterPlan,
+    candidates: @mutable [|motif|::CandidateSpan],
+    scratch: @mutable |rtypes|::RegexScratch,
+    dfa_ok: bool8,
+    chunk_is_ascii: bool8,
+    offset: u64,
+    line_num: u64,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires offset <= content.length
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+    mutable should_continue: bool8 = false;
+    mutable next_offset: u64 = offset;
+    mutable next_line_num: u64 = line_num;
+    mutable result_line_num: u64 = line_num;
+    match stop || state.deferred || offset >= content.length {
+        true -> {},
+        false -> {
+            let batch: |motif|::CandidateBatchResult = |literal|::collect_motif_candidates_avx2(content, offset, line_num, plan, candidates);
+            let count: u64 = |pftypes|::min_u64(batch.count, candidates.length);
+            let deferred_line: u64 = verify_motif_candidates_chunk(
+                shared,
+                content,
+                candidates,
+                0u64,
+                count,
+                scratch,
+                dfa_ok,
+                chunk_is_ascii,
+                writer,
+                out_buf,
+                state
+            );
+            match {
+                state.deferred -> {
+                    result_line_num = deferred_line;
+                },
+                shared.stop_early.load(NoOrdering) != 0u64 -> {
+                    result_line_num = batch.next_line_num;
+                },
+                batch.next_offset > offset && batch.next_offset < content.length -> {
+                    next_offset = batch.next_offset;
+                    next_line_num = batch.next_line_num;
+                    should_continue = true;
+                },
+                _ -> {
+                    result_line_num = batch.next_line_num;
+                }
+            };
+        }
+    };
+    transition should_continue && next_offset <= content.length {
+        true -> scan_motif_batches_chunk(shared, content, plan, candidates, scratch, dfa_ok, chunk_is_ascii, next_offset, next_line_num, writer, out_buf, state),
+        false -> result_line_num
+    }
+}
+
+machine verify_motif_candidates_chunk(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    candidates: @[|motif|::CandidateSpan],
+    candidate_index: u64,
+    count: u64,
+    scratch: @mutable |rtypes|::RegexScratch,
+    dfa_ok: bool8,
+    chunk_is_ascii: bool8,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState
+) -> u64
+    requires candidate_index <= count && count <= candidates.length
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+    mutable should_continue: bool8 = false;
+    mutable deferred_line: u64 = 0u64;
+    match stop || state.deferred || candidate_index >= count {
+        true -> {},
+        false -> {
+            let cand: |motif|::CandidateSpan = candidates[candidate_index];
+            match cand.start <= cand.end && cand.end <= content.length {
+                true -> {
+                    let line_slice: @[u8] = |pftypes|::strip_trailing_cr(@content[cand.start..cand.end], shared.config.null_delimited);
+                    match |regex|::is_match_line_prepared_ascii(@shared.program, scratch, line_slice, dfa_ok, chunk_is_ascii) {
+                        true -> {
+                            state.matched_any = true;
+                            state.lines_matched = state.lines_matched +| 1u64;
+                            match shared.config.quiet {
+                                true -> {
+                                    shared.stop_early.store(1u64, Publish);
+                                },
+                                false -> {
+                                    match shared.config.output_mode {
+                                        |types|::OutputMode::CountLines -> {},
+                                        |types|::OutputMode::ListMatchingFiles -> {
+                                            shared.stop_early.store(1u64, Publish);
+                                        },
+                                        _ -> {
+                                            match shared.plain_lines {
+                                                true -> {
+                                                    match |pftypes|::buffer_plain_line(content, cand.start, cand.end, writer, out_buf) {
+                                                        true -> {},
+                                                        false -> {
+                                                            match state.streaming || out_buf.length -| writer.buffer_pos > cand.end -| cand.start {
+                                                                true -> |pftypes|::append_plain_line_slow(content, cand.start, cand.end, writer, out_buf),
+                                                                false -> {
+                                                                    state.deferred = true;
+                                                                }
+                                                            };
+                                                        }
+                                                    };
+                                                },
+                                                false -> {
+                                                    let no_highlight: |types|::MatchSpan = |types|::MatchSpan { start: 0u64, end: 0u64 };
+                                                    emit_record(
+                                                        shared,
+                                                        @content[cand.start..cand.end],
+                                                        cand.line_num,
+                                                        no_highlight,
+                                                        writer,
+                                                        out_buf,
+                                                        state,
+                                                        false
+                                                    );
+                                                }
+                                            };
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match state.deferred {
+                true -> {
+                    state.resume_offset = state.chunk_start +| cand.start;
+                    deferred_line = cand.line_num;
+                },
+                false -> {
+                    should_continue = candidate_index + 1u64 < count && shared.stop_early
+                        .load(NoOrdering) == 0u64;
+                }
+            };
+        }
+    };
+    let next_index: u64 = candidate_index +| 1u64;
+    transition should_continue && next_index <= count {
+        true -> verify_motif_candidates_chunk(shared, content, candidates, next_index, count, scratch, dfa_ok, chunk_is_ascii, writer, out_buf, state),
+        false -> deferred_line
+    }
+}
+
+machine scan_plain_teddy(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    delim: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>,
+    cursor: u64,
+    has_open_run: bool8,
+    run_start: u64,
+    run_end: u64,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState
+)
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, cursor, @shared.teddy_searcher);
+    mutable should_continue: bool8 = false;
+    mutable next_cursor: u64 = cursor;
+    mutable next_has_open_run: bool8 = has_open_run;
+    mutable next_run_start: u64 = run_start;
+    mutable next_run_end: u64 = run_end;
+    match !hit.found {
+        true -> {
+            match has_open_run {
+                true -> {
+                    _ = |pftypes|::buffer_plain_line(content, run_start, run_end, writer, out_buf);
+                },
+                false -> {}
+            };
+        },
+        false -> {
+            let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, hit.offset, hit.match_len, delim, delimiter_vec);
+            state.matched_any = true;
+            let remaining_space: u64 = out_buf.length -| writer.buffer_pos;
+            let can_extend_run: bool8 = has_open_run && span.start == run_end +| 1u64 && span.end < content.length && span.end >= run_start && (span.end -| run_start) +| 1u64 <= remaining_space;
+            match can_extend_run {
+                true -> {
+                    let advanced_cursor: u64 = span.end + 1u64;
+                    match advanced_cursor < content.length && span.end >= cursor {
+                        true -> {
+                            next_cursor = advanced_cursor;
+                            next_has_open_run = true;
+                            next_run_start = run_start;
+                            next_run_end = span.end;
+                            should_continue = true;
+                        },
+                        false -> {
+                            _ = |pftypes|::buffer_plain_line(content, run_start, span.end, writer, out_buf);
+                        }
+                    };
+                },
+                false -> {
+                    match has_open_run {
+                        true -> {
+                            _ = |pftypes|::buffer_plain_line(content, run_start, run_end, writer, out_buf);
+                        },
+                        false -> {}
+                    };
+                    let updated_space: u64 = out_buf.length -| writer.buffer_pos;
+                    let can_start_run: bool8 = span.end < content.length && span.start <= span.end && (span.end -| span.start) +| 1u64 <= updated_space;
+                    match can_start_run {
+                        true -> {
+                            let advanced_cursor: u64 = span.end + 1u64;
+                            match advanced_cursor < content.length && span.end >= cursor {
+                                true -> {
+                                    next_cursor = advanced_cursor;
+                                    next_has_open_run = true;
+                                    next_run_start = span.start;
+                                    next_run_end = span.end;
+                                    should_continue = true;
+                                },
+                                false -> {
+                                    _ = |pftypes|::buffer_plain_line(content, span.start, span.end, writer, out_buf);
+                                }
+                            };
+                        },
+                        false -> {
+                            match state.streaming || updated_space > span.end -| span.start {
+                                true -> |pftypes|::append_plain_line_slow(content, span.start, span.end, writer, out_buf),
+                                false -> {
+                                    state.deferred = true;
+                                    state.resume_offset = state.chunk_start +| span.start;
+                                }
+                            };
+                            match !state.deferred && span.end < content.length && span.end >= cursor {
+                                true -> {
+                                    next_cursor = span.end + 1u64;
+                                    next_has_open_run = false;
+                                    next_run_start = 0u64;
+                                    next_run_end = 0u64;
+                                    should_continue = true;
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition should_continue {
+        true -> scan_plain_teddy(shared, content, delim, delimiter_vec, next_cursor, next_has_open_run, next_run_start, next_run_end, writer, out_buf, state),
+        false -> {}
+    }
+}
+
+machine count_teddy_matches_avx2(
+    content: @[u8],
+    searcher: @|ttypes|::TeddySearcher,
+    hit: |ttypes|::TeddyHit,
+    total: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches none
+{
+    let next: u64 = hit.offset +| hit.match_len;
+    let count: u64 = total +| 1u64;
+    mutable should_continue: bool8 = false;
+    mutable next_hit: |ttypes|::TeddyHit = hit;
+    match next > hit.offset && next < content.length {
+        false -> {},
+        true -> {
+            let candidate_hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, next, searcher);
+            match candidate_hit.found {
+                true -> {
+                    next_hit = candidate_hit;
+                    should_continue = true;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition should_continue {
+        true -> count_teddy_matches_avx2(content, searcher, next_hit, count),
+        false -> count
+    }
+}
+
+machine count_teddy_lines_avx2(
+    content: @[u8],
+    delim: u8,
+    delimiter: @|simd|::Lanes<u8, 32>,
+    searcher: @|ttypes|::TeddySearcher,
+    hit: |ttypes|::TeddyHit,
+    total: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches none
+{
+    let next_total: u64 = total +| 1u64;
+    let start: u64 = hit.offset +| hit.match_len;
+    let line_end: u64 = match content.length >= 32u64 && start <= content.length - 32u64 {
+        true -> {
+            let block: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(content, start);
+            let equal: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@block, delimiter);
+            let bits: u32 = |u8x32|::to_bitmask(@equal);
+            match bits != 0u32 {
+                true -> start +% (|integer|::trailing_zeros_u32(bits) as u64),
+                false -> |literal|::find_line_end_avx2_vec(content, start +% 32u64, delim, delimiter)
+            }
+        },
+        false -> |literal|::find_line_end_avx2_vec(content, start, delim, delimiter)
+    };
+    let next_start: u64 = match line_end < content.length {
+        true -> line_end + 1u64,
+        false -> content.length
+    };
+    mutable should_continue: bool8 = false;
+    mutable next_hit: |ttypes|::TeddyHit = hit;
+    match next_start >= content.length || next_start <= hit.offset {
+        true -> {},
+        false -> {
+            let candidate_hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, next_start, searcher);
+            match candidate_hit.found {
+                true -> {
+                    next_hit = candidate_hit;
+                    should_continue = true;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition should_continue {
+        true -> count_teddy_lines_avx2(content, delim, delimiter, searcher, next_hit, next_total),
+        false -> next_total
+    }
+}
+
+machine scan_teddy_hits_chunk_avx2(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    delim: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>,
+    teddy_pure: bool8,
+    dfa_ok: bool8,
+    scratch: @mutable |rtypes|::RegexScratch,
+    cursor: u64,
+    line_num: u64,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+    mutable should_continue: bool8 = false;
+    mutable next_cursor: u64 = cursor;
+    mutable next_line_num: u64 = line_num;
+    mutable result_line_num: u64 = line_num;
+    match stop || cursor >= content.length {
+        true -> {},
+        false -> {
+            let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(content, cursor, @shared.teddy_searcher);
+            match !hit.found {
+                true -> {
+                    result_line_num = match shared.show_line_number && content.length > cursor {
+                        true -> line_num +| |literal|::count_byte_avx2_vec(content, delim, delimiter_vec, cursor, content.length),
+                        false -> line_num
+                    };
+                },
+                false -> {
+                    let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, hit.offset, hit.match_len, delim, delimiter_vec);
+                    let delta: u64 = match shared.show_line_number && span.start > cursor {
+                        true -> |literal|::count_byte_avx2_vec(content, delim, delimiter_vec, cursor, span.start),
+                        false -> 0u64
+                    };
+                    let cur_line_num: u64 = line_num +| delta;
+                    let next_line_start: u64 = match span.end < content.length {
+                        true -> span.end + 1u64,
+                        false -> content.length
+                    };
+                    let verify: |pftypes|::ChunkLineHit = match teddy_pure {
+                        true -> |pftypes|::ChunkLineHit {
+                                matched: true,
+                                match_start: hit.offset,
+                                match_end: hit.offset +| hit.match_len
+                            },
+                        false -> {
+                            let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                            match !need_span && span.start <= span.end && span.end <= content.length {
+                                true ->
+                                    match |regex|::is_match_line_prepared(@shared.program, scratch, @content[span.start..span.end], dfa_ok) {
+                                        true -> |pftypes|::ChunkLineHit {
+                                                matched: true,
+                                                match_start: span.start,
+                                                match_end: span.start
+                                            },
+                                        false -> |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 }
+                                    },
+                                false -> find_line_hit(shared, content, span.start, span.end, span.start, scratch)
+                            }
+                        }
+                    };
+                    match verify.matched {
+                        true -> {
+                            state.matched_any = true;
+                            state.lines_matched = state.lines_matched +| 1u64;
+                            match shared.config.quiet {
+                                true -> {
+                                    shared.stop_early.store(1u64, Publish);
+                                },
+                                false -> {
+                                    match shared.config.output_mode {
+                                        |types|::OutputMode::CountLines -> {},
+                                        |types|::OutputMode::CountMatches -> {
+                                            state.matches_found = state.matches_found +| count_line_matches(
+                                                shared,
+                                                content,
+                                                span.start,
+                                                span.end,
+                                                verify,
+                                                scratch
+                                            );
+                                        },
+                                        |types|::OutputMode::ListMatchingFiles -> {
+                                            shared.stop_early.store(1u64, Publish);
+                                        },
+                                        |types|::OutputMode::OnlyMatches -> {
+                                            let checkpoint: u64 = writer.buffer_pos;
+                                            emit_only_matches(shared, content, span.start, span.end, cur_line_num, verify, scratch, writer, out_buf, state);
+                                            match state.deferred {
+                                                true -> {
+                                                    writer.buffer_pos = checkpoint;
+                                                },
+                                                false -> {}
+                                            };
+                                        },
+                                        _ -> {
+                                            match shared.plain_lines {
+                                                true -> {
+                                                    match |pftypes|::buffer_plain_line(content, span.start, span.end, writer, out_buf) {
+                                                        true -> {},
+                                                        false -> {
+                                                            match state.streaming || out_buf.length -| writer.buffer_pos > span.end -| span.start {
+                                                                true -> |pftypes|::append_plain_line_slow(content, span.start, span.end, writer, out_buf),
+                                                                false -> {
+                                                                    state.deferred = true;
+                                                                }
+                                                            };
+                                                        }
+                                                    };
+                                                },
+                                                false -> {
+                                                    let highlight: |types|::MatchSpan = match shared.use_color && verify.match_start >= span.start
+                                                            && verify.match_end >= verify.match_start && verify.match_end <= span.end {
+                                                        true ->
+                                                            |types|::MatchSpan {
+                                                                start: verify.match_start - span.start,
+                                                                end: verify.match_end - span.start
+                                                            },
+                                                        false -> |types|::MatchSpan { start: 0u64, end: 0u64 }
+                                                    };
+                                                    match span.start <= span.end && span.end <= content.length {
+                                                        true ->
+                                                            emit_record(
+                                                                shared,
+                                                                @content[span.start..span.end],
+                                                                cur_line_num,
+                                                                highlight,
+                                                                writer,
+                                                                out_buf,
+                                                                state,
+                                                                false
+                                                            ),
+                                                        false -> {}
+                                                    };
+                                                }
+                                            };
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        false -> {}
+                    };
+                    match {
+                        state.deferred -> {
+                            state.resume_offset = state.chunk_start +| span.start;
+                            result_line_num = cur_line_num;
+                        },
+                        next_line_start > cursor && span.end < content.length -> {
+                            next_cursor = next_line_start;
+                            next_line_num = cur_line_num +| 1u64;
+                            should_continue = true;
+                        },
+                        _ -> {
+                            result_line_num = cur_line_num;
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition should_continue {
+        true ->
+            scan_teddy_hits_chunk_avx2(shared, content, delim, delimiter_vec, teddy_pure, dfa_ok, scratch, next_cursor, next_line_num, writer, out_buf, state),
+        false -> result_line_num
+    }
+}
+
+machine scan_hits_chunk_avx2(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    needle: @[u8],
+    delim: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>,
+    dfa_ok: bool8,
+    scratch: @mutable |rtypes|::RegexScratch,
+    quick_ok: bool8,
+    prefix_step: u64,
+    need_span: bool8,
+    line_floor: u64,
+    cursor: u64,
+    line_num: u64,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+    mutable should_continue: bool8 = false;
+    mutable next_line_floor: u64 = line_floor;
+    mutable next_cursor: u64 = cursor;
+    mutable next_line_num: u64 = line_num;
+    mutable result_line_num: u64 = line_num;
+    match stop || cursor >= content.length {
+        true -> {},
+        false -> {
+            match |literal|::find_literal_precomputed_avx2(content, needle, cursor, @shared.literal_searcher) {
+                |types|::FindOffsetResult::NotFound -> {
+                    result_line_num = match shared.show_line_number && content.length > line_floor {
+                        true -> line_num +| |literal|::count_byte_avx2_vec(content, delim, delimiter_vec, line_floor, content.length),
+                        false -> line_num
+                    };
+                },
+                |types|::FindOffsetResult::Found { offset } -> {
+                    let quick: u8 = match quick_ok {
+                        true -> |regex|::quick_check_prefix_hit(scratch, content, offset),
+                        false -> |rtypes|::PREFIX_HIT_FALLBACK
+                    };
+                    match {
+                        quick == |rtypes|::PREFIX_HIT_NO -> {
+                            let next_scan: u64 = offset +| prefix_step;
+                            match next_scan < content.length && next_scan > cursor {
+                                true -> {
+                                    next_cursor = next_scan;
+                                    should_continue = true;
+                                },
+                                false -> {
+                                    result_line_num = match shared.show_line_number && content.length > line_floor {
+                                        true -> line_num +| |literal|::count_byte_avx2_vec(content, delim, delimiter_vec, line_floor, content.length),
+                                        false -> line_num
+                                    };
+                                }
+                            };
+                        },
+                        quick == |rtypes|::PREFIX_HIT_YES && !need_span && !shared.show_line_number && (shared.config.quiet || (shared.config.output_mode in |types|::OutputMode::CountLines) || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles)) -> {
+                            state.matched_any = true;
+                            state.lines_matched = state.lines_matched +| 1u64;
+                            match shared.config.quiet || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles) {
+                                true -> {
+                                    shared.stop_early.store(1u64, Publish);
+                                },
+                                false -> {
+                                    let after_needle: u64 = offset +| needle.length;
+                                    let line_end: u64 = |literal|::find_line_end_avx2_vec(content, after_needle, delim, delimiter_vec);
+                                    let next_line_start: u64 = match line_end < content.length {
+                                        true -> line_end + 1u64,
+                                        false -> content.length
+                                    };
+                                    match next_line_start > cursor && line_end < content.length {
+                                        true -> {
+                                            next_line_floor = next_line_start;
+                                            next_cursor = next_line_start;
+                                            should_continue = true;
+                                        },
+                                        false -> {}
+                                    };
+                                }
+                            };
+                        },
+                        _ -> {
+                            let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(
+                                content,
+                                line_floor,
+                                offset,
+                                needle.length,
+                                delim,
+                                delimiter_vec
+                            );
+                            let delta: u64 = match shared.show_line_number && span.start > line_floor {
+                                true -> |literal|::count_byte_avx2_vec(content, delim, delimiter_vec, line_floor, span.start),
+                                false -> 0u64
+                            };
+                            let cur_line_num: u64 = line_num +| delta;
+                            let next_line_start: u64 = match span.end < content.length {
+                                true -> span.end + 1u64,
+                                false -> content.length
+                            };
+                            let need_exact_span: bool8 = need_span || shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
+                                || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                            let exact_prefilter_direct: bool8 = !need_exact_span && !shared.config.whole_word && !shared.config.whole_line && (shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL
+                                || (shared.matcher_kind == |pdtypes|::MATCHER_REGEX_PREFILTERED && |scan_dispatcher|::is_exact_line_prefilter(
+                                @shared.program,
+                                shared.literal_searcher.scan_kind,
+                                shared.config.multiline,
+                                shared.config.null_delimited
+                            )));
+                            let verify: |pftypes|::ChunkLineHit = match exact_prefilter_direct || (quick == |rtypes|::PREFIX_HIT_YES && !need_exact_span) {
+                                true -> |pftypes|::ChunkLineHit {
+                                        matched: true,
+                                        match_start: span.start,
+                                        match_end: span.start
+                                    },
+                                false -> verify_hit(shared, content, span.start, span.end, offset, needle, scratch, dfa_ok)
+                            };
+                            match verify.matched {
+                                true -> {
+                                    state.matched_any = true;
+                                    state.lines_matched = state.lines_matched +| 1u64;
+                                    match shared.config.quiet {
+                                        true -> {
+                                            shared.stop_early.store(1u64, Publish);
+                                        },
+                                        false -> {
+                                            match shared.config.output_mode {
+                                                |types|::OutputMode::CountLines -> {},
+                                                |types|::OutputMode::CountMatches -> {
+                                                    state.matches_found = state.matches_found +| count_line_matches(
+                                                        shared,
+                                                        content,
+                                                        span.start,
+                                                        span.end,
+                                                        verify,
+                                                        scratch
+                                                    );
+                                                },
+                                                |types|::OutputMode::ListMatchingFiles -> {
+                                                    shared.stop_early.store(1u64, Publish);
+                                                },
+                                                |types|::OutputMode::OnlyMatches -> {
+                                                    // Roll back the whole line on overflow. Resuming at its
+                                                    // start must never duplicate a previously staged match.
+                                                    let checkpoint: u64 = writer.buffer_pos;
+                                                    emit_only_matches(
+                                                        shared,
+                                                        content,
+                                                        span.start,
+                                                        span.end,
+                                                        cur_line_num,
+                                                        verify,
+                                                        scratch,
+                                                        writer,
+                                                        out_buf,
+                                                        state
+                                                    );
+                                                    match state.deferred {
+                                                        true -> {
+                                                            writer.buffer_pos = checkpoint;
+                                                        },
+                                                        false -> {}
+                                                    };
+                                                },
+                                                _ -> {
+                                                    match shared.plain_lines {
+                                                        true -> {
+                                                            match |pftypes|::buffer_plain_line(content, span.start, span.end, writer, out_buf) {
+                                                                true -> {},
+                                                                false -> {
+                                                                    match state.streaming || out_buf.length -| writer.buffer_pos > span.end -| span.start {
+                                                                        true ->
+                                                                            |pftypes|::append_plain_line_slow(content, span.start, span.end, writer, out_buf),
+                                                                        false -> {
+                                                                            state.deferred = true;
+                                                                        }
+                                                                    };
+                                                                }
+                                                            };
+                                                        },
+                                                        false -> {
+                                                            let highlight: |types|::MatchSpan = match shared.use_color && verify.match_start >= span.start
+                                                                    && verify.match_end >= verify.match_start && verify.match_end <= span.end {
+                                                                true ->
+                                                                    |types|::MatchSpan {
+                                                                        start: verify.match_start - span.start,
+                                                                        end: verify.match_end - span.start
+                                                                    },
+                                                                false -> |types|::MatchSpan { start: 0u64, end: 0u64 }
+                                                            };
+                                                            match span.start <= span.end && span.end <= content.length {
+                                                                true ->
+                                                                    emit_record(
+                                                                        shared,
+                                                                        @content[span.start..span.end],
+                                                                        cur_line_num,
+                                                                        highlight,
+                                                                        writer,
+                                                                        out_buf,
+                                                                        state,
+                                                                        false
+                                                                    ),
+                                                                false -> {}
+                                                            };
+                                                        }
+                                                    };
+                                                }
+                                            };
+                                        }
+                                    };
+                                },
+                                false -> {}
+                            };
+                            // Consume the delimiter even if it ends this buffer.
+                            match {
+                                state.deferred -> {
+                                    state.resume_offset = state.chunk_start +| span.start;
+                                    result_line_num = cur_line_num;
+                                },
+                                next_line_start > cursor && span.end < content.length -> {
+                                    next_line_floor = next_line_start;
+                                    next_cursor = next_line_start;
+                                    next_line_num = cur_line_num +| 1u64;
+                                    should_continue = true;
+                                },
+                                _ -> {
+                                    result_line_num = cur_line_num;
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition should_continue {
+        true ->
+            scan_hits_chunk_avx2(
+                shared,
+                content,
+                needle,
+                delim,
+                delimiter_vec,
+                dfa_ok,
+                scratch,
+                quick_ok,
+                prefix_step,
+                need_span,
+                next_line_floor,
+                next_cursor,
+                next_line_num,
+                writer,
+                out_buf,
+                state
+            ),
+        false -> result_line_num
+    }
+}
+
+machine verify_hit(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    line_start: u64,
+    line_end: u64,
+    hit_offset: u64,
+    needle: @[u8],
+    scratch: @mutable |rtypes|::RegexScratch,
+    dfa_ok: bool8
+) -> |pftypes|::ChunkLineHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches none
+{
+    let verified_hit: |pftypes|::ChunkLineHit = match shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL {
+        true -> {
+            let end_offset: u64 = hit_offset +| needle.length;
+            match line_start <= line_end && line_end <= content.length && hit_offset >= line_start && end_offset >= hit_offset && end_offset <= line_end {
+                false -> find_line_hit(shared, content, line_start, line_end, hit_offset +| 1u64, scratch),
+                true -> {
+                    let trimmed_len: u64 = |pftypes|::strip_trailing_cr(@content[line_start..line_end], shared.config.null_delimited).length;
+                    let trimmed_end: u64 = line_start +| trimmed_len;
+                    let word_ok: bool8 = !shared.config.whole_word || match trimmed_end <= content.length && line_start <= trimmed_end && hit_offset -| line_start <= end_offset -| line_start
+                            && end_offset -| line_start <= trimmed_end -| line_start {
+                        true ->
+                            |pftypes|::check_word_boundary_mode(
+                                @content[line_start..trimmed_end],
+                                hit_offset -| line_start,
+                                end_offset -| line_start,
+                                shared.config.unicode
+                            ),
+                        false -> false
+                    };
+                    let line_ok: bool8 = !shared.config.whole_line || (hit_offset == line_start && end_offset == line_end);
+                    match word_ok && line_ok {
+                        true -> |pftypes|::ChunkLineHit {
+                                matched: true,
+                                match_start: hit_offset,
+                                match_end: end_offset
+                            },
+                        false -> find_line_hit(shared, content, line_start, line_end, hit_offset +| 1u64, scratch)
+                    }
+                }
+            }
+        },
+        false -> {
+            let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+            match !need_span {
+                true -> {
+                    match line_start <= line_end && line_end <= content.length && |regex|::is_match_line_from_hit(
+                            @shared.program,
+                            scratch,
+                            @content[line_start..line_end],
+                            hit_offset -| line_start,
+                            dfa_ok
+                        ) {
+                        true -> |pftypes|::ChunkLineHit {
+                                matched: true,
+                                match_start: line_start,
+                                match_end: line_start
+                            },
+                        false -> |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 }
+                    }
+                },
+                false -> find_line_hit(shared, content, line_start, line_end, line_start, scratch)
+            }
+        }
+    };
+    verified_hit
+}
+
+machine find_line_hit(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    line_start: u64,
+    line_end: u64,
+    search_start: u64,
+    scratch: @mutable |rtypes|::RegexScratch
+) -> |pftypes|::ChunkLineHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches none
+{
+    let found_hit: |pftypes|::ChunkLineHit = match line_start <= line_end && line_end <= content.length && search_start <= line_end {
+        false -> |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 },
+        true -> {
+            let line_slice: @[u8] = @content[line_start..line_end];
+            let relative_start: u64 = search_start -| line_start;
+            match {
+                shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL -> {
+                    let pattern_len: u64 = |pftypes|::min_u64(shared.literal_len, 256u64);
+                    find_literal_loop(shared, content, line_start, line_end, line_start +| relative_start, @shared.literal_bytes[0u64..pattern_len])
+                },
+                shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE && !shared.config.whole_word && !shared.config.whole_line -> {
+                    let hit: |ttypes|::TeddyHit = |teddy|::find_teddy_avx2(@content[0u64..line_end], line_start +| relative_start, @shared.teddy_searcher);
+                    match hit.found && hit.offset >= line_start && hit.offset +| hit.match_len <= line_end {
+                        true -> |pftypes|::ChunkLineHit {
+                                matched: true,
+                                match_start: hit.offset,
+                                match_end: hit.offset +| hit.match_len
+                            },
+                        false -> |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 }
+                    }
+                },
+                _ -> {
+                    match |regex|::find_in_line(@shared.program, scratch, line_slice, relative_start) {
+                        |types|::FindSpanResult::NotFound -> |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 },
+                        |types|::FindSpanResult::Found { start, end } ->
+                            |pftypes|::ChunkLineHit {
+                                matched: true,
+                                match_start: line_start +| start,
+                                match_end: line_start +| end
+                            }
+                    }
+                }
+            }
+        }
+    };
+    found_hit
+}
+
+machine find_literal_loop(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    line_start: u64,
+    line_end: u64,
+    cursor: u64,
+    pattern: @[u8]
+) -> |pftypes|::ChunkLineHit
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches none
+{
+    mutable should_continue: bool8 = false;
+    mutable next_cursor: u64 = cursor;
+    mutable result_hit: |pftypes|::ChunkLineHit = |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 };
+    match cursor > line_end || line_end > content.length {
+        true -> {},
+        false -> {
+            match |literal|::find_literal_precomputed_avx2(@content[0u64..line_end], pattern, cursor, @shared.literal_searcher) {
+                |types|::FindOffsetResult::NotFound -> {},
+                |types|::FindOffsetResult::Found { offset } -> {
+                    let end_offset: u64 = offset +| pattern.length;
+                    let trimmed: @[u8] = match line_start <= line_end {
+                        true -> |pftypes|::strip_trailing_cr(@content[line_start..line_end], shared.config.null_delimited),
+                        false -> @content[0u64..0u64]
+                    };
+                    let word_ok: bool8 = !shared.config.whole_word || (offset >= line_start && |pftypes|::check_word_boundary_mode(
+                        trimmed,
+                        offset -| line_start,
+                        end_offset -| line_start,
+                        shared.config.unicode
+                    ));
+                    let line_ok: bool8 = !shared.config.whole_line || (offset == line_start && end_offset == line_end);
+                    match word_ok && line_ok && end_offset <= line_end {
+                        true -> {
+                            result_hit = |pftypes|::ChunkLineHit { matched: true, match_start: offset, match_end: end_offset };
+                        },
+                        false -> {
+                            let candidate_cursor: u64 = offset +| 1u64;
+                            match candidate_cursor <= line_end && candidate_cursor > cursor {
+                                true -> {
+                                    next_cursor = candidate_cursor;
+                                    should_continue = true;
+                                },
+                                false -> {}
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition should_continue {
+        true -> find_literal_loop(shared, content, line_start, line_end, next_cursor, pattern),
+        false -> result_hit
+    }
+}
+
+machine count_line_matches(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    line_start: u64,
+    line_end: u64,
+    first: |pftypes|::ChunkLineHit,
+    scratch: @mutable |rtypes|::RegexScratch
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches none
+{
+    step(shared, content, line_start, line_end, content.length +| 1u64, first, scratch, 0u64)
+
+    machine step(
+        shared: @|pftypes|::ChunkShared,
+        content: @[u8],
+        line_start: u64,
+        line_end: u64,
+        previous_end: u64,
+        current_hit: |pftypes|::ChunkLineHit,
+        scratch: @mutable |rtypes|::RegexScratch,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches none
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_previous_end: u64 = previous_end;
+        mutable next_hit: |pftypes|::ChunkLineHit = current_hit;
+        mutable result_total: u64 = total;
+        match !current_hit.matched || current_hit.match_start > current_hit.match_end || current_hit.match_end > line_end || line_end > content.length {
+            true -> {},
+            false -> {
+                let next_total: u64 = match |types|::report_occurrence(current_hit.match_start, current_hit.match_end, previous_end, content.length) {
+                    true -> total +| 1u64,
+                    false -> total
+                };
+                result_total = next_total;
+                let next_pos: u64 = match current_hit.match_end > current_hit.match_start {
+                    true -> current_hit.match_end,
+                    false -> current_hit.match_end +| 1u64
+                };
+                match next_pos <= line_end {
+                    false -> {},
+                    true -> {
+                        next_previous_end = current_hit.match_end;
+                        next_hit = find_line_hit(shared, content, line_start, line_end, next_pos, scratch);
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> step(shared, content, line_start, line_end, next_previous_end, next_hit, scratch, result_total),
+            false -> result_total
+        }
+    }
+}
+
+machine emit_record(
+    shared: @|pftypes|::ChunkShared,
+    text: @[u8],
+    line: u64,
+    highlight: |types|::MatchSpan,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState,
+    only: bool8
+)
+    reaches |proc_auth|::StandardOutput
+{
+    let path_len: u64 = |pftypes|::min_u64(shared.path_len, 4096u64);
+    let prefix: u64 = match shared.show_filename {
+        true -> path_len,
+        false -> 0u64
+    };
+    match {
+        // :RelativeLineStaging: defer formatting until base_line is known.
+        !state.streaming && shared.show_line_number -> {
+            state.deferred = !|pftypes|::stage_numbered(writer, out_buf, line, text, highlight);
+        },
+        !state.streaming && out_buf.length -| writer.buffer_pos < prefix +| text.length +| 64u64 -> {
+            state.deferred = true;
+        },
+        _ -> {
+            let ok: bool8 = match only {
+                true -> |output|::format_only_matching(writer, out_buf, @shared.path_bytes[0u64..path_len], line, text),
+                false -> |output|::format_match_line(writer, out_buf, @shared.path_bytes[0u64..path_len], line, text, highlight)
+            };
+            match !ok {
+                true -> {
+                    shared.had_error.store(1u64, Publish);
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+machine emit_only_matches(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    line_start: u64,
+    line_end: u64,
+    line_num: u64,
+    first: |pftypes|::ChunkLineHit,
+    scratch: @mutable |rtypes|::RegexScratch,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState
+)
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    step(shared, content, line_start, line_end, line_num, content.length +| 1u64, first, scratch, writer, out_buf, state)
+
+    machine step(
+        shared: @|pftypes|::ChunkShared,
+        content: @[u8],
+        line_start: u64,
+        line_end: u64,
+        line_num: u64,
+        previous_end: u64,
+        current_hit: |pftypes|::ChunkLineHit,
+        scratch: @mutable |rtypes|::RegexScratch,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pftypes|::ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_previous_end: u64 = previous_end;
+        mutable next_hit: |pftypes|::ChunkLineHit = current_hit;
+        match !current_hit.matched || current_hit.match_start > current_hit.match_end || current_hit.match_end > line_end || line_end > content.length {
+            true -> {},
+            false -> {
+                match |types|::report_occurrence(current_hit.match_start, current_hit.match_end, previous_end, content.length) {
+                    false -> {},
+                    true -> {
+                        let no_highlight: |types|::MatchSpan = |types|::MatchSpan { start: 0u64, end: 0u64 };
+                        emit_record(shared, @content[current_hit.match_start..current_hit.match_end], line_num, no_highlight, writer, out_buf, state, true);
+                    }
+                };
+                let next_pos: u64 = match current_hit.match_end > current_hit.match_start {
+                    true -> current_hit.match_end,
+                    false -> current_hit.match_end +| 1u64
+                };
+                match !state.deferred && next_pos <= line_end {
+                    true -> {
+                        next_previous_end = current_hit.match_end;
+                        next_hit = find_line_hit(shared, content, line_start, line_end, next_pos, scratch);
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue {
+            true -> step(shared, content, line_start, line_end, line_num, next_previous_end, next_hit, scratch, writer, out_buf, state),
+            false -> {}
+        }
+    }
+}

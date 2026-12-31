@@ -10,7 +10,7 @@
 // `FILE_DIRECTORY_INFORMATION` layouts (`ntdef.h`, `ntstatus.h`, `wdm.h`).
 
 use source/subsystems/platform/fast_io.omg;
-use source/subsystems/traversal/walker.omg;
+use source/subsystems/traversal/walker/paths.omg as wpaths;
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
 use {omega}/language/core/collections/slice.omg as slices;
 use {system}/calling/calling.omg as abi;
@@ -747,11 +747,11 @@ public WindowsPlatformFastIo satisfies |fast_io|::PlatformFastIo {
         reaches |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
     {
         let result_io: |fs|::IoResult = match output.length > 0xFFFF_FFFFu64 {
-            true -> blocks? |walker|::read_file_once(path, output),
+            true -> blocks? |wpaths|::read_file_once(path, output),
             false -> {
                 mutable wide: [u16; 512];
                 match encode_ascii_utf16(path, @mutable wide) {
-                    false -> blocks? |walker|::read_file_once(path, output),
+                    false -> blocks? |wpaths|::read_file_once(path, output),
                     true -> {
                         let handle: i64 = blocks? FastFileScalarIo::create_file_w(
                             @wide,

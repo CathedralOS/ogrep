@@ -1,0 +1,803 @@
+// Shared state, output-block pool, numbered-record staging, and helpers for
+// `parallel_file/`.
+
+use source/application/output.omg;
+use source/foundation/types.omg;
+use source/subsystems/matching/kernels/types.omg as ktypes;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/slice.omg as slices;
+use {omega}/language/core/numeric/integer.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use source/subsystems/matching/literal.omg;
+use source/subsystems/matching/unicode.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/memory/backing.omg;
+use {omega}/language/core/memory/each.omg;
+use {omega}/language/core/memory/region.omg;
+use {omega}/language/core/memory/resident.omg;
+use {system}/virtual_memory/pages.omg;
+
+public const CHUNK_MAX_WORKERS: u64 = 64u64;
+public const CHUNK_DEFAULT_MAX_WORKERS: u64 = 12u64; // Default cap for line-output MT so workers stay L2/L3 resident.
+public const CHUNK_LARGE_MAX_WORKERS: u64 = 16u64; // Higher worker cap for >= 512 MiB files, count/quiet, or ignore-case.
+public const CHUNK_LARGE_FILE_BYTES: u64 = 0x2000_0000u64; // 512 MiB threshold for 16 workers and 256 KiB output regions.
+public const CHUNK_MIN_FILE_BYTES: u64 = 0x0020_0000u64; // 2 MiB minimum file size to enter parallel single-file search.
+// A long record can extend the normal 256 KiB read window up to the 2 MiB line limit.
+public const CHUNK_READ_CAP: u64 = 0x0004_0000u64; // 256 KiB ordinary read window; must stay a power of two for alignment mask.
+public const CHUNK_LINE_CAP: u64 = 0x0020_0000u64; // 2 MiB per-worker read buffer & maximum single-record length.
+public const CHUNK_OUT_CAP: u64 = 0x0020_0000u64; // 2 MiB private staging/output buffer per worker.
+public const NUMBERED_FLUSH_BYTES: u64 = 0x0001_0000u64; // Scratch format window borrowed from read_buf during drain_numbered.
+// Bound the input per ordered flush so that later workers can keep
+// scanning even on large files with many matching lines.
+public const CHUNK_SLICE_TARGET: u64 = 0x0080_0000u64; // 8 MiB target slice size (up to 64 slices total).
+public const NUMBERED_HEADER_BYTES: u64 = 0x10u64; // Binary header (relative_line, length); color adds 16 B highlight span.
+public const CHUNK_BINARY_CHECK_BYTES: u64 = 0x2000u64;
+public const CHUNK_ALIGN_PROBE_BYTES: u64 = 0x0001_0000u64; // 64 KiB alignment probe (matches probe_buf).
+public const OUTPUT_BLOCK_BYTES: u64 = 0x1000u64; // One OS page per OutputBlock (512 AtomicU64 words).
+public const OUTPUT_BLOCK_WORDS: u64 = 0x0200u64;
+public const MAX_OUTPUT_BLOCKS: u64 = 0x4000u64; // 64 MiB hard ceiling (large-file pool allocates at most 16 MiB).
+// @Robustness: Twenty completed slices ahead plus twelve active readers can
+// cover half the 64-slice queue; retiring surplus readers beyond this lead
+// bounds pool pressure without stalling the worker advancing the prefix.
+public const OUTPUT_LEAD_LIMIT: u64 = 20u64;
+public const OUTPUT_WINDOW_SLICES: u64 = 32u64;
+public const BUFFERED_REGION_BYTES: u64 = 0x0002_0000u64; // 128 KiB standard pool region (256 KiB for >= 512 MiB files).
+public const BACKPRESSURE_STALL_LIMIT: u64 = 0x0004_0000u64; // Watchdog pause batches when next_flush stops advancing.
+
+public data OutputBlock {
+    words: [AtomicU64; 512];
+}
+
+// Atomic storage requires explicit construction. Keep the proof of
+// exclusive ownership with the launcher until the last thread joins.
+public machine allocate_output_blocks(
+    count: u64
+) -> |pages|::ZeroedAllocation<OutputBlock>
+    reaches |vm|::OsPageMemory
+    terminates?
+{
+    let length: u64 = count *| OUTPUT_BLOCK_BYTES;
+    let allocation_result: |pages|::ZeroedAllocation<OutputBlock> = match |vm|::VirtualMemoryHost::try_allocate(length) {
+        |vm|::VirtualMemoryResult::Failed { code as _ } -> |pages|::ZeroedAllocation::<OutputBlock>::Failed,
+        |vm|::VirtualMemoryResult::Ok { mapping } -> {
+            match mapping.length == length && count > 0u64 && count <= MAX_OUTPUT_BLOCKS && count * OUTPUT_BLOCK_BYTES == length && size_of::<OutputBlock>() == OUTPUT_BLOCK_BYTES
+                    && align_of::<OutputBlock>() == 8u64 && (mapping.base as u64) % align_of::<OutputBlock>() == 0u64 {
+                false -> {
+                    |vm|::deallocate_zeroed(move mapping);
+                    |pages|::ZeroedAllocation::<OutputBlock>::Failed
+                },
+                true -> {
+                    let backing: |backing|::AcquiredRegion<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, |vm|::OsPageTicket> = |vm|::forget_zeroed(move mapping);
+                    let { base, length as capacity, region as storage, ticket } = move backing;
+                    let empty: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, 4096u64, 0u64, 0u64> in |each|::EachAt::Custody = |each|::empty_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, 4096u64, 0u64>();
+                    let buffer: |pages|::PageBuffer<OutputBlock> = |pages|::PageBuffer::<OutputBlock> {
+                        base: base,
+                        count: 0u64,
+                        stride: OUTPUT_BLOCK_BYTES,
+                        live_bytes: 0u64,
+                        byte_length: capacity,
+                        tail_base: base,
+                        tail_length: capacity,
+                        live: move empty,
+                        tail: move storage,
+                        ticket: move ticket
+                    };
+                    |pages|::ZeroedAllocation::<OutputBlock>::Ready { storage: init_blocks(move buffer) }
+                }
+            }
+        }
+    };
+    move allocation_result
+}
+
+public machine init_last_block(
+    buffer: |pages|::PageBuffer<OutputBlock>
+) -> |pages|::PageBuffer<OutputBlock>
+    requires buffer.stride == OUTPUT_BLOCK_BYTES, align_of::<OutputBlock>() == 8u64, buffer.tail_length == buffer.stride, buffer.count < MAX_OUTPUT_BLOCKS, buffer.tail_length <= buffer.byte_length
+    reaches none
+{
+    let {
+        base,
+        count,
+        stride,
+        byte_length,
+        live_bytes,
+        tail_base,
+        tail_length,
+        live,
+        tail,
+        ticket
+    } = move buffer;
+    let next: u64 = count + 1u64;
+    let rest: u64 = tail_length - stride;
+    let used: u64 = live_bytes + stride;
+    block_extent(count, next, stride, live_bytes, used, tail_length, rest, byte_length);
+    let parts: |region|::VacantRegionParts<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, tail_base, stride, tail_base, rest> = |region|::split_vacant::<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, tail_base, tail_length, stride, tail_base, rest>(move tail);
+    let { left, right } = move parts;
+    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, stride, 0u64, next> in |each|::EachAt::Custody = append_block::<base, count, tail_base, next, stride>(
+        tail_base,
+        move live,
+        move left
+    );
+    let extended: |pages|::PageBuffer<OutputBlock> = |pages|::PageBuffer::<OutputBlock> {
+        base: base,
+        count: next,
+        stride: stride,
+        live_bytes: used,
+        byte_length: byte_length,
+        tail_base: tail_base,
+        tail_length: rest,
+        live: move updated,
+        tail: move right,
+        ticket: move ticket
+    };
+    move extended
+}
+
+public machine init_next_block(
+    buffer: |pages|::PageBuffer<OutputBlock>
+) -> |pages|::PageBuffer<OutputBlock>
+    requires buffer.stride == OUTPUT_BLOCK_BYTES, align_of::<OutputBlock>() == 8u64, buffer.tail_length > buffer.stride, buffer.count < MAX_OUTPUT_BLOCKS, buffer.tail_length <= buffer.byte_length
+    terminates?
+    reaches none
+{
+    let extended: |pages|::PageBuffer<OutputBlock> = extend_blocks(move buffer);
+    init_blocks(move extended)
+}
+
+public machine init_blocks(
+    buffer: |pages|::PageBuffer<OutputBlock>
+) -> |pages|::PageBuffer<OutputBlock>
+    requires buffer.stride == OUTPUT_BLOCK_BYTES, align_of::<OutputBlock>() == 8u64
+    terminates?
+    reaches none
+{
+    transition {
+        buffer.tail_length < buffer.stride || buffer.count >= MAX_OUTPUT_BLOCKS || buffer.tail_length > buffer.byte_length -> move buffer,
+        buffer.tail_length == buffer.stride -> init_last_block(move buffer),
+        _ -> init_next_block(move buffer)
+    }
+}
+
+public machine extend_blocks(
+    buffer: |pages|::PageBuffer<OutputBlock>
+) -> |pages|::PageBuffer<OutputBlock>
+    requires buffer.stride == OUTPUT_BLOCK_BYTES, align_of::<OutputBlock>() == 8u64, buffer.tail_length > buffer.stride, buffer.count < MAX_OUTPUT_BLOCKS, buffer.tail_length <= buffer.byte_length
+    ensures result.stride == OUTPUT_BLOCK_BYTES
+    reaches none
+{
+    let {
+        base,
+        count,
+        stride,
+        byte_length,
+        live_bytes,
+        tail_base,
+        tail_length,
+        live,
+        tail,
+        ticket
+    } = move buffer;
+    let next: u64 = count + 1u64;
+    let rest: u64 = tail_length - stride;
+    let used: u64 = live_bytes + stride;
+    let following: address = advance_address(base, tail_base, live_bytes, used, stride, tail_length);
+    block_extent(count, next, stride, live_bytes, used, tail_length, rest, byte_length);
+    let parts: |region|::VacantRegionParts<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, tail_base, stride, following, rest> = |region|::split_vacant::<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, tail_base, tail_length, stride, following, rest>(move tail);
+    let { left, right } = move parts;
+    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, stride, 0u64, next> in |each|::EachAt::Custody = append_block::<base, count, tail_base, next, stride>(
+        tail_base,
+        move live,
+        move left
+    );
+    let extended: |pages|::PageBuffer<OutputBlock> = |pages|::PageBuffer::<OutputBlock> {
+        base: base,
+        count: next,
+        stride: stride,
+        live_bytes: used,
+        byte_length: byte_length,
+        tail_base: following,
+        tail_length: rest,
+        live: move updated,
+        tail: move right,
+        ticket: move ticket
+    };
+    move extended
+}
+
+public machine advance_address(
+    base: address,
+    cursor: address,
+    used: u64,
+    after: u64,
+    stride: u64,
+    length: u64
+) -> address
+    requires embed(after) == embed(used) + embed(stride), embed(cursor) == embed(base) + embed(used), |region|::no_wrap(cursor, length), stride < length
+    ensures embed(result) == embed(cursor) + embed(stride), embed(result) == embed(base) + embed(after)
+    reaches none
+{
+    cursor + stride
+}
+
+public machine block_extent(
+    count: u64,
+    next: u64,
+    stride: u64,
+    before: u64,
+    after: u64,
+    available: u64,
+    rest: u64,
+    total: u64
+)
+    requires embed(next) == embed(count) + 1, embed(before) == embed(count) * embed(stride), embed(before) + embed(available) == embed(total), embed(rest) + embed(stride) == embed(available), embed(after) + embed(rest) == embed(total)
+    ensures embed(after) == embed(next) * embed(stride), embed(after) == embed(before) + embed(stride)
+    reaches none
+{
+}
+
+public machine append_block<base: address, index: u64, cursor: address, next: u64, width: u64>(
+    current: address,
+    live: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, index> in |each|::EachAt::Custody,
+    left: |region|::Region<|region|::ActiveVirtual, |region|::Access::ReadWrite, |region|::UnknownFill, cursor, width> in |region|::Region::Backed & |region|::Region::Vacant
+) -> |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, next> in |each|::EachAt::Custody
+    requires current == cursor, width == OUTPUT_BLOCK_BYTES, embed(next) == embed(index) + 1, embed(cursor) == embed(base) + embed(index) * embed(width), embed(base) % embed(align_of::<OutputBlock>()) == 0, size_of::<OutputBlock>() == OUTPUT_BLOCK_BYTES, align_of::<OutputBlock>() == 8u64
+    reaches none
+{
+    mutable block: OutputBlock;
+    let item: |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, cursor> in |resident|::Resident::Live<|resident|::Movable> = |resident|::initialize::<|region|::UnknownFill, OutputBlock, cursor, width>(
+        current,
+        move left,
+        move block
+    );
+    let one: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, index, next> in |each|::EachAt::Custody = |each|::from_one_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, cursor> in |resident|::Resident::Live<|resident|::Movable>, base, width, index, next>(move item);
+    let updated: |each|::EachAt<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, next> in |each|::EachAt::Custody = |each|::merge_at::<|region|::ActiveVirtual, |resident|::Resident<|region|::ActiveVirtual, |region|::Access::ReadWrite, OutputBlock, base> in |resident|::Resident::Live<|resident|::Movable>, base, width, 0u64, index, index, next, 0u64, next>(
+        move live,
+        move one
+    );
+    move updated
+}
+
+// Shared state owned on the launcher's stack and borrowed by all workers until
+// join_workers completes and any deferred suffixes have been drained.
+public data ChunkShared {
+    // --- Hot work-stealing queue (isolated onto its own 128-byte cache line) ---
+    next_worker_id: AtomicU64; // Starts at 1 (Worker 0 runs on the launcher thread).
+    next_slice: AtomicU64; // Monotonic slice-claim cursor (0..slice_count).
+    // Keep the work queue off the cache line polled by had_match/stop_early in the hot loop.
+    queue_padding: [u64; 14];
+
+    // --- Sticky completion & early-stop flags (polled per chunk) ---
+    had_match: AtomicU64;
+    had_error: AtomicU64;
+    stop_early: AtomicU64; // Set on --quiet or -l match to halt all workers immediately.
+
+    // --- Immutable execution mode & formatting flags (read-only after spawn) ---
+    slice_count: u64; // Active delimiter-aligned slices (1..=64).
+    worker_count: u64; // Total workers including Worker 0 (2..=64).
+    use_output_buffer: bool8; // True for Lines / OnlyMatches (false for counts / -l / -q).
+    plain_lines: bool8; // True when stdout emits raw matched lines with no prefix, line number, or color.
+    show_filename: bool8;
+    show_line_number: bool8; // True only when is_line_output && show_line_number (:RelativeLineStaging).
+    use_color: bool8;
+
+    // --- Immutable search configuration & precompiled matchers ---
+    config: |types|::SearchConfig;
+    matcher_kind: u64; // One of |pdtypes|::MATCHER_* constants.
+    case_insensitive: bool8;
+    literal_searcher: |ktypes|::LiteralSearcher;
+    teddy_searcher: |ttypes|::TeddySearcher;
+    // Full fixed string or extracted regex hint, matching literal_searcher.
+    literal_bytes: [u8; 256];
+    literal_len: u64; // Active prefix length in literal_bytes (0..=256).
+    program: |rtypes|::RegexProgram;
+
+    // --- Immutable target path & delimiter-aligned slice ranges ---
+    path_len: u64; // Byte length in path_bytes (1..=4096).
+    path_bytes: [u8; 4096];
+    slice_starts: [u64; 64]; // Byte start offset of each slice (0 for slice 0; delimiter + 1 thereafter).
+    slice_ends: [u64; 64]; // Exclusive byte end offset of each slice (file_size for last slice).
+
+    // --- Shared staged output pool & two-arrival ordered handoff (:TwoArrivalHandoff) ---
+    // :TwoArrivalHandoff: Each slice has one writer and at most two arrival
+    // events on `arrivals[i]`: (1) its worker finishes scanning and posts staged
+    // bytes, (2) predecessor `i - 1` finishes flushing and calls `advance_output`.
+    // Both execute `fetch_add(1, ReceivePublish)`. The first sees 0 and leaves;
+    // the second sees 1, acquires the staged bytes + `next_line`, flushes slice
+    // `i` in exact input order, releases its `occupied` regions, and advances
+    // `i + 1`. A deferred slice (pool exhausted) never signals arrival, leaving
+    // Worker 0 to drain from `next_flush` serially after `join_workers`.
+    output_blocks: @[OutputBlock]; // Backing 4 KiB atomic pages kept alive until launcher releases storage.
+    occupied: AtomicU64; // 64-bit bitmask of claimed output regions (1 bit = region_bytes).
+    region_bytes: u64; // Byte size per pool region (4 KiB..256 KiB; multiple of OUTPUT_BLOCK_BYTES).
+    next_flush: AtomicU64; // Next slice index awaiting ordered flush (also resume point for caller drain).
+    next_line: AtomicU64; // 1-based absolute line number at the start of slice next_flush.
+    arrivals: [AtomicU64; 64]; // Two-arrival rendezvous counter per slice (0 -> 1 -> 2).
+    slice_regions: [AtomicU64; 64]; // Bitmask of pool regions owned by staged slice i.
+    staged_bytes: [AtomicU64; 64]; // Byte length of staged payload for slice i (<= CHUNK_OUT_CAP).
+    slice_newlines: [AtomicU64; 64]; // Delimiter count observed inside slice i (added to next_line on flush).
+    resume_offsets: [AtomicU64; 64]; // Uncommitted file byte offset when slice i defers (initialized to slice_starts[i]).
+
+    // --- Per-worker count accumulators (used only when !use_output_buffer) ---
+    worker_lines_matched: [AtomicU64; 64];
+    worker_matches_found: [AtomicU64; 64];
+}
+
+public data ChunkOutcome [copy] {
+    handled: bool8;
+    had_match: bool8;
+    had_error: bool8;
+}
+
+// Per-worker slice execution state carried across chunk reads within one slice.
+public data ChunkFileState [copy] {
+    lines_matched: u64; // Accumulated across all slices stolen by this worker (count modes).
+    matches_found: u64; // Accumulated across all slices stolen by this worker (--count-matches).
+    matched_any: bool8;
+    streaming: bool8; // True when this worker owns stdout directly (slice 0, drain, or promoted plain_lines).
+    deferred: bool8; // True when staging pool/buffer filled; caller resumes at resume_offset after join.
+    regions: u64; // Bitmask of pool regions currently reserved for this slice's staged output.
+    slice_index: u64;
+    chunk_start: u64; // Absolute file offset of the current input window's first byte.
+    resume_offset: u64; // Exact file byte offset where deferred drain must resume (defaults to slice_ends[i]).
+    line_number: u64; // Absolute line number when streaming; 0-based relative newline count when staging.
+}
+
+public data ChunkLineHit [copy] {
+    matched: bool8;
+    match_start: u64;
+    match_end: u64;
+}
+
+public machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    reaches none
+    ensures result <= left && result <= right
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+public machine delimiter_byte(
+    null_data: bool8
+) -> u8
+    reaches none
+{
+    transition null_data {
+        true -> 0u8,
+        false -> 10u8
+    }
+}
+
+public machine strip_trailing_cr(
+    line: @[u8],
+    null_data: bool8
+) -> @[u8]
+    reaches none
+{
+    transition !null_data && line.length > 0u64 && line[line.length - 1u64] == 13u8 {
+        true -> @line[0u64..(line.length - 1u64)],
+        false -> line
+    }
+}
+
+public machine check_word_boundary_mode(
+    line: @[u8],
+    start: u64,
+    end: u64,
+    use_unicode: bool8
+) -> bool8
+    reaches none
+{
+    let boundary_matches: bool8 = match start <= end && end <= line.length {
+        false -> false,
+        true -> {
+            let before_non_ascii: bool8 = use_unicode && start > 0u64 && line[start - 1u64] >= 128u8;
+            let after_non_ascii: bool8 = use_unicode && end < line.length && line[end] >= 128u8;
+            match !before_non_ascii && !after_non_ascii {
+                true -> |literal|::check_word_boundary(line, start, end),
+                false -> {
+                    let before_ok: bool8 = match start == 0u64 {
+                        true -> true,
+                        false -> {
+                            let prev: |unicode|::DecodedCodepoint = |unicode|::decode_utf8_prev(line, start);
+                            !prev.valid || !|unicode|::unicode_is_word(prev.codepoint)
+                        }
+                    };
+                    let after_ok: bool8 = match end >= line.length {
+                        true -> true,
+                        false -> {
+                            let next: |unicode|::DecodedCodepoint = |unicode|::decode_utf8(line, end);
+                            !next.valid || !|unicode|::unicode_is_word(next.codepoint)
+                        }
+                    };
+                    before_ok && after_ok
+                }
+            }
+        }
+    };
+    boundary_matches
+}
+
+public machine copy_regex_program(
+    destination: @mutable |rtypes|::RegexProgram,
+    source: @|rtypes|::RegexProgram
+)
+    terminates?
+    reaches none
+{
+    destination.count = source.count;
+    destination.class_count = source.class_count;
+    destination.entry = source.entry;
+    destination.hint = source.hint;
+    destination.multi_hint = source.multi_hint;
+    destination.range_hint = source.range_hint;
+    destination.prefilter_hint = source.prefilter_hint;
+    destination.uses_unicode = source.uses_unicode;
+    copy_code(destination, source, 0u64, min_u64(source.count, 512u64));
+    copy_classes(destination, source, 0u64, min_u64(source.class_count, 32u64));
+
+    machine copy_code(
+        destination: @mutable |rtypes|::RegexProgram,
+        source: @|rtypes|::RegexProgram,
+        index: u64,
+        limit: u64
+    )
+        requires index <= limit && limit <= 512u64
+        terminates by limit - index
+        reaches none
+    {
+        match index < limit {
+            true -> {
+                destination.code[index] = source.code[index];
+            },
+            false -> {}
+        };
+        transition index < limit {
+            true -> copy_code(destination, source, index + 1u64, limit),
+            false -> {}
+        }
+    }
+
+    machine copy_classes(
+        destination: @mutable |rtypes|::RegexProgram,
+        source: @|rtypes|::RegexProgram,
+        index: u64,
+        limit: u64
+    )
+        requires index <= limit && limit <= 32u64
+        terminates by limit - index
+        reaches none
+    {
+        match index < limit {
+            true -> {
+                destination.classes[index] = source.classes[index];
+            },
+            false -> {}
+        };
+        transition index < limit {
+            true -> copy_classes(destination, source, index + 1u64, limit),
+            false -> {}
+        }
+    }
+}
+
+// Copy the delimiter with the line. An unterminated final record
+// takes the slow path to synthesize the missing LF.
+public machine buffer_plain_line(
+    content: @[u8],
+    start: u64,
+    end: u64,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let buffer_position: u64 = writer.buffer_pos;
+    let slice_length: u64 = end -| start +| 1u64;
+    let buffered: bool8 = match end < content.length && |slices|::copy_bytes_range(content, out_buf, start, buffer_position, slice_length) {
+        true -> {
+            writer.buffer_pos = buffer_position +| slice_length;
+            writer.had_output = true;
+            true
+        },
+        false -> false
+    };
+    buffered
+}
+
+public machine append_plain_line_slow(
+    content: @[u8],
+    start: u64,
+    end: u64,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8]
+)
+    reaches |proc_auth|::StandardOutput
+{
+    match start <= end && end <= content.length {
+        true -> {
+            _ = |output|::append_bytes(writer, out_buf, @content[start..end]);
+            _ = |output|::append_byte(writer, out_buf, 10u8);
+        },
+        false -> {}
+    };
+}
+
+public machine release_regions(
+    shared: @ChunkShared,
+    regions: u64
+)
+    reaches none
+{
+    match regions != 0u64 {
+        true -> {
+            _ = shared.occupied.fetch_and(regions ^ 0xFFFF_FFFF_FFFF_FFFFu64, Publish);
+        },
+        false -> {}
+    };
+}
+
+public machine reserve_growth(
+    shared: @ChunkShared,
+    state: @mutable ChunkFileState,
+    before: u64,
+    after: u64
+) -> bool8
+    terminates?
+    reaches none
+{
+    let size: u64 = shared.region_bytes;
+    let reserved: bool8 = match size == 0u64 {
+        true -> false,
+        false -> {
+            let old_count: u64 = (before +| (size - 1u64)) / size;
+            let count: u64 = (after +| (size - 1u64)) / size;
+            match count > old_count {
+                false -> true,
+                true -> {
+                    let free: u64 = shared.occupied.load(NoOrdering) ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+                    let acquired: u64 = claim(shared, count - old_count, free, 0u64);
+                    state.regions = state.regions | acquired;
+                    acquired != 0u64
+                }
+            }
+        }
+    };
+    reserved
+
+    // Each attempt removes a candidate. A losing worker tries another
+    // free bit without waiting for any particular region to be released.
+    machine claim(
+        shared: @ChunkShared,
+        needed: u64,
+        free: u64,
+        held: u64
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        mutable next_needed: u64 = needed;
+        mutable next_free: u64 = free;
+        mutable next_held: u64 = held;
+        mutable should_continue: bool8 = false;
+        mutable result_mask: u64 = 0u64;
+        match {
+            needed == 0u64 -> {
+                result_mask = held;
+            },
+            free == 0u64 -> {
+                release_regions(shared, held);
+                result_mask = 0u64;
+            },
+            _ -> {
+                let bit: u64 = free & (0u64 -% free);
+                let previous: u64 = shared.occupied.fetch_or(bit, ReceivePublish);
+                next_free = free ^ bit;
+                match (previous & bit) == 0u64 {
+                    true -> {
+                        next_needed = needed - 1u64;
+                        next_held = held | bit;
+                    },
+                    false -> {}
+                };
+                should_continue = true;
+            }
+        };
+        transition should_continue {
+            true -> claim(shared, next_needed, next_free, next_held),
+            false -> result_mask
+        }
+    }
+}
+
+public machine transfer_regions(
+    shared: @ChunkShared,
+    regions: u64,
+    buffer: @mutable [u8],
+    offset: u64,
+    length: u64,
+    publish: bool8
+)
+    terminates?
+    reaches none
+{
+    let has_more: bool8 = regions != 0u64 && offset < length;
+    mutable next_regions: u64 = regions;
+    mutable next_offset: u64 = offset;
+    match regions != 0u64 && offset < length {
+        false -> {},
+        true -> {
+            let region_index: u64 = |integer|::trailing_zeros_u64(regions) as u64;
+            let first_word: u64 = region_index *| (shared.region_bytes / 8u64);
+            let end_offset: u64 = min_u64(offset +| shared.region_bytes, length);
+            transfer_words(shared.output_blocks, first_word, buffer, offset, end_offset, publish);
+            next_regions = regions & (regions - 1u64);
+            next_offset = end_offset;
+        }
+    };
+    transition has_more {
+        true -> transfer_regions(shared, next_regions, buffer, next_offset, length, publish),
+        false -> {}
+    }
+}
+
+// :StagedPayloadOrdering: publish or read whole 8-byte words using NoOrdering.
+// Exclusive region ownership guarantees no concurrent reader until the release
+// handoff on `arrivals[index].fetch_add(1, ReceivePublish)` (and no re-use until
+// `release_regions`), avoiding per-word release barriers over megabytes of output.
+// The final word may include up to seven trailing bytes, never exposed to stdout.
+public machine transfer_words(
+    words: @[OutputBlock],
+    first_word: u64,
+    buffer: @mutable [u8],
+    offset: u64,
+    length: u64,
+    publish: bool8
+)
+    terminates?
+    reaches none
+{
+    let index: u64 = first_word / OUTPUT_BLOCK_WORDS;
+    let lane: u64 = first_word % OUTPUT_BLOCK_WORDS;
+    match offset < length && index < words.length && buffer.length >= 8u64 && offset <= buffer.length - 8u64 {
+        false -> {},
+        true -> {
+            let block: @OutputBlock = @words[index];
+            match publish {
+                true -> {
+                    block.words[lane].store(|bytes|::load_u64_le(buffer, offset), NoOrdering);
+                },
+                false -> {
+                    let value: u64 = block.words[lane].load(NoOrdering);
+                    |bytes|::store_u64_le(buffer, offset, value);
+                }
+            };
+        }
+    };
+    transition offset < length && index < words.length && buffer.length >= 8u64 && offset <= buffer.length - 8u64 {
+        true -> transfer_words(words, first_word +% 1u64, buffer, offset + 8u64, length, publish),
+        false -> {}
+    }
+}
+
+// :RelativeLineStaging: a numbered slot packs (relative_line, length) then raw
+// text; color adds two 8-byte highlight offsets (32-byte header total). The same
+// record format carries both full lines and `--only-matches` fragments so slices
+// never re-scan input once their predecessor supplies `base_line`.
+public machine stage_numbered(
+    writer: @mutable |output|::OutputWriter,
+    buffer: @mutable [u8],
+    relative_line: u64,
+    text: @[u8],
+    highlight: |types|::MatchSpan
+) -> bool8
+    reaches none
+{
+    let pos: u64 = writer.buffer_pos;
+    let header: u64 = match writer.use_color {
+        true -> 32u64,
+        false -> NUMBERED_HEADER_BYTES
+    };
+    let staged: bool8 = match buffer.length <= CHUNK_OUT_CAP && pos <= buffer.length && buffer.length - pos >= 16u64 && header <= buffer.length - pos
+            && text.length <= buffer.length - pos - header {
+        false -> false,
+        true -> {
+            |bytes|::store_u64_le(buffer, pos, relative_line);
+            |bytes|::store_u64_le(buffer, pos + 8u64, text.length);
+            match writer.use_color && buffer.length - pos >= 32u64 {
+                true -> {
+                    |bytes|::store_u64_le(buffer, pos + 16u64, highlight.start);
+                    |bytes|::store_u64_le(buffer, pos + 24u64, highlight.end);
+                },
+                false -> {}
+            };
+            let start: u64 = pos + header;
+            match |slices|::copy_bytes_range(text, buffer, 0u64, start, text.length) {
+                true -> {
+                    writer.buffer_pos = start +| text.length;
+                    true
+                },
+                false -> false
+            }
+        }
+    };
+    staged
+}
+
+// :RelativeLineStaging: decode staged binary records and add `base_line` on flush.
+public machine drain_numbered(
+    writer: @mutable |output|::OutputWriter,
+    output: @mutable [u8],
+    path: @[u8],
+    only_matches: bool8,
+    base_line: u64,
+    records: @[u8],
+    pos: u64
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let header: u64 = match writer.use_color {
+        true -> 32u64,
+        false -> NUMBERED_HEADER_BYTES
+    };
+    mutable should_continue: bool8 = false;
+    mutable next_pos: u64 = pos;
+    mutable result_ok: bool8 = false;
+    match {
+        pos == records.length -> {
+            result_ok = true;
+        },
+        records.length > CHUNK_OUT_CAP || pos > records.length || records.length - pos < 16u64 || header > records.length - pos -> {
+            result_ok = false;
+        },
+        _ -> {
+            let line: u64 = base_line +| |bytes|::load_u64_le(records, pos);
+            let length: u64 = |bytes|::load_u64_le(records, pos + 8u64);
+            let start: u64 = pos + header;
+            match start <= records.length && length <= records.length - start && length <= CHUNK_OUT_CAP {
+                false -> {
+                    result_ok = false;
+                },
+                true -> {
+                    let end_offset: u64 = start + length;
+                    let text: @[u8] = @records[start..end_offset];
+                    let ok: bool8 = match only_matches {
+                        true -> |output|::format_only_matching(writer, output, path, line, text),
+                        false -> {
+                            let highlight: |types|::MatchSpan = match writer.use_color && records.length - pos >= 32u64 {
+                                true ->
+                                    |types|::MatchSpan {
+                                        start: |bytes|::load_u64_le(records, pos + 16u64),
+                                        end: |bytes|::load_u64_le(records, pos + 24u64)
+                                    },
+                                false -> |types|::MatchSpan { start: 0u64, end: 0u64 }
+                            };
+                            |output|::format_match_line(writer, output, path, line, text, highlight)
+                        }
+                    };
+                    match ok {
+                        false -> {
+                            result_ok = false;
+                        },
+                        true -> {
+                            should_continue = true;
+                            next_pos = end_offset;
+                        }
+                    };
+                }
+            };
+        }
+    };
+    transition should_continue {
+        true -> drain_numbered(writer, output, path, only_matches, base_line, records, next_pos),
+        false -> result_ok
+    }
+}

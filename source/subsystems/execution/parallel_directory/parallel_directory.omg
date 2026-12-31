@@ -1,0 +1,1056 @@
+// Multi-core work-stealing directory search coordinator for `ogrep`.
+//
+// Module layout under `source/subsystems/execution/parallel_directory/`:
+//   - parallel_directory.omg : `ParallelThreadPlatform`, `parallel_worker_main`,
+//                              `run_parallel_directory`, probe & pool lifecycle
+//   - types.omg              : `ParallelShared`, `ParallelOutcome`, worker scratch
+//   - queues.omg             : lock-free work-stealing & nested ignore arena
+//   - search.omg             : per-file SIMD/scalar search & UTF-16 BOM decode
+//   - walk.omg               : directory batch scanning & relative-read fast path
+
+use source/application/output.omg;
+use source/foundation/types.omg;
+use source/subsystems/execution/parallel_directory/queues.omg as pdqueues;
+use source/subsystems/execution/parallel_directory/search.omg as pdsearch;
+use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
+use source/subsystems/execution/parallel_directory/walk.omg as pdwalk;
+use source/subsystems/matching/kernels/types.omg as ktypes;
+use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/teddy/types.omg as ttypes;
+use source/subsystems/platform/fast_io.omg;
+use source/subsystems/traversal/walker/ignore.omg as wignore;
+use source/subsystems/traversal/walker/paths.omg as wpaths;
+use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
+use {omega}/language/core/authority/process_authority.omg as proc_auth;
+use {omega}/language/core/collections/byte_observation.omg as byte_obs;
+use {omega}/language/core/collections/slice.omg as slices;
+use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
+use {omega}/language/core/hardware/x86_64.omg as x86;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
+use {omega}/language/core/hardware/cache_memory.omg as cache_hints;
+use source/subsystems/traversal/glob.omg;
+use source/subsystems/matching/literal.omg;
+
+public boundary trait ParallelThreadPlatform {
+    machine logical_cpu_count(
+    ) -> u64
+        reaches |core_wait|::WaitWake;
+
+    machine spawn_worker(
+        shared: @|pdtypes|::ParallelShared
+    ) -> u64
+        reaches |core_wait|::WaitWake;
+
+    machine join_worker(
+        handle: u64
+    )
+        reaches |core_wait|::WaitWake
+        blocks?;
+}
+
+machine init_worker_matcher(
+    shared: @|pdtypes|::ParallelShared,
+    local: @mutable |pdtypes|::WorkerLocal
+)
+    terminates?
+    reaches none
+{
+    let dfa_ok: bool8 = shared.matcher_kind != |pdtypes|::MATCHER_PURE_LITERAL && shared.matcher_kind != |pdtypes|::MATCHER_TEDDY_PURE && |regex|::prepare_dfa(
+        @shared.program,
+        @mutable local.scratch
+    );
+    let quick_ok: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_PREFILTERED && |literal|::allows_quick_prefix_check(shared.literal_searcher.scan_kind)
+        && |regex|::can_quick_check_prefix_hit(@local.scratch, shared.delim);
+    let prefix_step: u64 = |regex|::anchored_prefix_step(@local.scratch);
+    let so_filter: |rtypes|::ShiftOrFilter = match dfa_ok {
+        true -> |regex|::shift_or_filter(@local.scratch),
+        false ->
+            |rtypes|::ShiftOrFilter {
+                active: false,
+                min_match_len: 0u64,
+                has_motif: false,
+                run_a: 0u64,
+                min_count: 0u64,
+                a_bits0: 0u64,
+                a_bits1: 0u64,
+                b_bits0: 0u64,
+                b_bits1: 0u64
+            }
+    };
+    local.dfa_ok = dfa_ok;
+    local.quick_ok = quick_ok;
+    local.prefix_step = prefix_step;
+    local.min_match_len = match so_filter.active {
+        true -> so_filter.min_match_len,
+        false -> 0u64
+    };
+    local.motif_plan = match dfa_ok && so_filter.has_motif && shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT && !shared.need_span && !shared.config.invert_match
+            && !shared.config.null_delimited {
+        true ->
+            |literal|::prepare_motif_filter_plan(
+                so_filter.run_a,
+                so_filter.min_count,
+                so_filter.min_match_len,
+                so_filter.a_bits0,
+                so_filter.a_bits1,
+                so_filter.b_bits0,
+                so_filter.b_bits1
+            ),
+        false -> |literal|::empty_motif_filter_plan()
+    };
+}
+
+public machine parallel_worker_main(
+    shared: @|pdtypes|::ParallelShared
+)
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    let read_alloc_cap: u64 = match shared.config.list_files {
+        true -> 32769u64,
+        false -> |pdtypes|::WORKER_READ_CAP
+    };
+    match |pages|::allocate_bytes(read_alloc_cap) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> {
+            shared.had_error.store(1u64, Publish);
+        },
+        |pages|::ZeroedAllocation::<u8>::Ready { storage as read_page } -> {
+            match |pages|::allocate_bytes(|pdtypes|::WORKER_OUT_CAP) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> {
+                    |pages|::release_plain::<u8>(move read_page);
+                    shared.had_error.store(1u64, Publish);
+                },
+                |pages|::ZeroedAllocation::<u8>::Ready { storage as out_page } -> {
+                    match |pages|::allocate_bytes(|pdtypes|::WORKER_PATH_STORAGE_CAP) {
+                        |pages|::ZeroedAllocation::<u8>::Failed -> {
+                            |pages|::release_plain::<u8>(move out_page);
+                            |pages|::release_plain::<u8>(move read_page);
+                            shared.had_error.store(1u64, Publish);
+                        },
+                        |pages|::ZeroedAllocation::<u8>::Ready { storage as dir_page } -> {
+                            match |pages|::allocate_zeroed::<|pdtypes|::WorkerLocal>(1u64) {
+                                |pages|::ZeroedAllocation::<|pdtypes|::WorkerLocal>::Failed -> {
+                                    |pages|::release_plain::<u8>(move dir_page);
+                                    |pages|::release_plain::<u8>(move out_page);
+                                    |pages|::release_plain::<u8>(move read_page);
+                                    shared.had_error.store(1u64, Publish);
+                                },
+                                |pages|::ZeroedAllocation::<|pdtypes|::WorkerLocal>::Ready { storage as local_page } -> {
+                                    mutable read_buf: |pages|::PageBuffer<u8> = move read_page;
+                                    mutable out_buf: |pages|::PageBuffer<u8> = move out_page;
+                                    mutable dir_buf: |pages|::PageBuffer<u8> = move dir_page;
+                                    mutable local_buf: |pages|::PageBuffer<|pdtypes|::WorkerLocal> = move local_page;
+                                    let read_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable read_buf);
+                                    let out_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable out_buf);
+                                    let dir_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable dir_buf);
+                                    let local_slice: @mutable [|pdtypes|::WorkerLocal] = |pages|::as_mut_slice::<|pdtypes|::WorkerLocal>(@mutable local_buf);
+                                    mutable writer: |output|::OutputWriter = |output|::new_writer(
+                                        out_slice.length,
+                                        shared.use_color,
+                                        shared.show_filename,
+                                        shared.show_line_number,
+                                        shared.config.null_delimited
+                                    );
+                                    match |pages|::allocate_zeroed::<|pdtypes|::WorkerDirBuffers>(1u64) {
+                                        |pages|::ZeroedAllocation::<|pdtypes|::WorkerDirBuffers>::Failed -> {
+                                            |pages|::release_plain::<|pdtypes|::WorkerLocal>(move local_buf);
+                                            |pages|::release_plain::<u8>(move dir_buf);
+                                            |pages|::release_plain::<u8>(move out_buf);
+                                            |pages|::release_plain::<u8>(move read_buf);
+                                            shared.had_error.store(1u64, Publish);
+                                        },
+                                        |pages|::ZeroedAllocation::<|pdtypes|::WorkerDirBuffers>::Ready { storage as dir_io_page } -> {
+                                            mutable dir_io_buf: |pages|::PageBuffer<|pdtypes|::WorkerDirBuffers> = move dir_io_page;
+                                            let dir_io_slice: @mutable [|pdtypes|::WorkerDirBuffers] = |pages|::as_mut_slice::<|pdtypes|::WorkerDirBuffers>(@mutable dir_io_buf);
+                                            // :WorkerScratchNoZero: allocate per-worker path buffers once on
+                                            // the worker entry frame, never inside per-file or per-dir calls.
+                                            mutable popped_buf: [u8; 4096];
+                                            mutable private_dir_buf: [u8; 4096];
+                                            mutable path_scratch: |pdtypes|::WorkerPathScratch;
+                                            match local_slice.length > 0u64 && dir_io_slice.length > 0u64 {
+                                                true -> {
+                                                    init_worker_matcher(shared, @mutable local_slice[0u64]);
+                                                    match shared.root_rules {
+                                                        |pdtypes|::RootIgnoreRules::Empty -> {},
+                                                        |pdtypes|::RootIgnoreRules::Loaded { rules } -> {
+                                                            copy_root_rules(@mutable local_slice[0u64].rules, rules);
+                                                            local_slice[0u64].root_rule_count = rules.rule_count;
+                                                        }
+                                                    };
+                                                    local_slice[0u64].slot_shift = (shared.next_worker_id.fetch_add(1u64, NoOrdering) *| 4u64) & 63u64;
+                                                    |fast_io|::PlatformFastIo::init_relative_open_state(@mutable local_slice[0u64].rel_open);
+                                                    // Check AVX2 support once per worker instead of executing CPUID per file.
+                                                    match !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2) {
+                                                        true -> {
+                                                            blocks? claim_loop::<|pdsearch|::WorkerSimdAvx2, true>(
+                                                                shared,
+                                                                @mutable local_slice[0u64],
+                                                                @mutable popped_buf,
+                                                                @mutable private_dir_buf,
+                                                                @mutable path_scratch,
+                                                                dir_slice,
+                                                                @mutable dir_io_slice[0u64],
+                                                                read_slice,
+                                                                @mutable writer,
+                                                                out_slice,
+                                                                |pdtypes|::STARTUP_IDLE_ROUNDS
+                                                            );
+                                                        },
+                                                        false -> {
+                                                            blocks? claim_loop::<|pdsearch|::WorkerSimdScalar, false>(
+                                                                shared,
+                                                                @mutable local_slice[0u64],
+                                                                @mutable popped_buf,
+                                                                @mutable private_dir_buf,
+                                                                @mutable path_scratch,
+                                                                dir_slice,
+                                                                @mutable dir_io_slice[0u64],
+                                                                read_slice,
+                                                                @mutable writer,
+                                                                out_slice,
+                                                                |pdtypes|::STARTUP_IDLE_ROUNDS
+                                                            );
+                                                        }
+                                                    };
+                                                    |pdqueues|::flush_stdout_locked(shared, @mutable writer, out_slice);
+                                                    match local_slice[0u64].local_match {
+                                                        true -> {
+                                                            shared.had_match.store(1u64, Publish);
+                                                        },
+                                                        false -> {}
+                                                    };
+                                                    match local_slice[0u64].local_error {
+                                                        true -> {
+                                                            shared.had_error.store(1u64, Publish);
+                                                        },
+                                                        false -> {}
+                                                    };
+                                                },
+                                                false -> {
+                                                    shared.had_error.store(1u64, Publish);
+                                                }
+                                            };
+                                            |pages|::release_plain::<|pdtypes|::WorkerDirBuffers>(move dir_io_buf);
+                                            |pages|::release_plain::<|pdtypes|::WorkerLocal>(move local_buf);
+                                            |pages|::release_plain::<u8>(move dir_buf);
+                                            |pages|::release_plain::<u8>(move out_buf);
+                                            |pages|::release_plain::<u8>(move read_buf);
+                                        }
+                                    };
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+
+    machine copy_root_rules(
+        target: @mutable |wignore|::IgnoreSet,
+        source: @|wignore|::IgnoreSet
+    )
+        reaches none
+    {
+        _ = |slices|::copy_range::<|wignore|::IgnoreRule>(@source.rules[..], @mutable target.rules[..], 0u64, 0u64, source.rule_count);
+        _ = |slices|::copy_bytes_range(@source.patterns[..], @mutable target.patterns[..], 0u64, 0u64, source.used);
+        target.ancestor_prefix = source.ancestor_prefix;
+        target.used = source.used;
+        target.rule_count = source.rule_count;
+    }
+
+    machine pause_backoff()
+        reaches none
+    {
+        |cache_hints|::cpu_pause();
+        |cache_hints|::cpu_pause();
+        |cache_hints|::cpu_pause();
+        |cache_hints|::cpu_pause();
+        |cache_hints|::cpu_pause();
+        |cache_hints|::cpu_pause();
+        |cache_hints|::cpu_pause();
+        |cache_hints|::cpu_pause();
+    }
+
+    machine claim_loop<const Simd: |pdsearch|::WorkerSimdMode, const NEEDS_AVX2: bool8>(
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        popped_buf: @mutable [u8; 4096],
+        private_dir_buf: @mutable [u8; 4096],
+        path_scratch: @mutable |pdtypes|::WorkerPathScratch,
+        dir_storage: @mutable [u8],
+        dir_bufs: @mutable |pdtypes|::WorkerDirBuffers,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        idle_rounds_left: u64
+    )
+        requires (!NEEDS_AVX2 || !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_idle_rounds_left: u64 = idle_rounds_left;
+        match local.local_stop || shared.stop_early.load(NoOrdering) != 0u64 {
+            true -> {},
+            false -> {
+                match |pdqueues|::pop_shared_dir(shared, local.slot_shift, popped_buf) {
+                    |pdqueues|::PopDirResult::Done -> {},
+                    // Tolerate startup/mid-walk queue drains without retiring early,
+                    // then release idle tail workers so the last heavy leaf directory
+                    // gets full CPU/turbo headroom even on busy machines.
+                    |pdqueues|::PopDirResult::Empty ->
+                        match idle_rounds_left == 0u64 {
+                            true -> {},
+                            false -> {
+                                pause_backoff();
+                                next_idle_rounds_left = idle_rounds_left - 1u64;
+                                should_continue = true;
+                            }
+                        },
+                    |pdqueues|::PopDirResult::Got { len, depth, rule_scope } -> {
+                        match len > 0u64 && len <= 4096u64 {
+                            true -> {
+                                blocks? |pdwalk|::walk_and_search_subtree::<Simd, NEEDS_AVX2>(
+                                    @popped_buf[0u64..len],
+                                    depth,
+                                    rule_scope,
+                                    false,
+                                    shared,
+                                    local,
+                                    private_dir_buf,
+                                    path_scratch,
+                                    dir_storage,
+                                    dir_bufs,
+                                    read_buf,
+                                    writer,
+                                    out_buf
+                                );
+                            },
+                            false -> {}
+                        };
+                        _ = shared.pending_dirs.fetch_sub(1u64, Publish);
+                        next_idle_rounds_left = |pdtypes|::TAIL_IDLE_ROUNDS;
+                        should_continue = true;
+                    },
+                    |pdqueues|::PopDirResult::GotFileBatch { len, is_posix } -> {
+                        let posix_flag: u64 = match is_posix {
+                            true -> 1u64,
+                            false -> 0u64
+                        };
+                        match len >= 4u64 && len <= 4096u64 {
+                            true -> {
+                                blocks? |pdwalk|::walk_and_search_subtree::<Simd, NEEDS_AVX2>(
+                                    @popped_buf[0u64..len],
+                                    posix_flag,
+                                    0u64,
+                                    true,
+                                    shared,
+                                    local,
+                                    private_dir_buf,
+                                    path_scratch,
+                                    dir_storage,
+                                    dir_bufs,
+                                    read_buf,
+                                    writer,
+                                    out_buf
+                                );
+                            },
+                            false -> {}
+                        };
+                        _ = shared.pending_dirs.fetch_sub(1u64, Publish);
+                        next_idle_rounds_left = |pdtypes|::TAIL_IDLE_ROUNDS;
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> blocks? claim_loop::<Simd,
+            NEEDS_AVX2>(shared, local, popped_buf, private_dir_buf, path_scratch, dir_storage, dir_bufs, read_buf, writer, out_buf, next_idle_rounds_left), false -> {}
+        }
+    }
+}
+
+machine default_worker_count(
+    requested: u64
+) -> u64
+    reaches |core_wait|::WaitWake
+{
+    let worker_count: u64 = match requested > 0u64 {
+        true -> |pdtypes|::min_u64(requested, |pdtypes|::MAX_WORKERS),
+        false -> |pdtypes|::min_u64(ParallelThreadPlatform::logical_cpu_count(), |pdtypes|::DEFAULT_MAX_WORKERS)
+    };
+    worker_count
+}
+
+machine copy_regex_program(
+    destination: @mutable |rtypes|::RegexProgram,
+    source: @|rtypes|::RegexProgram
+)
+    terminates?
+    reaches none
+{
+    destination.count = source.count;
+    destination.class_count = source.class_count;
+    destination.entry = source.entry;
+    destination.hint = source.hint;
+    destination.multi_hint = source.multi_hint;
+    destination.range_hint = source.range_hint;
+    destination.prefilter_hint = source.prefilter_hint;
+    destination.uses_unicode = source.uses_unicode;
+    copy_code(destination, source, 0u64, |pdtypes|::min_u64(source.count, 512u64));
+    copy_classes(destination, source, 0u64, |pdtypes|::min_u64(source.class_count, 32u64));
+
+    machine copy_code(
+        destination: @mutable |rtypes|::RegexProgram,
+        source: @|rtypes|::RegexProgram,
+        index: u64,
+        limit: u64
+    )
+        requires index <= limit && limit <= 512u64
+        terminates by limit - index
+        reaches none
+    {
+        match index < limit {
+            true -> {
+                destination.code[index] = source.code[index];
+            },
+            false -> {}
+        };
+        transition index < limit {
+            true -> copy_code(destination, source, index + 1u64, limit),
+            false -> {}
+        }
+    }
+
+    machine copy_classes(
+        destination: @mutable |rtypes|::RegexProgram,
+        source: @|rtypes|::RegexProgram,
+        index: u64,
+        limit: u64
+    )
+        requires index <= limit && limit <= 32u64
+        terminates by limit - index
+        reaches none
+    {
+        match index < limit {
+            true -> {
+                destination.classes[index] = source.classes[index];
+            },
+            false -> {}
+        };
+        transition index < limit {
+            true -> copy_classes(destination, source, index + 1u64, limit),
+            false -> {}
+        }
+    }
+}
+
+public machine run_parallel_directory(
+    root: @[u8],
+    config: @|types|::SearchConfig,
+    pattern: @[u8],
+    matcher_kind: u64,
+    case_insensitive: bool8,
+    literal_searcher: |ktypes|::LiteralSearcher,
+    teddy_searcher: @|ttypes|::TeddySearcher,
+    literal_bytes: @[u8],
+    program: @|rtypes|::RegexProgram,
+    show_filename: bool8,
+    show_line_number: bool8,
+    use_color: bool8,
+    glob_filters: @|glob|::GlobFilterSet,
+    type_filters: @|glob|::FileTypeFilterSet,
+    deferred_paths: @mutable [u8],
+    deferred_spans: @mutable [|types|::MatchSpan]
+) -> |pdtypes|::ParallelOutcome
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    let has_context: bool8 = config.context_before > 0u64 || config.context_after > 0u64;
+    let unsupported_context: bool8 = has_context && (config.context_before > 64u64 || config.invert_match || config.quiet || config.has_max_matches
+        || !(config.output_mode in |types|::OutputMode::Lines));
+    let outcome: |pdtypes|::ParallelOutcome = match config.follow_symlinks || config.sort_paths || unsupported_context || pattern.length > 256u64
+            || literal_bytes.length > 64u64 || root.length > 4096u64 {
+        true -> |pdtypes|::ParallelOutcome {
+                had_match: false,
+                had_error: false,
+                seeded: false,
+                deferred_count: 0u64
+            },
+        false -> {
+            // Load once before dispatch. A root .gitignore should not force
+            // the entire tree onto one worker while the others spin.
+            mutable root_rules: |wignore|::IgnoreSet;
+            let skip_ignore: bool8 = config.no_ignore || (config.has_max_depth && config.max_depth == 0u64);
+            let loaded: |types|::SearchError = match skip_ignore {
+                true -> |types|::SearchError::None,
+                false -> blocks? |wignore|::load_root_rules(root, @mutable root_rules, config.no_ignore_vcs)
+            };
+            mutable shared: |pdtypes|::ParallelShared;
+            shared.root_rules = match root_rules.rule_count > 0u64 {
+                true -> |pdtypes|::RootIgnoreRules::Loaded { rules: @root_rules },
+                false -> |pdtypes|::RootIgnoreRules::Empty
+            };
+            shared.root_in_git_repo = root_rules.git_repo_depth > 0u64;
+            shared.config = $config;
+            let has_glob_or_type_filters: bool8 = glob_filters.rule_count != 0u64 || type_filters.include_count != 0u64 || type_filters.exclude_count != 0u64;
+            shared.has_glob_or_type_filters = has_glob_or_type_filters;
+            shared.allow_relative_reads = !config.list_files && !has_glob_or_type_filters;
+            shared.filters = match has_glob_or_type_filters {
+                true -> |pdtypes|::FilterReferences::Filtered { glob_filters: glob_filters, type_filters: type_filters },
+                false -> |pdtypes|::FilterReferences::Unfiltered
+            };
+            shared.matcher_kind = matcher_kind;
+            shared.case_insensitive = case_insensitive;
+            let delim: u8 = |pdtypes|::delimiter_byte(config.null_delimited);
+            let is_teddy: bool8 = matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE || matcher_kind == |pdtypes|::MATCHER_TEDDY_PREFILTERED;
+            shared.delim = delim;
+            shared.is_teddy = is_teddy;
+            shared.literal_searcher = literal_searcher;
+            match is_teddy {
+                true -> {
+                    shared.teddy_searcher = $teddy_searcher;
+                },
+                false -> {}
+            };
+            match config.literal_pattern && matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL {
+                true -> {
+                    _ = |slices|::copy_bytes_range(pattern, @mutable shared.literal_bytes[..], 0u64, 0u64, pattern.length);
+                    shared.literal_len = pattern.length;
+                },
+                false -> {
+                    _ = |slices|::copy_bytes_range(literal_bytes, @mutable shared.literal_bytes[..], 0u64, 0u64, literal_bytes.length);
+                    shared.literal_len = literal_bytes.length;
+                }
+            };
+            let can_prefilter: bool8 = !config.invert_match && (shared.literal_len > 0u64 || is_teddy) && matcher_kind != |pdtypes|::MATCHER_REGEX_DIRECT
+                && !(config.output_mode in |types|::OutputMode::ListNonMatchingFiles);
+            shared.can_prefilter = can_prefilter;
+            let needle_has_delim: bool8 = |literal|::find_byte(@shared.literal_bytes[0u64..|pdtypes|::min_u64(shared.literal_len, 256u64)], delim, 0u64) in |types|::FindOffsetResult::Found;
+            shared.can_stream_large_base = can_prefilter && !has_context && !config.multiline && !(config.output_mode in |types|::OutputMode::CountMatches)
+                && !needle_has_delim;
+            // Keep deferral disabled during probe_quiet_early so probe visits never populate big_file_words.
+            shared.allow_big_file_defer = false;
+            shared.need_span = use_color || (config.output_mode in |types|::OutputMode::OnlyMatches) || (config.output_mode in |types|::OutputMode::CountMatches);
+            copy_regex_program(@mutable shared.program, program);
+            shared.show_filename = show_filename;
+            shared.show_line_number = show_line_number;
+            shared.use_color = use_color;
+            shared.root_len = root.length;
+            shared.glob_path_start = match glob_filters.rule_count > 0u64 {
+                true -> blocks? |wpaths|::glob_path_start(root),
+                false -> 0u64
+            };
+            let workers: u64 = default_worker_count(config.threads);
+            shared.worker_count = workers;
+            shared.occupied_slots.store(0u64, NoOrdering);
+            shared.ready_slots.store(0u64, NoOrdering);
+            shared.pending_dirs.store(0u64, NoOrdering);
+            shared.stdout_lock.store(0u64, NoOrdering);
+            shared.had_match.store(0u64, NoOrdering);
+            shared.had_error.store(0u64, NoOrdering);
+            shared.stop_early.store(0u64, NoOrdering);
+            shared.big_file_count.store(0u64, NoOrdering);
+            shared.next_worker_id.store(0u64, NoOrdering);
+            shared.next_rule_scope.store(0u64, NoOrdering);
+            shared.next_rule_word.store(0u64, NoOrdering);
+
+            // The probe deliberately does not decode ignore rules or evaluate filters.
+            let early_quiet_hit: bool8 = match workers > 1u64 && config.quiet && config.no_ignore && shared.allow_relative_reads {
+                true -> blocks? probe_quiet_early(@shared, root),
+                false -> false
+            };
+            match {
+                !(loaded in |types|::SearchError::None) -> |pdtypes|::ParallelOutcome {
+                        had_match: false,
+                        had_error: true,
+                        seeded: true,
+                        deferred_count: 0u64
+                    },
+                early_quiet_hit -> |pdtypes|::ParallelOutcome {
+                        had_match: true,
+                        had_error: false,
+                        seeded: true,
+                        deferred_count: 0u64
+                    },
+                _ -> {
+                    shared.allow_big_file_defer = workers > 1u64 && !config.list_files && !config.has_max_matches && !config.invert_match && !has_context
+                        && !config.multiline && !(config.output_mode in |types|::OutputMode::ListNonMatchingFiles) && (shared.literal_len > 0u64
+                        || is_teddy || matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT);
+                    let seeded: bool8 = |pdqueues|::try_push_shared_dir(@shared, root, 0u64, 0u64, 0u64);
+                    match !seeded {
+                        true -> |pdtypes|::ParallelOutcome {
+                                had_match: false,
+                                had_error: false,
+                                seeded: false,
+                                deferred_count: 0u64
+                            },
+                        false -> {
+                            let shared_ro: @|pdtypes|::ParallelShared = @shared;
+                            mutable handles: [u64; 64];
+                            let spawned: u64 = match workers > 1u64 {
+                                true -> spawn_workers(shared_ro, @mutable handles[..], 0u64, workers - 1u64),
+                                false -> 0u64
+                            };
+                            // Main thread executes as worker 0 (zero thread spawn for -j 1).
+                            blocks? parallel_worker_main(shared_ro);
+                            blocks? join_workers(@handles[..], 0u64, spawned);
+                            mutable copy_error: bool8 = false;
+                            let deferred_count: u64 = collect_deferred_big_files(shared_ro, deferred_paths, deferred_spans, @mutable copy_error);
+                            |pdtypes|::ParallelOutcome {
+                                had_match: shared_ro.had_match.load(Receive) != 0u64,
+                                had_error: (shared_ro.had_error.load(Receive) != 0u64) || copy_error,
+                                seeded: true,
+                                deferred_count: deferred_count
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    outcome
+
+    machine collect_deferred_big_files(
+        shared: @|pdtypes|::ParallelShared,
+        deferred_paths: @mutable [u8],
+        deferred_spans: @mutable [|types|::MatchSpan],
+        copy_error: @mutable bool8
+    ) -> u64
+        terminates?
+        reaches none
+    {
+        let raw_count: u64 = shared.big_file_count.load(Receive);
+        let limit: u64 = |pdtypes|::min_u64(raw_count, |pdtypes|::BIG_FILE_CAP);
+        copy_slot(shared, deferred_paths, deferred_spans, copy_error, 0u64, limit, 0u64, 0u64)
+
+        machine copy_slot(
+            shared: @|pdtypes|::ParallelShared,
+            deferred_paths: @mutable [u8],
+            deferred_spans: @mutable [|types|::MatchSpan],
+            copy_error: @mutable bool8,
+            slot: u64,
+            limit: u64,
+            out_offset: u64,
+            out_count: u64
+        ) -> u64
+            terminates?
+            reaches none
+        {
+            mutable next_offset: u64 = out_offset;
+            mutable next_count: u64 = out_count;
+            let should_continue: bool8 = slot < limit && slot < |pdtypes|::BIG_FILE_CAP;
+            match should_continue {
+                false -> {},
+                true -> {
+                    let path_len: u64 = shared.big_file_lens[slot].load(Receive);
+                    match {
+                        path_len == 0u64 || path_len > 4096u64 -> {},
+                        out_count >= deferred_spans.length || out_offset > deferred_paths.length || path_len > deferred_paths.length - out_offset -> {
+                            $copy_error = true;
+                        },
+                        _ -> {
+                            load_big_words(shared, slot << 9u64, 0u64, path_len, deferred_paths, out_offset);
+                            deferred_spans[out_count] = |types|::MatchSpan { start: out_offset, end: out_offset + path_len };
+                            next_offset = out_offset + path_len;
+                            next_count = out_count + 1u64;
+                        }
+                    };
+                }
+            };
+            transition should_continue {
+                true -> copy_slot(shared, deferred_paths, deferred_spans, copy_error, slot + 1u64, limit, next_offset, next_count),
+                false -> next_count
+            }
+        }
+
+        machine load_big_words(
+            shared: @|pdtypes|::ParallelShared,
+            word_base: u64,
+            byte_offset: u64,
+            byte_len: u64,
+            out_paths: @mutable [u8],
+            out_base: u64
+        )
+            terminates?
+            reaches none
+        {
+            let word_index: u64 = word_base +| (byte_offset >> 3u64);
+            let should_continue: bool8 = byte_offset < byte_len && word_index < |pdtypes|::BIG_FILE_WORDS_CAP;
+            match should_continue {
+                false -> {},
+                true -> {
+                    let word: u64 = shared.big_file_words[word_index].load(NoOrdering);
+                    store_big_byte(out_paths, out_base +| byte_offset, out_base +| byte_len, (word & 255u64) as u8);
+                    store_big_byte(out_paths, out_base +| byte_offset +| 1u64, out_base +| byte_len, ((word >> 8u64) & 255u64) as u8);
+                    store_big_byte(out_paths, out_base +| byte_offset +| 2u64, out_base +| byte_len, ((word >> 16u64) & 255u64) as u8);
+                    store_big_byte(out_paths, out_base +| byte_offset +| 3u64, out_base +| byte_len, ((word >> 24u64) & 255u64) as u8);
+                    store_big_byte(out_paths, out_base +| byte_offset +| 4u64, out_base +| byte_len, ((word >> 32u64) & 255u64) as u8);
+                    store_big_byte(out_paths, out_base +| byte_offset +| 5u64, out_base +| byte_len, ((word >> 40u64) & 255u64) as u8);
+                    store_big_byte(out_paths, out_base +| byte_offset +| 6u64, out_base +| byte_len, ((word >> 48u64) & 255u64) as u8);
+                    store_big_byte(out_paths, out_base +| byte_offset +| 7u64, out_base +| byte_len, ((word >> 56u64) & 255u64) as u8);
+                }
+            };
+            transition should_continue {
+                true -> load_big_words(shared, word_base, byte_offset +| 8u64, byte_len, out_paths, out_base),
+                false -> {}
+            }
+        }
+
+        machine store_big_byte(
+            out_paths: @mutable [u8],
+            index: u64,
+            limit: u64,
+            value: u8
+        )
+            reaches none
+        {
+            match index < limit && index < out_paths.length {
+                true -> {
+                    out_paths[index] = value;
+                },
+                false -> {}
+            };
+        }
+    }
+
+    // Fast main-thread early-exit probe for `-q` so common matches avoid
+    // expanding depth 0..4 and spawning 32 threads with per-worker buffers.
+    machine probe_quiet_early(
+        shared: @|pdtypes|::ParallelShared,
+        root: @[u8]
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        let found_match: bool8 = match |pages|::allocate_zeroed::<|fast_io|::FastDirBuffer>(1u64) {
+            |pages|::ZeroedAllocation::<|fast_io|::FastDirBuffer>::Failed -> false,
+            |pages|::ZeroedAllocation::<|fast_io|::FastDirBuffer>::Ready { storage as dir_io_page } -> {
+                match |pages|::allocate_bytes(|pdtypes|::WORKER_READ_CAP) {
+                    |pages|::ZeroedAllocation::<u8>::Failed -> {
+                        |pages|::release_plain::<|fast_io|::FastDirBuffer>(move dir_io_page);
+                        false
+                    },
+                    |pages|::ZeroedAllocation::<u8>::Ready { storage as read_page } -> {
+                        match |pages|::allocate_zeroed::<|pdtypes|::WorkerLocal>(1u64) {
+                            |pages|::ZeroedAllocation::<|pdtypes|::WorkerLocal>::Failed -> {
+                                |pages|::release_plain::<u8>(move read_page);
+                                |pages|::release_plain::<|fast_io|::FastDirBuffer>(move dir_io_page);
+                                false
+                            },
+                            |pages|::ZeroedAllocation::<|pdtypes|::WorkerLocal>::Ready { storage as local_page } -> {
+                                mutable dir_io_buf: |pages|::PageBuffer<|fast_io|::FastDirBuffer> = move dir_io_page;
+                                mutable read_buf: |pages|::PageBuffer<u8> = move read_page;
+                                mutable local_buf: |pages|::PageBuffer<|pdtypes|::WorkerLocal> = move local_page;
+                                let dir_io_slice: @mutable [|fast_io|::FastDirBuffer] = |pages|::as_mut_slice::<|fast_io|::FastDirBuffer>(@mutable dir_io_buf);
+                                let read_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable read_buf);
+                                let local_slice: @mutable [|pdtypes|::WorkerLocal] = |pages|::as_mut_slice::<|pdtypes|::WorkerLocal>(@mutable local_buf);
+                                mutable dummy_out: [u8; 64];
+                                mutable writer: |output|::OutputWriter = |output|::new_writer(64u64, false, false, false, shared.config.null_delimited);
+                                mutable queue: |pdtypes|::ProbeQueue;
+                                queue.count = 0u64;
+                                queue.used = 0u64;
+                                queue.files_checked = 0u64;
+                                _ = push_probe_dir(@mutable queue, root, 0u64);
+                                let matched: bool8 = match dir_io_slice.length > 0u64 && local_slice.length > 0u64 {
+                                    true -> {
+                                        init_worker_matcher(shared, @mutable local_slice[0u64]);
+                                        blocks? probe_bfs(
+                                            shared,
+                                            @mutable local_slice[0u64],
+                                            @mutable dir_io_slice[0u64],
+                                            read_slice,
+                                            @mutable writer,
+                                            @mutable dummy_out[..],
+                                            @mutable queue,
+                                            0u64
+                                        )
+                                    },
+                                    false -> false
+                                };
+                                |pages|::release_plain::<|pdtypes|::WorkerLocal>(move local_buf);
+                                |pages|::release_plain::<u8>(move read_buf);
+                                |pages|::release_plain::<|fast_io|::FastDirBuffer>(move dir_io_buf);
+                                matched
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        found_match
+    }
+
+    machine push_probe_dir(
+        queue: @mutable |pdtypes|::ProbeQueue,
+        path: @[u8],
+        depth: u64
+    ) -> bool8
+        reaches none
+    {
+        let slot: u64 = queue.count;
+        let start: u64 = queue.used;
+        let pushed: bool8 = match slot >= 32u64 || depth > 4u64 || start > 16384u64 || path.length > 16384u64 - start {
+            true -> false,
+            false -> {
+                _ = |slices|::copy_bytes_range(path, @mutable queue.paths[..], 0u64, start, path.length);
+                queue.spans[slot] = |types|::MatchSpan { start: start, end: start + path.length };
+                queue.depths[slot] = depth;
+                queue.used = start + path.length;
+                queue.count = slot + 1u64;
+                true
+            }
+        };
+        pushed
+    }
+
+    machine probe_bfs(
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        dir_io_buf: @mutable |fast_io|::FastDirBuffer,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        queue: @mutable |pdtypes|::ProbeQueue,
+        cursor: u64
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = cursor;
+        mutable result_matched: bool8 = local.local_match;
+        match local.local_match || queue.files_checked >= 24u64 || cursor >= queue.count || cursor >= 32u64 {
+            true -> {},
+            false -> {
+                let span: |types|::MatchSpan = queue.spans[cursor];
+                let depth: u64 = queue.depths[cursor];
+                match !(shared.config.has_max_depth && depth >= shared.config.max_depth) && span.start < span.end && span.end <= 16384u64 {
+                    true -> {
+                        mutable parent_buf: [u8; 4096];
+                        let parent_len: u64 = |pdtypes|::min_u64(span.end - span.start, 4096u64);
+                        _ = |slices|::copy_bytes_range(@queue.paths[span.start..span.end], @mutable parent_buf[..], 0u64, 0u64, parent_len);
+                        let handle: i64 = blocks? |fast_io|::PlatformFastIo::fast_dir_open_handle(@parent_buf[0u64..parent_len]);
+                        match handle != 0 && handle != -1 {
+                            true -> {
+                                let filled: u64 = blocks? |fast_io|::PlatformFastIo::fast_dir_query_batch(handle, dir_io_buf, 0u8);
+                                blocks? |fast_io|::PlatformFastIo::fast_dir_close_handle(handle);
+                                match filled > 0u64 && filled != |fast_io|::DIR_QUERY_ERROR {
+                                    true -> {
+                                        blocks? probe_records(
+                                            shared,
+                                            local,
+                                            dir_io_buf,
+                                            0u64,
+                                            filled,
+                                            read_buf,
+                                            writer,
+                                            out_buf,
+                                            @parent_buf[0u64..parent_len],
+                                            depth,
+                                            queue
+                                        );
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match local.local_match {
+                    true -> {
+                        result_matched = true;
+                    },
+                    false -> {
+                        next_cursor = cursor + 1u64;
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> blocks? probe_bfs(shared, local, dir_io_buf, read_buf, writer, out_buf, queue, next_cursor),
+            false -> result_matched
+        }
+    }
+
+    machine probe_records(
+        shared: @|pdtypes|::ParallelShared,
+        local: @mutable |pdtypes|::WorkerLocal,
+        dir_io_buf: @|fast_io|::FastDirBuffer,
+        offset: u64,
+        filled: u64,
+        read_buf: @mutable [u8],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        parent: @[u8],
+        depth: u64,
+        queue: @mutable |pdtypes|::ProbeQueue
+    )
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = offset;
+        match offset >= filled || queue.files_checked >= 24u64 || local.local_match {
+            true -> {},
+            false -> {
+                mutable name_buf: [u8; 765];
+                let entry: |fast_io|::FastBatchEntry = |fast_io|::decode_batch_entry(dir_io_buf, offset, filled, @mutable name_buf[..]);
+                match entry.valid && (entry.is_dir || entry.is_file || entry.needs_stat) && entry.name_len > 0u64 && entry.name_len <= 765u64 {
+                    true -> {
+                        let name: @[u8] = @name_buf[0u64..entry.name_len];
+                        let skip: bool8 = |wpaths|::should_skip_entry(name, entry.is_dir, shared.config.include_hidden, shared.config.no_ignore);
+                        match !skip {
+                            true -> {
+                                mutable child: [u8; 4096];
+                                let child_len: u64 = |wpaths|::join_path(parent, name, @mutable child[..]);
+                                match child_len > 0u64 && child_len <= 4096u64 {
+                                    true -> {
+                                        match {
+                                            entry.is_dir -> {
+                                                match !(shared.config.has_max_depth && depth +| 1u64 >= shared.config.max_depth) {
+                                                    true -> {
+                                                        _ = push_probe_dir(queue, @child[0u64..child_len], depth +| 1u64);
+                                                    },
+                                                    false -> {}
+                                                };
+                                            },
+                                            entry.is_file -> {
+                                                queue.files_checked = queue.files_checked +| 1u64;
+                                                blocks? |pdsearch|::search_worker_file::<|pdsearch|::WorkerSimdScalar, false>(
+                                                    @child[0u64..child_len],
+                                                    shared,
+                                                    local,
+                                                    read_buf,
+                                                    writer,
+                                                    out_buf
+                                                );
+                                            },
+                                            _ -> {
+                                                let child_slice: @[u8] = @child[0u64..child_len];
+                                                match |byte_obs|::no_nul(child_slice) {
+                                                    false -> {},
+                                                    true ->
+                                                        match blocks? |fs|::Filesystem::symlink_metadata(child_slice as + |paths|::Path) {
+                                                            |fs|::MetadataResult::Ok { meta } ->
+                                                                match {
+                                                                    |fs|::metadata_is_dir(@meta) -> {
+                                                                        match !(shared.config.has_max_depth && depth +| 1u64 >= shared.config.max_depth) {
+                                                                            true -> {
+                                                                                _ = push_probe_dir(queue, child_slice, depth +| 1u64);
+                                                                            },
+                                                                            false -> {}
+                                                                        };
+                                                                    },
+                                                                    |fs|::metadata_is_file(@meta) -> {
+                                                                        queue.files_checked = queue.files_checked +| 1u64;
+                                                                        blocks? |pdsearch|::search_worker_file::<|pdsearch|::WorkerSimdScalar, false>(
+                                                                            child_slice,
+                                                                            shared,
+                                                                            local,
+                                                                            read_buf,
+                                                                            writer,
+                                                                            out_buf
+                                                                        );
+                                                                    },
+                                                                    _ -> {}
+                                                                },
+                                                            |fs|::MetadataResult::Error { kind as _ } -> {}
+                                                        }
+                                                };
+                                            }
+                                        };
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {}
+                };
+                match !local.local_match && entry.next_offset > offset {
+                    true -> {
+                        next_offset = entry.next_offset;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue {
+            true -> blocks? probe_records(shared, local, dir_io_buf, next_offset, filled, read_buf, writer, out_buf, parent, depth, queue),
+            false -> {}
+        }
+    }
+
+    machine spawn_workers(
+        shared: @|pdtypes|::ParallelShared,
+        handles: @mutable [u64],
+        index: u64,
+        target: u64
+    ) -> u64
+        terminates?
+        reaches |core_wait|::WaitWake
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_index: u64 = index;
+        match index >= target || index >= handles.length {
+            true -> {},
+            false -> {
+                let handle: u64 = ParallelThreadPlatform::spawn_worker(shared);
+                match handle == 0u64 {
+                    true -> {},
+                    false -> {
+                        handles[index] = handle;
+                        next_index = index + 1u64;
+                        should_continue = true;
+                    }
+                };
+            }
+        };
+        transition should_continue {
+            true -> spawn_workers(shared, handles, next_index, target),
+            false -> index
+        }
+    }
+
+    machine join_workers(
+        handles: @[u64],
+        index: u64,
+        count: u64
+    )
+        blocks?
+        terminates?
+        reaches |core_wait|::WaitWake
+    {
+        let should_continue: bool8 = index < count && index < handles.length;
+        mutable next_index: u64 = index;
+        match index < count && index < handles.length {
+            false -> {},
+            true -> {
+                blocks? ParallelThreadPlatform::join_worker(handles[index]);
+                next_index = index + 1u64;
+            }
+        };
+        transition should_continue {
+            true -> blocks? join_workers(handles, next_index, count),
+            false -> {}
+        }
+    }
+}

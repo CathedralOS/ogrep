@@ -1,0 +1,875 @@
+// Types, rare-column nibble-mask preparation, and leftmost-first bucket
+// verification for Teddy multi-literal matching (2..=256 patterns, 16 KiB).
+//
+// Facade entry point: `source/subsystems/matching/teddy/teddy.omg`.
+
+use source/subsystems/matching/literal.omg;
+use {hardware}/simd/simd.omg;
+use {hardware}/simd/u8x32.omg;
+use {omega}/language/core/numeric/integer.omg;
+
+public const TEDDY_MAX_PATTERNS: u64 = 256u64;
+public const TEDDY_PATTERN_BYTES_CAP: u64 = 0x4000u64; // 16 KiB packed pattern storage.
+public const TEDDY_BUCKET_CAP: u64 = 32u64; // 8 buckets * 32 patterns = 256 max patterns.
+
+public data TeddyHit [copy] {
+    found: bool8; // False iff no pattern matched at or after start_offset (other fields are 0).
+    offset: u64; // Earliest byte offset in haystack where a pattern matched.
+    pattern_index: u64; // Lowest-indexed matching pattern at offset (leftmost-first alternation priority).
+    match_len: u64; // Byte length of pattern_index.
+}
+
+public data TeddySearcher [copy] {
+    // Mode and selected fingerprint plan.
+    valid: bool8; // False if prepare_teddy rejected the input (count outside 2..=256, empty pattern, or > 16 KiB).
+    case_insensitive: bool8; // ASCII A..Z <-> a..z folding enabled in both nibble tables and verification.
+    line_anchored: bool8; // True when matches are restricted to offset == 0 or preceded by delimiter.
+    delimiter: u8; // Record delimiter byte for line_anchored mode (typically '\n' or '\0').
+    use_full_3stream: bool8; // True when fingerprint_len == 3 and (pattern_count > 8 || pair_score >= 900_000).
+    pattern_count: u64; // Number of packed patterns (2..=256 when valid).
+    min_len: u64; // Shortest pattern length (>= 1 when valid); caps the candidate scan limit.
+    fingerprint_len: u64; // Active fingerprint streams: min(min_len, 3), so 1, 2, or 3.
+    gap0: u64; // Rarest column offset (< min_len); always scanned in stream 0.
+    gap1: u64; // Second rarest column offset (< min_len); distinct from gap0 when fingerprint_len >= 2.
+    gap2: u64; // Third rarest column offset (< min_len); distinct from gap0/gap1 when fingerprint_len == 3.
+
+    // Packed pattern bytes and 8-bucket verification tables.
+    pattern_bytes: [u8; 16384]; // Contiguous packed pattern storage indexed by pattern_starts[i]..+pattern_lengths[i].
+    pattern_starts: [u64; 256]; // Start offset of pattern i inside pattern_bytes.
+    pattern_lengths: [u64; 256]; // Non-zero byte length of pattern i.
+    bucket_counts: [u64; 8]; // Number of patterns assigned to bucket b (0..=32).
+    bucket_patterns: [u8; 256]; // Flat 8x32 table: bucket b owns slots [b*32 .. b*32 + bucket_counts[b]) in ascending pattern_index order.
+
+    // 32-byte nibble lookup tables for columns gap0, gap1, gap2 (16-byte table duplicated in low/high halves).
+    lo_mask: [|simd|::Lanes<u8, 32>; 3];
+    hi_mask: [|simd|::Lanes<u8, 32>; 3];
+    nibble_mask: |simd|::Lanes<u8, 32>;
+    zero_vec: |simd|::Lanes<u8, 32>;
+    delim_vec: |simd|::Lanes<u8, 32>;
+}
+
+// @Volatile: Keep in sync with BYTE_RANK in source/subsystems/matching/kernels/types.omg.
+// Approximate English/source frequency by byte value (16 bytes per row).
+// Lower ranks are rarer. Fold letters before ranking for case-insensitive searches.
+const BYTE_RANK: [u8; 256] = [
+    32u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 209u8, 246u8, 8u8, 8u8, 158u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+    8u8, 8u8, 255u8, 172u8, 228u8, 168u8, 162u8, 170u8, 171u8, 165u8, 232u8, 231u8, 205u8, 173u8, 229u8, 208u8, 233u8, 217u8, 222u8, 214u8, 208u8, 206u8, 204u8,
+    202u8, 201u8, 200u8, 199u8, 198u8, 226u8, 215u8, 159u8, 230u8, 204u8, 167u8, 166u8, 203u8, 186u8, 197u8, 193u8, 202u8, 189u8, 185u8, 191u8, 199u8, 180u8,
+    184u8, 194u8, 190u8, 195u8, 196u8, 192u8, 174u8, 198u8, 201u8, 200u8, 187u8, 181u8, 183u8, 179u8, 182u8, 175u8, 207u8, 164u8, 206u8, 163u8, 239u8, 160u8,
+    252u8, 234u8, 241u8, 243u8, 254u8, 238u8, 236u8, 244u8, 250u8, 177u8, 210u8, 245u8, 240u8, 249u8, 251u8, 237u8, 178u8, 247u8, 248u8, 253u8, 242u8, 214u8,
+    211u8, 188u8, 235u8, 176u8, 213u8, 169u8, 212u8, 161u8, 8u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8
+];
+
+const FULL_3STREAM_PAIR_THRESHOLD: u64 = 900000u64;
+const MAX_U64_SCORE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+machine byte_weight(
+    byte_value: u8,
+    case_insensitive: bool8
+) -> u64
+    reaches none
+{
+    let key: u8 = match case_insensitive {
+        true -> |literal|::ascii_to_lower(byte_value),
+        false -> byte_value
+    };
+    let rank: u64 = BYTE_RANK[key as u64] as u64;
+    let weight: u64 = match rank <= 155u64 {
+        true -> 1u64,
+        false -> {
+            let delta: u64 = rank - 155u64;
+            1u64 + ((delta * delta * delta) >> 10u64)
+        }
+    };
+    weight
+}
+
+machine column_score_single(
+    searcher: @TeddySearcher,
+    count: u64,
+    column: u64,
+    case_insensitive: bool8,
+    pattern_index: u64,
+    accumulated: u64
+) -> u64
+    requires count <= TEDDY_MAX_PATTERNS && pattern_index <= count
+    reaches none
+    terminates by count - pattern_index
+{
+    let in_range: bool8 = match pattern_index < count {
+        true -> {
+            let pattern_start: u64 = searcher.pattern_starts[pattern_index];
+            let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
+            pattern_start < TEDDY_PATTERN_BYTES_CAP && column < pattern_length && pattern_length <= TEDDY_PATTERN_BYTES_CAP - pattern_start
+        },
+        false -> false
+    };
+    let next_accumulated: u64 = match pattern_index < count {
+        true -> {
+            let pattern_start: u64 = searcher.pattern_starts[pattern_index];
+            let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
+            match pattern_start < TEDDY_PATTERN_BYTES_CAP && column < pattern_length && pattern_length <= TEDDY_PATTERN_BYTES_CAP - pattern_start {
+                true -> accumulated +| byte_weight(searcher.pattern_bytes[pattern_start + column], case_insensitive),
+                false -> MAX_U64_SCORE
+            }
+        },
+        false -> accumulated
+    };
+    transition {
+        pattern_index == count -> accumulated,
+        in_range -> column_score_single(searcher, count, column, case_insensitive, pattern_index + 1u64, next_accumulated),
+        _ -> MAX_U64_SCORE
+    }
+}
+
+machine column_score_pair(
+    searcher: @TeddySearcher,
+    count: u64,
+    first_column: u64,
+    second_column: u64,
+    case_insensitive: bool8,
+    pattern_index: u64,
+    accumulated: u64
+) -> u64
+    requires count <= TEDDY_MAX_PATTERNS && pattern_index <= count
+    reaches none
+    terminates by count - pattern_index
+{
+    let in_range: bool8 = match pattern_index < count {
+        true -> {
+            let pattern_start: u64 = searcher.pattern_starts[pattern_index];
+            let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
+            pattern_start < TEDDY_PATTERN_BYTES_CAP && first_column < pattern_length && second_column < pattern_length && pattern_length <= TEDDY_PATTERN_BYTES_CAP - pattern_start
+        },
+        false -> false
+    };
+    let next_accumulated: u64 = match pattern_index < count {
+        true -> {
+            let pattern_start: u64 = searcher.pattern_starts[pattern_index];
+            let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
+            match pattern_start < TEDDY_PATTERN_BYTES_CAP && first_column < pattern_length && second_column < pattern_length && pattern_length <= TEDDY_PATTERN_BYTES_CAP - pattern_start {
+                true -> {
+                    let first_weight: u64 = byte_weight(searcher.pattern_bytes[pattern_start + first_column], case_insensitive);
+                    let second_weight: u64 = byte_weight(searcher.pattern_bytes[pattern_start + second_column], case_insensitive);
+                    accumulated +| (first_weight *| second_weight)
+                },
+                false -> MAX_U64_SCORE
+            }
+        },
+        false -> accumulated
+    };
+    transition {
+        pattern_index == count -> accumulated,
+        in_range -> column_score_pair(searcher, count, first_column, second_column, case_insensitive, pattern_index + 1u64, next_accumulated),
+        _ -> MAX_U64_SCORE
+    }
+}
+
+machine column_score_triple(
+    searcher: @TeddySearcher,
+    count: u64,
+    first_column: u64,
+    second_column: u64,
+    third_column: u64,
+    case_insensitive: bool8,
+    pattern_index: u64,
+    accumulated: u64
+) -> u64
+    requires count <= TEDDY_MAX_PATTERNS && pattern_index <= count
+    reaches none
+    terminates by count - pattern_index
+{
+    let in_range: bool8 = match pattern_index < count {
+        true -> {
+            let pattern_start: u64 = searcher.pattern_starts[pattern_index];
+            let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
+            pattern_start < TEDDY_PATTERN_BYTES_CAP && first_column < pattern_length && second_column < pattern_length && third_column < pattern_length
+                && pattern_length <= TEDDY_PATTERN_BYTES_CAP - pattern_start
+        },
+        false -> false
+    };
+    let next_accumulated: u64 = match pattern_index < count {
+        true -> {
+            let pattern_start: u64 = searcher.pattern_starts[pattern_index];
+            let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
+            match pattern_start < TEDDY_PATTERN_BYTES_CAP && first_column < pattern_length && second_column < pattern_length && third_column < pattern_length
+                    && pattern_length <= TEDDY_PATTERN_BYTES_CAP - pattern_start {
+                true -> {
+                    let first_weight: u64 = byte_weight(searcher.pattern_bytes[pattern_start + first_column], case_insensitive);
+                    let second_weight: u64 = byte_weight(searcher.pattern_bytes[pattern_start + second_column], case_insensitive);
+                    let third_weight: u64 = byte_weight(searcher.pattern_bytes[pattern_start + third_column], case_insensitive);
+                    accumulated +| ((first_weight *| second_weight) *| third_weight)
+                },
+                false -> MAX_U64_SCORE
+            }
+        },
+        false -> accumulated
+    };
+    transition {
+        pattern_index == count -> accumulated,
+        in_range -> column_score_triple(searcher, count, first_column, second_column, third_column, case_insensitive, pattern_index + 1u64, next_accumulated),
+        _ -> MAX_U64_SCORE
+    }
+}
+
+machine pick_best_first_column(
+    searcher: @TeddySearcher,
+    count: u64,
+    min_len: u64,
+    case_insensitive: bool8,
+    column: u64,
+    best_column: u64,
+    best_score: u64
+) -> u64
+    requires count <= TEDDY_MAX_PATTERNS
+    requires min_len >= 1u64 && column <= min_len && best_column < min_len
+    ensures result < min_len
+    reaches none
+    terminates by min_len - column
+{
+    let score: u64 = match column < min_len {
+        true -> column_score_single(searcher, count, column, case_insensitive, 0u64, 0u64),
+        false -> best_score
+    };
+    transition {
+        column == min_len -> best_column,
+        score < best_score -> pick_best_first_column(searcher, count, min_len, case_insensitive, column + 1u64, column, score),
+        _ -> pick_best_first_column(searcher, count, min_len, case_insensitive, column + 1u64, best_column, best_score)
+    }
+}
+
+machine pick_best_second_column(
+    searcher: @TeddySearcher,
+    count: u64,
+    min_len: u64,
+    first_column: u64,
+    case_insensitive: bool8,
+    column: u64,
+    best_column: u64,
+    best_score: u64
+) -> u64
+    requires count <= TEDDY_MAX_PATTERNS
+    requires min_len >= 2u64 && column <= min_len && first_column < min_len && best_column < min_len
+    ensures result < min_len
+    reaches none
+    terminates by min_len - column
+{
+    let adjusted_score: u64 = match column < min_len && column != first_column {
+        true -> {
+            let raw_score: u64 = column_score_pair(searcher, count, first_column, column, case_insensitive, 0u64, 0u64);
+            // Prefer decorrelated non-adjacent columns when min_len >= 4.
+            let is_adjacent: bool8 = (column +| 1u64 == first_column) || (first_column +| 1u64 == column);
+            match min_len >= 4u64 && is_adjacent {
+                true -> raw_score +| (raw_score >> 2u64),
+                false -> raw_score
+            }
+        },
+        false -> best_score
+    };
+    transition {
+        column == min_len -> best_column,
+        column == first_column -> pick_best_second_column(searcher, count, min_len, first_column, case_insensitive, column + 1u64, best_column, best_score),
+        adjusted_score < best_score || best_column == first_column ->
+            pick_best_second_column(searcher, count, min_len, first_column, case_insensitive, column + 1u64, column, adjusted_score),
+        _ -> pick_best_second_column(searcher, count, min_len, first_column, case_insensitive, column + 1u64, best_column, best_score)
+    }
+}
+
+machine pick_best_third_column(
+    searcher: @TeddySearcher,
+    count: u64,
+    min_len: u64,
+    first_column: u64,
+    second_column: u64,
+    case_insensitive: bool8,
+    column: u64,
+    best_column: u64,
+    best_score: u64
+) -> u64
+    requires count <= TEDDY_MAX_PATTERNS
+    requires min_len >= 3u64 && column <= min_len && first_column < min_len && second_column < min_len && best_column < min_len
+    ensures result < min_len
+    reaches none
+    terminates by min_len - column
+{
+    let adjusted_score: u64 = match column < min_len && column != first_column && column != second_column {
+        true -> {
+            let raw_score: u64 = column_score_triple(searcher, count, first_column, second_column, column, case_insensitive, 0u64, 0u64);
+            let is_adjacent: bool8 = (column +| 1u64 == first_column) || (first_column +| 1u64 == column) || (column +| 1u64 == second_column)
+                || (second_column +| 1u64 == column);
+            match min_len >= 5u64 && is_adjacent {
+                true -> raw_score +| (raw_score >> 3u64),
+                false -> raw_score
+            }
+        },
+        false -> best_score
+    };
+    transition {
+        column == min_len -> best_column,
+        column == first_column || column == second_column ->
+            pick_best_third_column(searcher, count, min_len, first_column, second_column, case_insensitive, column + 1u64, best_column, best_score),
+        adjusted_score < best_score || best_column == first_column || best_column == second_column ->
+            pick_best_third_column(searcher, count, min_len, first_column, second_column, case_insensitive, column + 1u64, column, adjusted_score),
+        _ -> pick_best_third_column(searcher, count, min_len, first_column, second_column, case_insensitive, column + 1u64, best_column, best_score)
+    }
+}
+
+public data TeddyBlock [copy] {
+    base: u64;
+    next: u64;
+    hit_mask: u64;
+}
+
+public machine teddy_miss(
+) -> TeddyHit
+    reaches none
+{
+    TeddyHit {
+        found: false,
+        offset: 0u64,
+        pattern_index: 0u64,
+        match_len: 0u64
+    }
+}
+
+machine copy_pattern_bytes(
+    source_bytes: @[u8],
+    source_start: u64,
+    destination: @mutable [u8; 16384],
+    destination_start: u64,
+    byte_count: u64,
+    byte_index: u64
+)
+    requires source_start <= source_bytes.length
+    requires byte_count <= source_bytes.length - source_start
+    requires destination_start <= TEDDY_PATTERN_BYTES_CAP
+    requires byte_count <= TEDDY_PATTERN_BYTES_CAP - destination_start
+    requires byte_index <= byte_count
+    reaches none
+    terminates by byte_count - byte_index
+{
+    match byte_index < byte_count {
+        true -> {
+            destination[destination_start + byte_index] = source_bytes[source_start + byte_index];
+        },
+        false -> {}
+    };
+    transition byte_index == byte_count {
+        true -> {},
+        false -> copy_pattern_bytes(source_bytes, source_start, destination, destination_start, byte_count, byte_index + 1u64)
+    }
+}
+
+machine add_byte_to_nibble_masks(
+    searcher: @mutable TeddySearcher,
+    fingerprint_position: u64,
+    bucket_bit: u8,
+    byte_value: u8
+)
+    requires fingerprint_position < 3u64
+    reaches none
+{
+    let low_nibble: u64 = (byte_value & 15u8) as u64;
+    let high_nibble: u64 = (byte_value >> 4u8) as u64;
+    searcher.lo_mask[fingerprint_position].values[low_nibble] = searcher.lo_mask[fingerprint_position].values[low_nibble] | bucket_bit;
+    searcher.lo_mask[fingerprint_position].values[low_nibble + 16u64] = searcher.lo_mask[fingerprint_position].values[low_nibble + 16u64] | bucket_bit;
+    searcher.hi_mask[fingerprint_position].values[high_nibble] = searcher.hi_mask[fingerprint_position].values[high_nibble] | bucket_bit;
+    searcher.hi_mask[fingerprint_position].values[high_nibble + 16u64] = searcher.hi_mask[fingerprint_position].values[high_nibble + 16u64] | bucket_bit;
+}
+
+machine add_folded_byte_to_nibble_masks(
+    searcher: @mutable TeddySearcher,
+    fingerprint_position: u64,
+    bucket_bit: u8,
+    byte_value: u8,
+    case_insensitive: bool8
+)
+    requires fingerprint_position < 3u64
+    reaches none
+{
+    let lowered: u8 = |literal|::ascii_to_lower(byte_value);
+    let add_both_cases: bool8 = case_insensitive && lowered >= 97u8 && lowered <= 122u8;
+    match add_both_cases {
+        true -> {
+            add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_bit, lowered);
+        },
+        false -> {}
+    };
+    transition add_both_cases {
+        true -> add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_bit, lowered ^ 32u8),
+        false -> add_byte_to_nibble_masks(searcher, fingerprint_position, bucket_bit, byte_value)
+    }
+}
+
+machine pack_patterns(
+    searcher: @mutable TeddySearcher,
+    pattern_bytes: @[u8],
+    starts: @[u64],
+    lengths: @[u64],
+    count: u64,
+    pattern_index: u64,
+    write_offset: u64,
+    min_length_so_far: u64
+) -> bool8
+    requires count >= 2u64 && count <= TEDDY_MAX_PATTERNS
+    requires starts.length >= count && lengths.length >= count
+    requires pattern_index <= count
+    requires write_offset <= TEDDY_PATTERN_BYTES_CAP
+    reaches none
+    terminates by count - pattern_index
+{
+    let step_ok: bool8 = match pattern_index == count {
+        true -> {
+            searcher.min_len = min_length_so_far;
+            true
+        },
+        false -> {
+            let source_start: u64 = starts[pattern_index];
+            let pattern_length: u64 = lengths[pattern_index];
+            match {
+                pattern_length == 0u64 -> false,
+                source_start > pattern_bytes.length || pattern_length > pattern_bytes.length - source_start -> false,
+                pattern_length > TEDDY_PATTERN_BYTES_CAP - write_offset -> false,
+                _ -> {
+                    copy_pattern_bytes(pattern_bytes, source_start, @mutable searcher.pattern_bytes, write_offset, pattern_length, 0u64);
+                    searcher.pattern_starts[pattern_index] = write_offset;
+                    searcher.pattern_lengths[pattern_index] = pattern_length;
+
+                    let bucket_index: u64 = pattern_index & 7u64;
+                    let slot_index: u64 = searcher.bucket_counts[bucket_index];
+                    match slot_index < TEDDY_BUCKET_CAP {
+                        true -> {
+                            searcher.bucket_patterns[bucket_index * TEDDY_BUCKET_CAP + slot_index] = pattern_index as u8;
+                            searcher.bucket_counts[bucket_index] = slot_index + 1u64;
+                            true
+                        },
+                        false -> false
+                    }
+                }
+            }
+        }
+    };
+    let step_length: u64 = match pattern_index < count {
+        true -> lengths[pattern_index],
+        false -> 0u64
+    };
+    let next_min_length: u64 = match pattern_index == 0u64 || step_length < min_length_so_far {
+        true -> step_length,
+        false -> min_length_so_far
+    };
+    transition {
+        pattern_index == count -> true,
+        step_ok && step_length <= TEDDY_PATTERN_BYTES_CAP - write_offset ->
+            pack_patterns(searcher, pattern_bytes, starts, lengths, count, pattern_index + 1u64, write_offset + step_length, next_min_length),
+        _ -> false
+    }
+}
+
+machine populate_nibble_masks(
+    searcher: @mutable TeddySearcher,
+    count: u64,
+    pattern_index: u64,
+    case_insensitive: bool8
+)
+    requires count <= TEDDY_MAX_PATTERNS
+    requires pattern_index <= count
+    reaches none
+    terminates by count - pattern_index
+{
+    let step_valid: bool8 = match pattern_index < count {
+        true -> {
+            let bucket_index: u64 = pattern_index & 7u64;
+            let bucket_bit: u8 = 1u8 << (bucket_index as u8);
+            let pattern_start: u64 = searcher.pattern_starts[pattern_index];
+            let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
+            let gap_first: u64 = searcher.gap0;
+            let gap_second: u64 = searcher.gap1;
+            let gap_third: u64 = searcher.gap2;
+            let fingerprint_length: u64 = searcher.fingerprint_len;
+            match pattern_start < TEDDY_PATTERN_BYTES_CAP && pattern_length > 0u64 && pattern_length <= TEDDY_PATTERN_BYTES_CAP - pattern_start
+                    && gap_first < pattern_length {
+                true -> {
+                    let byte_first: u8 = searcher.pattern_bytes[pattern_start + gap_first];
+                    add_folded_byte_to_nibble_masks(searcher, 0u64, bucket_bit, byte_first, case_insensitive);
+                    match fingerprint_length >= 2u64 && gap_second < pattern_length {
+                        true -> {
+                            let byte_second: u8 = searcher.pattern_bytes[pattern_start + gap_second];
+                            add_folded_byte_to_nibble_masks(searcher, 1u64, bucket_bit, byte_second, case_insensitive);
+                        },
+                        false -> {}
+                    };
+                    match fingerprint_length >= 3u64 && gap_third < pattern_length {
+                        true -> {
+                            let byte_third: u8 = searcher.pattern_bytes[pattern_start + gap_third];
+                            add_folded_byte_to_nibble_masks(searcher, 2u64, bucket_bit, byte_third, case_insensitive);
+                        },
+                        false -> {}
+                    };
+                    true
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition pattern_index < count && step_valid {
+        true -> populate_nibble_masks(searcher, count, pattern_index + 1u64, case_insensitive),
+        false -> {}
+    }
+}
+
+public machine prepare_teddy_anchored(
+    pattern_bytes: @[u8],
+    starts: @[u64],
+    lengths: @[u64],
+    count: u64,
+    case_insensitive: bool8,
+    line_anchored: bool8,
+    delimiter: u8
+) -> TeddySearcher
+    reaches none
+{
+    mutable searcher: TeddySearcher;
+    searcher.case_insensitive = case_insensitive;
+    searcher.line_anchored = line_anchored;
+    searcher.delimiter = delimiter;
+    match count < 2u64 || count > TEDDY_MAX_PATTERNS || starts.length < count || lengths.length < count {
+        true -> {},
+        false -> {
+            let packed_ok: bool8 = pack_patterns(@mutable searcher, pattern_bytes, starts, lengths, count, 0u64, 0u64, 0u64);
+            match packed_ok && searcher.min_len >= 1u64 {
+                true -> {
+                    searcher.pattern_count = count;
+                    match {
+                        searcher.min_len >= 3u64 -> {
+                            let min_len: u64 = searcher.min_len;
+                            let first_col: u64 = pick_best_first_column(@searcher, count, min_len, case_insensitive, 0u64, 0u64, MAX_U64_SCORE);
+                            let second_col: u64 = pick_best_second_column(
+                                @searcher,
+                                count,
+                                min_len,
+                                first_col,
+                                case_insensitive,
+                                0u64,
+                                first_col,
+                                MAX_U64_SCORE
+                            );
+                            let third_col: u64 = pick_best_third_column(
+                                @searcher,
+                                count,
+                                min_len,
+                                first_col,
+                                second_col,
+                                case_insensitive,
+                                0u64,
+                                first_col,
+                                MAX_U64_SCORE
+                            );
+                            let pair_score: u64 = column_score_pair(@searcher, count, first_col, second_col, case_insensitive, 0u64, 0u64);
+                            searcher.fingerprint_len = 3u64;
+                            searcher.gap0 = first_col;
+                            searcher.gap1 = second_col;
+                            searcher.gap2 = third_col;
+                            searcher.use_full_3stream = count > 8u64 || pair_score >= FULL_3STREAM_PAIR_THRESHOLD;
+                        },
+                        searcher.min_len == 2u64 -> {
+                            let score0: u64 = column_score_single(@searcher, count, 0u64, case_insensitive, 0u64, 0u64);
+                            let score1: u64 = column_score_single(@searcher, count, 1u64, case_insensitive, 0u64, 0u64);
+                            searcher.fingerprint_len = 2u64;
+                            match score1 < score0 {
+                                true -> {
+                                    searcher.gap0 = 1u64;
+                                    searcher.gap1 = 0u64;
+                                },
+                                false -> {
+                                    searcher.gap0 = 0u64;
+                                    searcher.gap1 = 1u64;
+                                }
+                            };
+                            searcher.gap2 = 0u64;
+                            searcher.use_full_3stream = false;
+                        },
+                        _ -> {
+                            searcher.fingerprint_len = 1u64;
+                            searcher.gap0 = 0u64;
+                            searcher.gap1 = 0u64;
+                            searcher.gap2 = 0u64;
+                            searcher.use_full_3stream = false;
+                        }
+                    };
+                    populate_nibble_masks(@mutable searcher, count, 0u64, case_insensitive);
+                    searcher.nibble_mask = |u8x32|::splat(15u8);
+                    searcher.zero_vec = |u8x32|::splat(0u8);
+                    searcher.delim_vec = |u8x32|::splat(delimiter);
+                    searcher.valid = true;
+                },
+                false -> {}
+            };
+        }
+    };
+    searcher
+}
+
+public machine prepare_teddy(
+    pattern_bytes: @[u8],
+    starts: @[u64],
+    lengths: @[u64],
+    count: u64,
+    case_insensitive: bool8
+) -> TeddySearcher
+    reaches none
+{
+    prepare_teddy_anchored(pattern_bytes, starts, lengths, count, case_insensitive, false, 10u8)
+}
+
+// :Avx2Precondition
+// @Volatile: Must mirror the exact trap precondition in {hardware}/simd/u8x32.omg.
+// On non-x86 targets Sse2 is statically false (paired NEON tbl); on x86-64 AVX2
+// is required for 256-bit vpshufb.
+
+public machine candidate_buckets_at(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    offset: u64
+) -> u8
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires offset < haystack.length && searcher.min_len <= haystack.length - offset
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    reaches none
+{
+    let byte_first: u8 = haystack[offset + searcher.gap0];
+    let mask_first: u8 = searcher.lo_mask[0u64].values[(byte_first & 15u8) as u64] & searcher.hi_mask[0u64].values[(byte_first >> 4u8) as u64];
+    let bucket_mask: u8 = match mask_first == 0u8 || searcher.fingerprint_len == 1u64 {
+        true -> mask_first,
+        false -> {
+            let byte_second: u8 = haystack[offset + searcher.gap1];
+            let mask_second: u8 = mask_first & searcher.lo_mask[1u64].values[(byte_second & 15u8) as u64] & searcher.hi_mask[1u64].values[(byte_second >> 4u8) as u64];
+            match mask_second == 0u8 || searcher.fingerprint_len == 2u64 {
+                true -> mask_second,
+                false -> {
+                    let byte_third: u8 = haystack[offset + searcher.gap2];
+                    mask_second & searcher.lo_mask[2u64].values[(byte_third & 15u8) as u64] & searcher.hi_mask[2u64].values[(byte_third >> 4u8) as u64]
+                }
+            }
+        }
+    };
+    bucket_mask
+}
+
+public machine pattern_matches_at(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    offset: u64,
+    pattern_index: u64
+) -> bool8
+    reaches none
+{
+    let is_match: bool8 = match pattern_index >= searcher.pattern_count || pattern_index >= TEDDY_MAX_PATTERNS {
+        true -> false,
+        false -> {
+            let pattern_start: u64 = searcher.pattern_starts[pattern_index];
+            let pattern_length: u64 = searcher.pattern_lengths[pattern_index];
+            match {
+                offset > haystack.length || pattern_length > haystack.length - offset -> false,
+                pattern_start > TEDDY_PATTERN_BYTES_CAP || pattern_length > TEDDY_PATTERN_BYTES_CAP - pattern_start -> false,
+                searcher.case_insensitive ->
+                    |literal|::matches_at_folded(haystack, @searcher.pattern_bytes[pattern_start..(pattern_start + pattern_length)], offset),
+                _ -> |literal|::matches_at_exact(haystack, @searcher.pattern_bytes[pattern_start..(pattern_start + pattern_length)], offset)
+            }
+        }
+    };
+    is_match
+}
+
+public machine verify_bucket_slots(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    offset: u64,
+    bucket_index: u64,
+    slot_count: u64,
+    slot_index: u64,
+    best_pattern_index: u64
+) -> u64
+    requires bucket_index < 8u64 && slot_count <= TEDDY_BUCKET_CAP && slot_index <= slot_count
+    reaches none
+    terminates by slot_count - slot_index
+{
+    let pattern_index: u64 = match slot_index < slot_count {
+        true -> searcher.bucket_patterns[bucket_index * TEDDY_BUCKET_CAP + slot_index] as u64,
+        false -> best_pattern_index
+    };
+    let matched: bool8 = match slot_index < slot_count && pattern_index < best_pattern_index {
+        true -> pattern_matches_at(haystack, searcher, offset, pattern_index),
+        false -> false
+    };
+    transition {
+        slot_index == slot_count -> best_pattern_index,
+        pattern_index >= best_pattern_index -> best_pattern_index,
+        matched -> pattern_index,
+        _ -> verify_bucket_slots(haystack, searcher, offset, bucket_index, slot_count, slot_index + 1u64, best_pattern_index)
+    }
+}
+
+public machine verify_buckets(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    offset: u64,
+    remaining_buckets: u32,
+    best_pattern_index: u64
+) -> u64
+    reaches none
+    terminates by remaining_buckets
+{
+    let bucket_index: u64 = match remaining_buckets != 0u32 {
+        true -> |integer|::trailing_zeros_u32(remaining_buckets) as u64,
+        false -> 8u64
+    };
+    let next_buckets: u32 = match remaining_buckets != 0u32 {
+        true -> remaining_buckets & (remaining_buckets - 1u32),
+        false -> 0u32
+    };
+    // Patterns in bucket B satisfy pattern_index >= B, so once
+    // bucket_index >= best_pattern_index no later bucket can improve it.
+    let updated_best: u64 = match remaining_buckets != 0u32 && bucket_index < 8u64 && bucket_index < best_pattern_index {
+        true -> {
+            let raw_count: u64 = searcher.bucket_counts[bucket_index];
+            let slot_count: u64 = match raw_count <= TEDDY_BUCKET_CAP {
+                true -> raw_count,
+                false -> TEDDY_BUCKET_CAP
+            };
+            verify_bucket_slots(haystack, searcher, offset, bucket_index, slot_count, 0u64, best_pattern_index)
+        },
+        false -> best_pattern_index
+    };
+    transition {
+        remaining_buckets == 0u32 -> best_pattern_index,
+        bucket_index >= 8u64 || bucket_index >= best_pattern_index -> best_pattern_index,
+        next_buckets < remaining_buckets -> verify_buckets(haystack, searcher, offset, next_buckets, updated_best),
+        _ -> updated_best
+    }
+}
+
+public machine verify_at_offset(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    offset: u64
+) -> TeddyHit
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires offset < haystack.length && searcher.min_len <= haystack.length - offset
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    reaches none
+{
+    let anchor_ok: bool8 = !searcher.line_anchored || offset == 0u64 || haystack[offset - 1u64] == searcher.delimiter;
+    let bucket_mask: u8 = match anchor_ok {
+        true -> candidate_buckets_at(haystack, searcher, offset),
+        false -> 0u8
+    };
+    let hit_result: TeddyHit = match {
+        bucket_mask == 0u8 -> teddy_miss(),
+        searcher.pattern_count <= 8u64 && (bucket_mask & (bucket_mask - 1u8)) == 0u8 -> {
+            let single_pattern: u64 = |integer|::trailing_zeros_u32(bucket_mask as u32) as u64;
+            match single_pattern < searcher.pattern_count && single_pattern < TEDDY_MAX_PATTERNS && pattern_matches_at(
+                    haystack,
+                    searcher,
+                    offset,
+                    single_pattern
+                ) {
+                true -> TeddyHit {
+                        found: true,
+                        offset: offset,
+                        pattern_index: single_pattern,
+                        match_len: searcher.pattern_lengths[single_pattern]
+                    },
+                false -> teddy_miss()
+            }
+        },
+        _ -> {
+            let best_pattern_index: u64 = verify_buckets(haystack, searcher, offset, bucket_mask as u32, TEDDY_MAX_PATTERNS);
+            match best_pattern_index < searcher.pattern_count && best_pattern_index < TEDDY_MAX_PATTERNS {
+                true -> TeddyHit {
+                        found: true,
+                        offset: offset,
+                        pattern_index: best_pattern_index,
+                        match_len: searcher.pattern_lengths[best_pattern_index]
+                    },
+                false -> teddy_miss()
+            }
+        }
+    };
+    hit_result
+}
+
+public machine verify_candidate_mask(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    limit: u64,
+    base: u64,
+    candidate_bits: u64
+) -> TeddyHit
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires limit <= haystack.length
+    reaches none
+    terminates by candidate_bits
+{
+    let lane_index: u64 = match candidate_bits != 0u64 {
+        true -> |integer|::trailing_zeros_u64(candidate_bits) as u64,
+        false -> 0u64
+    };
+    let remaining_bits: u64 = match candidate_bits != 0u64 {
+        true -> candidate_bits & (candidate_bits - 1u64),
+        false -> 0u64
+    };
+    let candidate_offset: u64 = base +% lane_index;
+    let hit: TeddyHit = match candidate_bits != 0u64 && candidate_offset < limit && candidate_offset < haystack.length && searcher.min_len <= haystack.length - candidate_offset {
+        true -> verify_at_offset(haystack, searcher, candidate_offset),
+        false -> teddy_miss()
+    };
+    transition {
+        candidate_bits == 0u64 -> teddy_miss(),
+        !(candidate_offset < limit && candidate_offset < haystack.length && searcher.min_len <= haystack.length - candidate_offset) -> teddy_miss(),
+        hit.found -> hit,
+        remaining_bits < candidate_bits -> verify_candidate_mask(haystack, searcher, limit, base, remaining_bits),
+        _ -> teddy_miss()
+    }
+}
+
+public machine verify_candidate_mask_anchored(
+    haystack: @[u8],
+    searcher: @TeddySearcher,
+    limit: u64,
+    base: u64,
+    candidate_bits: u64
+) -> TeddyHit
+    requires searcher.valid && searcher.min_len >= 1u64
+    requires searcher.gap0 < searcher.min_len && searcher.gap1 < searcher.min_len && searcher.gap2 < searcher.min_len
+    requires limit <= haystack.length
+    reaches none
+    terminates by candidate_bits
+{
+    let lane_index: u64 = match candidate_bits != 0u64 {
+        true -> |integer|::trailing_zeros_u64(candidate_bits) as u64,
+        false -> 0u64
+    };
+    let remaining_bits: u64 = match candidate_bits != 0u64 {
+        true -> candidate_bits & (candidate_bits - 1u64),
+        false -> 0u64
+    };
+    let candidate_offset: u64 = (base +% lane_index) +% 1u64;
+    let hit: TeddyHit = match candidate_bits != 0u64 && candidate_offset < limit && candidate_offset < haystack.length && searcher.min_len <= haystack.length - candidate_offset {
+        true -> verify_at_offset(haystack, searcher, candidate_offset),
+        false -> teddy_miss()
+    };
+    transition {
+        candidate_bits == 0u64 -> teddy_miss(),
+        !(candidate_offset < limit && candidate_offset < haystack.length && searcher.min_len <= haystack.length - candidate_offset) -> teddy_miss(),
+        hit.found -> hit,
+        remaining_bits < candidate_bits -> verify_candidate_mask_anchored(haystack, searcher, limit, base, remaining_bits),
+        _ -> teddy_miss()
+    }
+}

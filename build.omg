@@ -22,9 +22,9 @@
 // fails native link or build admission.
 
 use source/application/application.omg;
-use source/subsystems/execution/parallel_file.omg;
+use source/subsystems/execution/parallel_file/parallel_file.omg;
 use source/subsystems/platform/fast_io.omg;
-use source/subsystems/execution/parallel_directory.omg;
+use source/subsystems/execution/parallel_directory/parallel_directory.omg;
 use source/subsystems/platform/posix_io.omg;
 use source/subsystems/platform/windows_io.omg;
 use source/subsystems/platform/threads.omg;
