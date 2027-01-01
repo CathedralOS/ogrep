@@ -258,6 +258,24 @@ public data WorkerDirBuffers {
     probe: |fast_io|::FastDirBuffer;
 }
 
+// Coalesced per-worker OS page allocation (1 mmap + 1 munmap per worker instead
+// of 5). Demand-paged via allocate_zeroed so unused tail pages of dir_bytes and
+// local.scratch never fault into physical RAM.
+public data DirWorkerBuffers {
+    read_bytes: [u8; 262144]; // WORKER_READ_CAP (256 KiB)
+    out_bytes: [u8; 65536]; // WORKER_OUT_CAP (64 KiB)
+    dir_bytes: [u8; 4194304]; // WORKER_PATH_STORAGE_CAP (4 MiB demand-paged)
+    local: WorkerLocal;
+    dir_io: WorkerDirBuffers;
+}
+
+// Coalesced early-exit `-q` probe buffers (1 mmap + 1 munmap instead of 3).
+public data ProbeQuietBuffers {
+    dir_io: |fast_io|::FastDirBuffer;
+    read_bytes: [u8; 262144]; // WORKER_READ_CAP (256 KiB)
+    local: WorkerLocal;
+}
+
 // Bounded main-thread BFS queue for probe_quiet_early (up to 32 dirs / depth 4 / 24 files).
 public data ProbeQueue {
     count: u64; // Enqueued directories (0..=32).

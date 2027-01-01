@@ -3506,6 +3506,91 @@ public machine search_buffer(
     };
 }
 
+public machine search_mapped_file(
+    content: @[u8],
+    path: @[u8],
+    config: @|types|::SearchConfig,
+    pattern: @[u8],
+    matcher: @mutable |matcher|::CompiledMatcher,
+    writer: @mutable |output|::OutputWriter,
+    output_buffer: @mutable [u8],
+    run_state: @mutable RunState
+) -> bool8
+    terminates?
+    reaches |proc_auth|::StandardOutput
+{
+    let sample_len: u64 = |matcher|::min_u64(content.length, 65536u64);
+    let detected_utf16_bom: bool8 = (config.input_encoding in |types|::InputEncoding::Auto) && sample_len > 0u64 && |encoding|::has_transcodable_bom(@content[0u64..sample_len]);
+    match detected_utf16_bom {
+        true -> {},
+        false -> {
+            mutable state: FileContextState = FileContextState {
+                lines_matched: 0u64,
+                matches_found: 0u64,
+                last_printed_line: 0u64,
+                printed_any: false,
+                matched_any: false
+            };
+            let delimiter: u8 = |matcher|::delimiter_byte(config.null_delimited);
+            let hint_length: u64 = |matcher|::min_u64(matcher.literal_len, 64u64);
+            let needle_copy: [u8; 64] = matcher.literal_bytes;
+            let needle: @[u8] = match (matcher.kind in |matcher|::MatcherKind::PureLiteral) && config.literal_pattern {
+                true -> pattern,
+                false -> @needle_copy[0u64..hint_length]
+            };
+            // :HoistedAvx2
+            match !|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2) {
+                true -> {
+                    match is_binary_buffer_avx2(@content[0u64..sample_len], config) {
+                        true -> {},
+                        false -> {
+                            let delimiter_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(delimiter);
+                            _ = search_chunk_avx2(
+                                content,
+                                path,
+                                config,
+                                pattern,
+                                matcher,
+                                needle,
+                                delimiter,
+                                @delimiter_vec,
+                                writer,
+                                output_buffer,
+                                @mutable state,
+                                true,
+                                1u64
+                            );
+                        }
+                    };
+                },
+                false -> {
+                    match |matcher|::is_binary_buffer(@content[0u64..sample_len], config) {
+                        true -> {},
+                        false -> {
+                            _ = search_chunk_scalar(
+                                content,
+                                path,
+                                config,
+                                pattern,
+                                matcher,
+                                needle,
+                                delimiter,
+                                writer,
+                                output_buffer,
+                                @mutable state,
+                                true,
+                                1u64
+                            );
+                        }
+                    };
+                }
+            };
+            finalize_file_output(path, config, writer, output_buffer, @state, run_state);
+        }
+    };
+    detected_utf16_bom
+}
+
 public machine stream_file(
     handle: @mutable |fast_io|::FastFileHandle,
     path: @[u8],

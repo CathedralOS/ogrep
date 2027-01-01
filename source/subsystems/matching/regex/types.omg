@@ -571,9 +571,11 @@ public data DfaCache {
     entry: u64;
 }
 
-// One bit per suffix atom (bits 0..15). Bit 16 (PREFIX_ALLOWED_AFTER) caches
-// whether the byte immediately before a prefix hit satisfies plan.start.
-public const PREFIX_ALLOWED_AFTER: u32 = 0x0001_0000u32;
+// One bit per suffix atom (bits 0..61, up to 62 atoms; accept <= bit 62).
+// Bit 63 (PREFIX_ALLOWED_AFTER) caches whether the byte immediately before a
+// prefix hit satisfies plan.start.
+public const MAX_SUFFIX_ATOM_BIT: u64 = 0x4000_0000_0000_0000u64;
+public const PREFIX_ALLOWED_AFTER: u64 = 0x8000_0000_0000_0000u64;
 
 public const PREFIX_HIT_NO: u8 = 0u8;
 public const PREFIX_HIT_YES: u8 = 1u8;
@@ -581,26 +583,26 @@ public const PREFIX_HIT_FALLBACK: u8 = 2u8;
 
 public data AnchoredSuffix {
     // Validity, mode, and boundary assertion state.
-    ready: bool8; // True iff prefix + deterministic <= 16-atom suffix compiled cleanly.
+    ready: bool8; // True iff prefix (or SparseAnchors root) + deterministic <= 62-atom suffix compiled cleanly.
     uses_unicode: bool8; // When true, masks[128..255] are zeroed so any inspected non-ASCII byte yields PREFIX_HIT_FALLBACK.
     prefix_has_lf: bool8; // True if the literal prefix contains '\n' (disables pre-line-bounds quick_check_prefix_hit).
     start: Op; // Leading assertion before prefix (AssertWordBoundary/UnicodeWordBoundary/AssertLineStart/AssertTextStart/Jump).
     finish: Op; // Trailing assertion after suffix (Match, word boundary, AssertLineEnd, or AssertTextEnd).
     allowed_at_start: bool8; // Whether start assertion passes at offset 0 (no predecessor byte).
     has_start_assert: bool8; // False when start is Op::Jump (skips loading line[hit - 1]).
-    all_required_match: bool8; // True when finish is Op::Match and every suffix atom is required (enables inline 2-byte fast-reject).
+    all_required_match: bool8; // True when finish is Op::Match and every suffix atom is required (enables inline fast-reject).
 
     // Prefix literal geometry and retry prefilter.
-    prefix_len: u64; // Verified prefix byte length (1..=64 when ready).
-    prefix_step: u64; // Shortest self-overlap shift (1..=prefix_len) for advancing past a failed prefix hit.
+    prefix_len: u64; // Verified prefix byte length (0 for SparseAnchors root, 1..=64 for literal prefix).
+    prefix_step: u64; // Shortest self-overlap shift (1..=prefix_len) for advancing past a failed hit.
     searcher: |ktypes|::LiteralSearcher; // Precomputed searcher for same-line second-hit retries in is_match_line_from_hit.
 
     // Suffix atom bitsets and per-byte transition tables.
-    required: u32; // Bit k set iff suffix atom k has minimum count 1 (not '?' or '*').
-    repeated: u32; // Bit k set iff suffix atom k is unbounded ('+' or '*').
-    accept: u32; // Single sentinel bit (1 << atom_count) reached when all suffix atoms succeed.
-    masks: [u32; 256]; // Per-byte bitset: bit k set iff byte satisfies atom k; bit 16 set iff byte satisfies start before prefix.
-    line_masks: [u32; 256]; // Copy of masks with suffix bits cleared on '\n' (bit 16 kept) so quick_check_prefix_hit never crosses lines.
+    required: u64; // Bit k set iff suffix atom k has minimum count 1 (not '?' or '*').
+    repeated: u64; // Bit k set iff suffix atom k is unbounded ('+' or '*').
+    accept: u64; // Single sentinel bit (1 << atom_count, <= bit 62) reached when all suffix atoms succeed.
+    masks: [u64; 256]; // Per-byte bitset: bit k set iff byte satisfies atom k; bit 63 set iff byte satisfies start before hit.
+    line_masks: [u64; 256]; // Copy of masks with suffix bits cleared on '\n' (bit 63 kept) so quick_check_prefix_hit never crosses lines.
 }
 
 public data RegexScratch {

@@ -34,6 +34,7 @@ use {system}/arguments/arguments.omg as args_svc;
 use {system}/console/console.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/filesystem/mapping.omg as file_map;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/virtual_memory/pages.omg;
 use source/subsystems/matching/regex.omg;
@@ -162,8 +163,7 @@ machine search_one_file(
             mutable fast_handle: |fast_io|::FastFileHandle = blocks? |fast_io|::PlatformFastIo::fast_open_file_read(path);
             match fast_handle.valid {
                 true -> {
-                    // Serial streams do not need a size query or a second open.
-                    let file_size: i64 = match can_stream && config.threads != 1u64 && !config.has_max_matches {
+                    let file_size: i64 = match can_stream {
                         true -> blocks? |fast_io|::PlatformFastIo::fast_get_file_size(fast_handle),
                         false -> 0i64
                     };
@@ -182,7 +182,7 @@ machine search_one_file(
                             );
                             blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
                         },
-                        file_size >= (|pftypes|::CHUNK_MIN_FILE_BYTES as i64) -> {
+                        file_size >= (|pftypes|::CHUNK_MIN_FILE_BYTES as i64) && config.threads != 1u64 && !config.has_max_matches -> {
                             _ = |output|::flush_buffer(@mutable writer.buffer_pos, output_buffer);
                             let literal_length: u64 = |matcher|::min_u64(matcher.literal_len, 64u64);
                             let chunk_outcome: |pftypes|::ChunkOutcome = blocks? |parallel_file|::run_parallel_single_file(
@@ -226,8 +226,9 @@ machine search_one_file(
                                 },
                                 false -> {
                                     _ = blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable fast_handle, 0i64);
-                                    let needs_transcode: bool8 = blocks? |stream|::stream_file(
+                                    let needs_transcode: bool8 = blocks? search_mapped_or_stream_file(
                                         @mutable fast_handle,
+                                        file_size,
                                         path,
                                         read_buffer,
                                         config,
@@ -276,8 +277,9 @@ machine search_one_file(
                             blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
                         },
                         can_stream -> {
-                            let needs_transcode: bool8 = blocks? |stream|::stream_file(
+                            let needs_transcode: bool8 = blocks? search_mapped_or_stream_file(
                                 @mutable fast_handle,
+                                file_size,
                                 path,
                                 read_buffer,
                                 config,
@@ -341,6 +343,42 @@ machine search_one_file(
             };
         }
     };
+
+    machine search_mapped_or_stream_file(
+        handle: @mutable |fast_io|::FastFileHandle,
+        file_size: i64,
+        path: @[u8],
+        read_buffer: @mutable [u8],
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        matcher: @mutable |matcher|::CompiledMatcher,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        run_state: @mutable |stream|::RunState
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery
+    {
+        // Avoid mmap/munmap TLB teardown overhead on tiny files (< 64 KiB) that
+        // fit in a single synchronous read into the pre-allocated read_buffer.
+        let try_map: bool8 = file_size >= 0x0001_0000i64 && handle.valid && handle.raw > 0i64;
+        let needs_transcode: bool8 = match try_map {
+            false -> blocks? |stream|::stream_file(handle, path, read_buffer, config, pattern, matcher, writer, output_buffer, run_state),
+            true ->
+                match blocks? |file_map|::map_read_slice(|fs|::File { handle: handle.raw as u64 }) {
+                    |file_map|::MapReadResult::Ok { mapped } -> {
+                        let mapped_slice: @[u8] = |file_map|::as_read_slice(@mapped);
+                        let transcode: bool8 = |stream|::search_mapped_file(mapped_slice, path, config, pattern, matcher, writer, output_buffer, run_state);
+                        _ = blocks? |file_map|::unmap_read_slice(move mapped);
+                        transcode
+                    },
+                    |file_map|::MapReadResult::Error ->
+                        blocks? |stream|::stream_file(handle, path, read_buffer, config, pattern, matcher, writer, output_buffer, run_state)
+                }
+        };
+        needs_transcode
+    }
 }
 
 // Context and inversion require the whole buffer. A full first read needs a

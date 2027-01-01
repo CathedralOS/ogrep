@@ -320,6 +320,10 @@ public data ChunkShared {
     slice_newlines: [AtomicU64; 64]; // Delimiter count observed inside slice i (added to next_line on flush).
     resume_offsets: [AtomicU64; 64]; // Uncommitted file byte offset when slice i defers (initialized to slice_starts[i]).
 
+    // --- Zero-copy read-only OS file mapping (kept alive until launcher unmaps) ---
+    has_mapped: bool8;
+    mapped_bytes: @[u8];
+
     // --- Per-worker count accumulators (used only when !use_output_buffer) ---
     worker_lines_matched: [AtomicU64; 64];
     worker_matches_found: [AtomicU64; 64];

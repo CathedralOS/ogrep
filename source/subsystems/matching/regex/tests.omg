@@ -330,11 +330,20 @@ machine test_anchored_suffix(
     check_hit(fixture, prefix_loop, "ab1", 0, true);
     check_hit(fixture, prefix_loop, "abbb1", 0, true);
     check_hit(fixture, prefix_loop, "abb!", 0, false);
-    let full: bool8 = plan_for(fixture, "x.{16}$", false, true);
-    check_hit(fixture, full, "x0123456789abcdef", 0, true);
-    check_hit(fixture, full, "x0123456789abcde", 0, false);
-    let too_long: bool8 = plan_for(fixture, "x.{17}$", false, false);
-    check_hit(fixture, too_long, "x0123456789abcdefg", 0, true);
+    let full: bool8 = plan_for(fixture, "x.{62}$", false, true);
+    check_hit(fixture, full, "x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd", 0, true);
+    check_hit(fixture, full, "x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc", 0, false);
+    let too_long: bool8 = plan_for(fixture, "x.{63}$", false, false);
+    check_hit(fixture, too_long, "x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde", 0, true);
+
+    // Zero-prefix SparseAnchors (UUID) compiles into 62-atom AnchoredSuffix for direct quick checks.
+    let uuid_plan: bool8 = plan_for(fixture, "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}", false, true);
+    check(fixture.scratch.anchored.prefix_len == 0 && fixture.scratch.anchored.all_required_match && fixture.scratch.anchored.repeated == 0u64);
+    check(|regex|::can_quick_check_prefix_hit(@fixture.scratch, 10u8));
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "{\"req\":\"875fe1f4-c95a-4fc7-9999\"}\n", 8u64) == |rtypes|::PREFIX_HIT_YES);
+    check(|regex|::quick_check_prefix_hit(@fixture.scratch, "{\"req\":\"875fe1f4-c95a-3fc7-9999\"}\n", 8u64) == |rtypes|::PREFIX_HIT_NO);
+    check_hit(fixture, uuid_plan, "{\"req\":\"875fe1f4-c95a-4fc7-9999\"}", 8, true);
+    check_hit(fixture, uuid_plan, "{\"req\":\"875fe1f4-c95a-3fc7-9999\"}", 8, false);
 
     // Greedy verification alone would reject these valid matches.
     let overlap: bool8 = plan_for(fixture, "pre[a-z]+a", false, false);
