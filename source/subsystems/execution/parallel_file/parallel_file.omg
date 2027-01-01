@@ -26,6 +26,7 @@ use {omega}/language/core/collections/slice.omg as slices;
 use {omega}/language/core/concurrency/wait_wake.omg as core_wait;
 use {omega}/language/core/hardware/x86_64.omg as x86;
 use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/mapping.omg as file_map;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/virtual_memory/pages.omg;
 use {omega}/language/core/hardware/cache_memory.omg as cache_hints;
@@ -101,12 +102,19 @@ data ChunkWorkerBuffers {
     format_bytes: [u8; 65536]; // NUMBERED_FLUSH_BYTES (64 KiB)
 }
 
-machine run_chunk_worker_with_buffers(
+data ChunkOutBuffers {
+    out_bytes: [u8; 2097152]; // CHUNK_OUT_CAP (2 MiB)
+    format_bytes: [u8; 65536]; // NUMBERED_FLUSH_BYTES (64 KiB)
+}
+
+machine run_chunk_worker_with_slices(
     shared: @|pftypes|::ChunkShared,
     worker_id: u64,
     probe_handle: |fast_io|::FastFileHandle,
     drain: bool8,
-    worker_buffers: @mutable ChunkWorkerBuffers
+    read_slice: @mutable [u8],
+    out_slice: @mutable [u8],
+    format_slice: @mutable [u8]
 )
     requires worker_id < shared.worker_count && worker_id < 64u64
     requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
@@ -126,9 +134,6 @@ machine run_chunk_worker_with_buffers(
         resume_offset: 0u64,
         line_number: 0u64
     };
-    let read_slice: @mutable [u8] = @mutable worker_buffers.read_bytes[..];
-    let out_slice: @mutable [u8] = @mutable worker_buffers.out_bytes[..];
-    let format_slice: @mutable [u8] = @mutable worker_buffers.format_bytes[..];
     mutable writer: |output|::OutputWriter = |output|::new_writer(
         out_slice.length,
         shared.use_color,
@@ -137,15 +142,17 @@ machine run_chunk_worker_with_buffers(
         shared.config.null_delimited
     );
     let path_len: u64 = |pftypes|::min_u64(shared.path_len, 4096u64);
-    mutable handle: |fast_io|::FastFileHandle = match worker_id == 0u64 {
-        true -> probe_handle,
-        false -> blocks? |fast_io|::PlatformFastIo::fast_open_file_read(@shared.path_bytes[0u64..path_len])
+    let opened_extra: bool8 = !shared.has_mapped && worker_id != 0u64;
+    mutable handle: |fast_io|::FastFileHandle = match {
+        shared.has_mapped -> |fast_io|::invalid_file_handle(),
+        worker_id == 0u64 -> probe_handle,
+        _ -> blocks? |fast_io|::PlatformFastIo::fast_open_file_read(@shared.path_bytes[0u64..path_len])
     };
-    match handle.valid {
-        false -> {
+    match !shared.has_mapped && !handle.valid {
+        true -> {
             shared.had_error.store(1u64, Publish);
         },
-        true -> {
+        false -> {
             // The first worker ready to read starts the ordered prefix,
             // even while the launcher is still starting other threads.
             let first: u64 = match {
@@ -257,7 +264,7 @@ machine run_chunk_worker_with_buffers(
                     };
                 }
             };
-            match worker_id != 0u64 {
+            match opened_extra {
                 true -> {
                     blocks? |fast_io|::PlatformFastIo::fast_close_file(handle);
                 },
@@ -329,26 +336,20 @@ machine run_chunk_worker_with_buffers(
                 };
                 writer.buffer_pos = 0u64;
                 match drain {
-                    true -> flush_staged(shared, index, base_line, read_buf, writer, out_buf, true),
+                    true -> flush_staged(shared, index, base_line, format_buf, writer, out_buf, true),
                     false -> {}
                 };
                 match start < end_offset {
                     false -> {},
-                    true -> {
-                        match start <= 0x7FFF_FFFF_FFFF_FFFFu64 && blocks? |fast_io|::PlatformFastIo::fast_seek_file(handle, start as i64) {
-                            false -> {
-                                shared.had_error.store(1u64, Publish);
-                            },
+                    true ->
+                        match shared.has_mapped {
                             true -> {
                                 state.chunk_start = start;
-                                blocks? stream_slice_loop(
-                                    handle,
+                                scan_mapped_slice(
                                     shared,
-                                    read_buf,
                                     format_buf,
-                                    end_offset - start,
-                                    0u64,
-                                    0u64,
+                                    start,
+                                    end_offset,
                                     delim,
                                     delimiter_vec,
                                     dfa_ok,
@@ -359,9 +360,35 @@ machine run_chunk_worker_with_buffers(
                                     out_buf,
                                     state
                                 );
-                            }
-                        };
-                    }
+                            },
+                            false ->
+                                match start <= 0x7FFF_FFFF_FFFF_FFFFu64 && blocks? |fast_io|::PlatformFastIo::fast_seek_file(handle, start as i64) {
+                                    false -> {
+                                        shared.had_error.store(1u64, Publish);
+                                    },
+                                    true -> {
+                                        state.chunk_start = start;
+                                        blocks? stream_slice_loop(
+                                            handle,
+                                            shared,
+                                            read_buf,
+                                            format_buf,
+                                            end_offset - start,
+                                            0u64,
+                                            0u64,
+                                            delim,
+                                            delimiter_vec,
+                                            dfa_ok,
+                                            scratch,
+                                            motif_plan,
+                                            motif_candidates,
+                                            writer,
+                                            out_buf,
+                                            state
+                                        );
+                                    }
+                                }
+                        }
                 };
                 match {
                     !shared.use_output_buffer -> {},
@@ -373,7 +400,7 @@ machine run_chunk_worker_with_buffers(
                             false -> {}
                         };
                         match !drain {
-                            true -> advance_output(shared, index + 1u64, state.line_number, read_buf, writer, out_buf),
+                            true -> advance_output(shared, index + 1u64, state.line_number, format_buf, writer, out_buf),
                             false -> {}
                         };
                     },
@@ -402,8 +429,8 @@ machine run_chunk_worker_with_buffers(
                             true -> {
                                 |pftypes|::release_regions(shared, state.regions);
                                 let first_line: u64 = shared.next_line.load(Receive);
-                                flush_staged(shared, index, first_line, read_buf, writer, out_buf, false);
-                                advance_output(shared, index + 1u64, first_line +| state.line_number, read_buf, writer, out_buf);
+                                flush_staged(shared, index, first_line, format_buf, writer, out_buf, false);
+                                advance_output(shared, index + 1u64, first_line +| state.line_number, format_buf, writer, out_buf);
                             },
                             false -> {}
                         };
@@ -551,6 +578,89 @@ machine run_chunk_worker_with_buffers(
                 };
             }
         };
+    }
+
+    machine scan_mapped_slice(
+        shared: @|pftypes|::ChunkShared,
+        format_buf: @mutable [u8],
+        pos: u64,
+        end_offset: u64,
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        dfa_ok: bool8,
+        scratch: @mutable |rtypes|::RegexScratch,
+        motif_plan: @|motif|::MotifFilterPlan,
+        motif_candidates: @mutable [|motif|::CandidateSpan],
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pftypes|::ChunkFileState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        terminates?
+        reaches |proc_auth|::StandardOutput
+    {
+        let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+        mutable should_continue: bool8 = false;
+        mutable next_pos: u64 = end_offset;
+        let mapped_len: u64 = shared.mapped_bytes.length;
+        match stop || state.deferred || pos >= end_offset || end_offset > mapped_len {
+            true -> {},
+            false -> {
+                let remaining: u64 = end_offset - pos;
+                let single_shot: bool8 = (!shared.use_output_buffer && !shared.config.quiet && !(shared.config.output_mode in |types|::OutputMode::ListMatchingFiles))
+                    || remaining <= 0x0008_0000u64;
+                let cut: u64 = match single_shot {
+                    true -> end_offset,
+                    false -> {
+                        let probe_at: u64 = pos +| 0x0008_0000u64;
+                        match |literal|::find_byte_avx2(@shared.mapped_bytes[0u64..end_offset], delim, probe_at) {
+                            |types|::FindOffsetResult::Found { offset } -> offset +| 1u64,
+                            |types|::FindOffsetResult::NotFound -> end_offset
+                        }
+                    }
+                };
+                match cut > pos && cut <= end_offset {
+                    true -> {
+                        process_chunk(
+                            shared,
+                            @shared.mapped_bytes[pos..cut],
+                            format_buf,
+                            delim,
+                            delimiter_vec,
+                            dfa_ok,
+                            scratch,
+                            motif_plan,
+                            motif_candidates,
+                            writer,
+                            out_buf,
+                            state
+                        );
+                        next_pos = cut;
+                        should_continue = cut < end_offset && !state.deferred;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue {
+            true ->
+                scan_mapped_slice(
+                    shared,
+                    format_buf,
+                    next_pos,
+                    end_offset,
+                    delim,
+                    delimiter_vec,
+                    dfa_ok,
+                    scratch,
+                    motif_plan,
+                    motif_candidates,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> {}
+        }
     }
 
     machine stream_slice_loop(
@@ -1018,6 +1128,55 @@ machine run_chunk_worker_with_buffers(
     }
 }
 
+machine run_chunk_worker_with_buffers(
+    shared: @|pftypes|::ChunkShared,
+    worker_id: u64,
+    probe_handle: |fast_io|::FastFileHandle,
+    drain: bool8,
+    worker_buffers: @mutable ChunkWorkerBuffers
+)
+    requires worker_id < shared.worker_count && worker_id < 64u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    blocks? run_chunk_worker_with_slices(
+        shared,
+        worker_id,
+        probe_handle,
+        drain,
+        @mutable worker_buffers.read_bytes[..],
+        @mutable worker_buffers.out_bytes[..],
+        @mutable worker_buffers.format_bytes[..]
+    );
+}
+
+machine run_chunk_worker_with_out_buffers(
+    shared: @|pftypes|::ChunkShared,
+    worker_id: u64,
+    probe_handle: |fast_io|::FastFileHandle,
+    drain: bool8,
+    out_buffers: @mutable ChunkOutBuffers
+)
+    requires worker_id < shared.worker_count && worker_id < 64u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    blocks?
+    terminates?
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+{
+    mutable dummy_read: [u8; 64];
+    blocks? run_chunk_worker_with_slices(
+        shared,
+        worker_id,
+        probe_handle,
+        drain,
+        @mutable dummy_read[..],
+        @mutable out_buffers.out_bytes[..],
+        @mutable out_buffers.format_bytes[..]
+    );
+}
+
 machine run_chunk_worker(
     shared: @|pftypes|::ChunkShared,
     worker_id: u64,
@@ -1031,26 +1190,61 @@ machine run_chunk_worker(
 {
     match worker_id >= shared.worker_count || worker_id >= 64u64 {
         true -> {},
-        false -> {
-            match |pages|::allocate_zeroed::<ChunkWorkerBuffers>(1u64) {
-                |pages|::ZeroedAllocation::<ChunkWorkerBuffers>::Failed -> {
-                    shared.had_error.store(1u64, Publish);
+        false ->
+            match {
+                shared.has_mapped && !shared.use_output_buffer -> {
+                    mutable dummy_read: [u8; 64];
+                    mutable dummy_out: [u8; 64];
+                    mutable dummy_fmt: [u8; 64];
+                    blocks? run_chunk_worker_with_slices(
+                        shared,
+                        worker_id,
+                        probe_handle,
+                        drain,
+                        @mutable dummy_read[..],
+                        @mutable dummy_out[..],
+                        @mutable dummy_fmt[..]
+                    );
                 },
-                |pages|::ZeroedAllocation::<ChunkWorkerBuffers>::Ready { storage as combined_page } -> {
-                    mutable combined_buf: |pages|::PageBuffer<ChunkWorkerBuffers> = move combined_page;
-                    let combined_slice: @mutable [ChunkWorkerBuffers] = |pages|::as_mut_slice::<ChunkWorkerBuffers>(@mutable combined_buf);
-                    match combined_slice.length > 0u64 {
-                        false -> {
+                shared.has_mapped ->
+                    match |pages|::allocate_zeroed::<ChunkOutBuffers>(1u64) {
+                        |pages|::ZeroedAllocation::<ChunkOutBuffers>::Failed -> {
                             shared.had_error.store(1u64, Publish);
                         },
-                        true -> {
-                            blocks? run_chunk_worker_with_buffers(shared, worker_id, probe_handle, drain, @mutable combined_slice[0u64]);
+                        |pages|::ZeroedAllocation::<ChunkOutBuffers>::Ready { storage as out_page } -> {
+                            mutable out_buf_page: |pages|::PageBuffer<ChunkOutBuffers> = move out_page;
+                            let out_slice: @mutable [ChunkOutBuffers] = |pages|::as_mut_slice::<ChunkOutBuffers>(@mutable out_buf_page);
+                            match out_slice.length > 0u64 {
+                                false -> {
+                                    shared.had_error.store(1u64, Publish);
+                                },
+                                true -> {
+                                    blocks? run_chunk_worker_with_out_buffers(shared, worker_id, probe_handle, drain, @mutable out_slice[0u64]);
+                                }
+                            };
+                            |pages|::release_plain::<ChunkOutBuffers>(move out_buf_page);
                         }
-                    };
-                    |pages|::release_plain::<ChunkWorkerBuffers>(move combined_buf);
-                }
-            };
-        }
+                    },
+                _ ->
+                    match |pages|::allocate_zeroed::<ChunkWorkerBuffers>(1u64) {
+                        |pages|::ZeroedAllocation::<ChunkWorkerBuffers>::Failed -> {
+                            shared.had_error.store(1u64, Publish);
+                        },
+                        |pages|::ZeroedAllocation::<ChunkWorkerBuffers>::Ready { storage as combined_page } -> {
+                            mutable combined_buf: |pages|::PageBuffer<ChunkWorkerBuffers> = move combined_page;
+                            let combined_slice: @mutable [ChunkWorkerBuffers] = |pages|::as_mut_slice::<ChunkWorkerBuffers>(@mutable combined_buf);
+                            match combined_slice.length > 0u64 {
+                                false -> {
+                                    shared.had_error.store(1u64, Publish);
+                                },
+                                true -> {
+                                    blocks? run_chunk_worker_with_buffers(shared, worker_id, probe_handle, drain, @mutable combined_slice[0u64]);
+                                }
+                            };
+                            |pages|::release_plain::<ChunkWorkerBuffers>(move combined_buf);
+                        }
+                    }
+            }
     };
 }
 
@@ -1095,201 +1289,126 @@ public machine run_parallel_single_file(
                                 true -> |pftypes|::ChunkOutcome { handled: false, had_match: false, had_error: false },
                                 false -> {
                                     mutable probe_handle: |fast_io|::FastFileHandle = file_handle;
-                                    mutable probe_buf: [u8; 65536];
-                                    let inspect: bool8 = !config.binary_as_text && !config.binary_detect && !config.null_delimited;
-                                    let check_bom: bool8 = config.input_encoding in |types|::InputEncoding::Auto;
-                                    let sample: u64 = match inspect || check_bom {
-                                        false -> 0u64,
+                                    match probe_handle.raw > 0i64 {
                                         true ->
-                                            match blocks? |fast_io|::PlatformFastIo::fast_read_chunk_nt(@mutable probe_handle, @mutable probe_buf[..]) {
-                                                |fs|::IoResult::Ok { count } -> |pftypes|::min_u64(count, 65536u64),
-                                                _ -> 0u64
-                                            }
-                                    };
-                                    let detected_bom: bool8 = check_bom && sample > 0u64 && |encoding|::has_transcodable_bom(@probe_buf[0u64..sample]);
-                                    let check: u64 = |pftypes|::min_u64(sample, |pftypes|::CHUNK_BINARY_CHECK_BYTES);
-                                    let is_binary_file: bool8 = inspect && !detected_bom && check > 0u64 && |literal|::contains_nul_byte_avx2(@probe_buf[0u64..check]);
-                                    match {
-                                        detected_bom -> {
-                                            let rewound: bool8 = blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable probe_handle, 0i64);
-                                            |pftypes|::ChunkOutcome { handled: !rewound, had_match: false, had_error: !rewound }
-                                        },
-                                        is_binary_file -> {
-                                            |pftypes|::ChunkOutcome { handled: true, had_match: false, had_error: false }
-                                        },
-                                        _ -> {
-                                            let by_size: u64 = file_size / |pftypes|::CHUNK_SLICE_TARGET;
-                                            let by_workers: u64 = match file_size < 0x1000_0000u64 {
-                                                true -> workers *| 2u64,
-                                                false -> workers *| 4u64
-                                            };
-                                            let target_raw: u64 = match by_size > by_workers {
-                                                true -> by_size,
-                                                false -> by_workers
-                                            };
-                                            let target: u64 = |pftypes|::min_u64(target_raw, |pftypes|::CHUNK_MAX_WORKERS);
-                                            let slice_count: u64 = match target > workers {
-                                                true -> target,
-                                                false -> workers
-                                            };
-                                            // Sample the literal or regex hint to size the shared
-                                            // output pool. This affects only buffering, never matching.
-                                            let sparse: bool8 = is_line_output && sample > 0u64 && match {
-                                                is_teddy -> !(|teddy|::find_teddy_avx2(@probe_buf[0u64..sample], 0u64, teddy_searcher).found),
-                                                config.literal_pattern && matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL ->
-                                                    match |literal|::find_literal_precomputed_avx2(@probe_buf[0u64..sample], pattern, 0u64, @literal_searcher) {
-                                                        |types|::FindOffsetResult::NotFound -> true,
-                                                        _ -> false
-                                                    },
-                                                _ ->
-                                                    literal_bytes.length > 0u64 && match |literal|::find_literal_precomputed_avx2(
-                                                            @probe_buf[0u64..sample],
-                                                            literal_bytes,
-                                                            0u64,
-                                                            @literal_searcher
-                                                        ) {
-                                                        |types|::FindOffsetResult::NotFound -> true,
-                                                        _ -> false
-                                                    }
-                                            };
-                                            // Size the pool for concurrent output, independent
-                                            // of the total number of slices in the file.
-                                            // Atomic output blocks are initialized upfront, so
-                                            // keep large-file regions at 256 KiB (16 MiB total)
-                                            // to avoid serial page-fault stalls while still
-                                            // buffering 20+ concurrent slices without deferring.
-                                            let region_bytes: u64 = match {
-                                                !is_line_output -> |pftypes|::OUTPUT_BLOCK_BYTES,
-                                                sparse ->
-                                                    match file_size >= |pftypes|::CHUNK_LARGE_FILE_BYTES {
-                                                        true -> 0x8000u64,
-                                                        false -> |pftypes|::OUTPUT_BLOCK_BYTES
-                                                    },
-                                                file_size < 0x0200_0000u64 -> 0x4000u64,
-                                                config.output_mode in |types|::OutputMode::OnlyMatches && !show_line_number ->
-                                                    match file_size >= |pftypes|::CHUNK_LARGE_FILE_BYTES {
-                                                        true -> |pftypes|::BUFFERED_REGION_BYTES,
-                                                        false -> 0x8000u64
-                                                    },
-                                                file_size >= |pftypes|::CHUNK_LARGE_FILE_BYTES -> 0x0004_0000u64,
-                                                _ -> |pftypes|::BUFFERED_REGION_BYTES
-                                            };
-                                            let output_blocks: u64 = match is_line_output {
-                                                true -> 64u64 *| (region_bytes / |pftypes|::OUTPUT_BLOCK_BYTES),
-                                                false -> 1u64
-                                            };
-                                            match |pftypes|::allocate_output_blocks(output_blocks) {
-                                                |pages|::ZeroedAllocation::<|pftypes|::OutputBlock>::Failed -> {
-                                                    let rewound: bool8 = blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable probe_handle, 0i64);
-                                                    |pftypes|::ChunkOutcome { handled: !rewound, had_match: false, had_error: !rewound }
-                                                },
-                                                |pages|::ZeroedAllocation::<|pftypes|::OutputBlock>::Ready { storage } -> {
-                                                    mutable shared: |pftypes|::ChunkShared;
-                                                    shared.output_blocks = |pages|::as_slice::<|pftypes|::OutputBlock>(@storage);
-                                                    shared.next_flush.store(0u64, NoOrdering);
-                                                    shared.next_line.store(1u64, NoOrdering);
-                                                    shared.occupied.store(0u64, NoOrdering);
-                                                    shared.region_bytes = region_bytes;
-                                                    shared.next_worker_id.store(1u64, NoOrdering);
-                                                    shared.had_match.store(0u64, NoOrdering);
-                                                    shared.had_error.store(0u64, NoOrdering);
-                                                    shared.stop_early.store(0u64, NoOrdering);
-                                                    shared.worker_count = workers;
-                                                    shared.next_slice.store(0u64, NoOrdering);
-                                                    shared.use_output_buffer = is_line_output;
-                                                    shared.plain_lines = is_line_output && (config.output_mode in |types|::OutputMode::Lines)
-                                                        && !show_line_number && !show_filename && !use_color && !config.null_delimited;
-                                                    shared.slice_count = slice_count;
-                                                    shared.show_filename = show_filename;
-                                                    shared.show_line_number = is_line_output && show_line_number;
-                                                    shared.use_color = use_color;
-                                                    shared.config = $config;
-                                                    shared.matcher_kind = matcher_kind;
-                                                    shared.case_insensitive = case_insensitive;
-                                                    shared.literal_searcher = literal_searcher;
-                                                    match is_teddy {
-                                                        true -> {
-                                                            shared.teddy_searcher = $teddy_searcher;
-                                                        },
-                                                        false -> {}
-                                                    };
-                                                    match config.literal_pattern && matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL {
-                                                        true -> {
-                                                            _ = |slices|::copy_bytes_range(
+                                            match blocks? |file_map|::map_read_slice(|fs|::File { handle: probe_handle.raw as u64 }) {
+                                                |file_map|::MapReadResult::Ok { mapped } -> {
+                                                    let mapped_slice: @[u8] = |file_map|::as_read_slice(@mapped);
+                                                    let mapped_ok: bool8 = mapped_slice.length == file_size;
+                                                    mutable dummy_probe: [u8; 1];
+                                                    let mapped_outcome: |pftypes|::ChunkOutcome = match mapped_ok {
+                                                        true ->
+                                                            blocks? run_parallel_body(
+                                                                path,
+                                                                file_size,
+                                                                config,
                                                                 pattern,
-                                                                @mutable shared.literal_bytes[..],
-                                                                0u64,
-                                                                0u64,
-                                                                pattern.length
-                                                            );
-                                                            shared.literal_len = pattern.length;
-                                                        },
-                                                        false -> {
-                                                            _ = |slices|::copy_bytes_range(
+                                                                matcher_kind,
+                                                                case_insensitive,
+                                                                literal_searcher,
+                                                                teddy_searcher,
                                                                 literal_bytes,
-                                                                @mutable shared.literal_bytes[..],
-                                                                0u64,
-                                                                0u64,
-                                                                literal_bytes.length
-                                                            );
-                                                            shared.literal_len = literal_bytes.length;
+                                                                program,
+                                                                show_filename,
+                                                                show_line_number,
+                                                                use_color,
+                                                                writer,
+                                                                out_buf,
+                                                                @mutable probe_handle,
+                                                                mapped_slice,
+                                                                true,
+                                                                @mutable dummy_probe[..],
+                                                                is_teddy,
+                                                                is_line_output,
+                                                                workers
+                                                            ),
+                                                        false -> {
+                                                            mutable fallback_probe: [u8; 65536];
+                                                            blocks? run_parallel_body(
+                                                                path,
+                                                                file_size,
+                                                                config,
+                                                                pattern,
+                                                                matcher_kind,
+                                                                case_insensitive,
+                                                                literal_searcher,
+                                                                teddy_searcher,
+                                                                literal_bytes,
+                                                                program,
+                                                                show_filename,
+                                                                show_line_number,
+                                                                use_color,
+                                                                writer,
+                                                                out_buf,
+                                                                @mutable probe_handle,
+                                                                @dummy_probe[0u64..0u64],
+                                                                false,
+                                                                @mutable fallback_probe[..],
+                                                                is_teddy,
+                                                                is_line_output,
+                                                                workers
+                                                            )
                                                         }
                                                     };
-                                                    |pftypes|::copy_regex_program(@mutable shared.program, program);
-                                                    _ = |slices|::copy_bytes_range(path, @mutable shared.path_bytes[..], 0u64, 0u64, path.length);
-                                                    shared.path_len = path.length;
-
-                                                    let delim: u8 = |pftypes|::delimiter_byte(config.null_delimited);
-                                                    let use_guided: bool8 = !is_line_output || sparse;
-                                                    blocks? align_slices(
-                                                        @mutable probe_handle,
-                                                        @mutable shared,
-                                                        @mutable probe_buf[..],
-                                                        slice_count,
+                                                    _ = blocks? |file_map|::unmap_read_slice(move mapped);
+                                                    mapped_outcome
+                                                },
+                                                |file_map|::MapReadResult::Error -> {
+                                                    mutable probe_buf: [u8; 65536];
+                                                    mutable empty_map: [u8; 1];
+                                                    blocks? run_parallel_body(
+                                                        path,
                                                         file_size,
-                                                        delim,
-                                                        use_guided,
-                                                        0u64,
-                                                        0u64
-                                                    );
-
-                                                    let shared_ro: @|pftypes|::ChunkShared = @shared;
-                                                    mutable handles: [u64; 64];
-                                                    let spawned: u64 = spawn_workers(shared_ro, @mutable handles[..], 0u64, workers - 1u64);
-                                                    // No launch gate. Even a partial pool consumes the entire queue.
-                                                    blocks? run_chunk_worker(shared_ro, 0u64, probe_handle, false);
-                                                    blocks? join_workers(@handles[..], 0u64, spawned);
-                                                    match is_line_output && shared_ro.next_flush.load(Receive) < slice_count && shared_ro.had_error
-                                                            .load(Receive) == 0u64 {
-                                                        true -> blocks? run_chunk_worker(shared_ro, 0u64, probe_handle, true),
-                                                        false -> {}
-                                                    };
-
-                                                    let matched: bool8 = shared_ro.had_match.load(Receive) != 0u64;
-                                                    let errored: bool8 = shared_ro.had_error.load(Receive) != 0u64;
-                                                    match !config.quiet && matched {
-                                                        true -> {
-                                                            match config.output_mode {
-                                                                |types|::OutputMode::CountLines -> {
-                                                                    let total: u64 = sum_array(shared_ro, 0u64, spawned +| 1u64, true, 0u64);
-                                                                    _ = |output|::format_count_line(writer, out_buf, path, total);
-                                                                },
-                                                                |types|::OutputMode::CountMatches -> {
-                                                                    let total: u64 = sum_array(shared_ro, 0u64, spawned +| 1u64, false, 0u64);
-                                                                    _ = |output|::format_count_line(writer, out_buf, path, total);
-                                                                },
-                                                                |types|::OutputMode::ListMatchingFiles -> {
-                                                                    _ = |output|::format_filename_line(writer, out_buf, path);
-                                                                },
-                                                                _ -> {}
-                                                            };
-                                                        },
-                                                        false -> {}
-                                                    };
-                                                    |pages|::release_plain::<|pftypes|::OutputBlock>(move storage);
-                                                    |pftypes|::ChunkOutcome { handled: true, had_match: matched, had_error: errored }
+                                                        config,
+                                                        pattern,
+                                                        matcher_kind,
+                                                        case_insensitive,
+                                                        literal_searcher,
+                                                        teddy_searcher,
+                                                        literal_bytes,
+                                                        program,
+                                                        show_filename,
+                                                        show_line_number,
+                                                        use_color,
+                                                        writer,
+                                                        out_buf,
+                                                        @mutable probe_handle,
+                                                        @empty_map[0u64..0u64],
+                                                        false,
+                                                        @mutable probe_buf[..],
+                                                        is_teddy,
+                                                        is_line_output,
+                                                        workers
+                                                    )
                                                 }
-                                            }
+                                            },
+                                        false -> {
+                                            mutable probe_buf: [u8; 65536];
+                                            mutable empty_map: [u8; 1];
+                                            blocks? run_parallel_body(
+                                                path,
+                                                file_size,
+                                                config,
+                                                pattern,
+                                                matcher_kind,
+                                                case_insensitive,
+                                                literal_searcher,
+                                                teddy_searcher,
+                                                literal_bytes,
+                                                program,
+                                                show_filename,
+                                                show_line_number,
+                                                use_color,
+                                                writer,
+                                                out_buf,
+                                                @mutable probe_handle,
+                                                @empty_map[0u64..0u64],
+                                                false,
+                                                @mutable probe_buf[..],
+                                                is_teddy,
+                                                is_line_output,
+                                                workers
+                                            )
                                         }
                                     }
                                 }
@@ -1301,6 +1420,259 @@ public machine run_parallel_single_file(
         }
     };
     outcome
+
+    machine run_parallel_body(
+        path: @[u8],
+        file_size: u64,
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        matcher_kind: u64,
+        case_insensitive: bool8,
+        literal_searcher: |ktypes|::LiteralSearcher,
+        teddy_searcher: @|ttypes|::TeddySearcher,
+        literal_bytes: @[u8],
+        program: @|rtypes|::RegexProgram,
+        show_filename: bool8,
+        show_line_number: bool8,
+        use_color: bool8,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        probe_handle: @mutable |fast_io|::FastFileHandle,
+        mapped_slice: @[u8],
+        has_mapped: bool8,
+        probe_buf: @mutable [u8],
+        is_teddy: bool8,
+        is_line_output: bool8,
+        workers: u64
+    ) -> |pftypes|::ChunkOutcome
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires path.length <= 4096u64 && pattern.length <= 256u64 && literal_bytes.length <= 64u64
+        requires workers >= 2u64
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation
+    {
+        let inspect: bool8 = !config.binary_as_text && !config.binary_detect && !config.null_delimited;
+        let check_bom: bool8 = config.input_encoding in |types|::InputEncoding::Auto;
+        let sample: u64 = match {
+            has_mapped -> |pftypes|::min_u64(mapped_slice.length, 65536u64),
+            inspect || check_bom ->
+                match blocks? |fast_io|::PlatformFastIo::fast_read_chunk_nt(probe_handle, probe_buf) {
+                    |fs|::IoResult::Ok { count } -> |pftypes|::min_u64(count, probe_buf.length),
+                    _ -> 0u64
+                },
+            _ -> 0u64
+        };
+        let detected_bom: bool8 = check_bom && sample > 0u64 && match has_mapped {
+            true -> |encoding|::has_transcodable_bom(@mapped_slice[0u64..sample]),
+            false -> |encoding|::has_transcodable_bom(@probe_buf[0u64..sample])
+        };
+        let check: u64 = |pftypes|::min_u64(sample, |pftypes|::CHUNK_BINARY_CHECK_BYTES);
+        let is_binary_file: bool8 = inspect && !detected_bom && check > 0u64 && match has_mapped {
+            true -> |literal|::contains_nul_byte_avx2(@mapped_slice[0u64..check]),
+            false -> |literal|::contains_nul_byte_avx2(@probe_buf[0u64..check])
+        };
+        let body_outcome: |pftypes|::ChunkOutcome = match {
+            detected_bom -> {
+                let rewound: bool8 = match has_mapped {
+                    true -> true,
+                    false -> blocks? |fast_io|::PlatformFastIo::fast_seek_file(probe_handle, 0i64)
+                };
+                |pftypes|::ChunkOutcome { handled: !rewound, had_match: false, had_error: !rewound }
+            },
+            is_binary_file -> |pftypes|::ChunkOutcome { handled: true, had_match: false, had_error: false },
+            _ -> {
+                let by_size: u64 = file_size / |pftypes|::CHUNK_SLICE_TARGET;
+                let by_workers: u64 = match file_size < 0x1000_0000u64 {
+                    true -> workers *| 2u64,
+                    false -> workers *| 4u64
+                };
+                let target_raw: u64 = match by_size > by_workers {
+                    true -> by_size,
+                    false -> by_workers
+                };
+                let target: u64 = |pftypes|::min_u64(target_raw, |pftypes|::CHUNK_MAX_WORKERS);
+                let slice_count: u64 = match target > workers {
+                    true -> target,
+                    false -> workers
+                };
+                // Sample the literal or regex hint to size the shared
+                // output pool. This affects only buffering, never matching.
+                let sparse: bool8 = is_line_output && sample > 0u64 && match has_mapped {
+                    true ->
+                        sample_is_sparse(
+                            @mapped_slice[0u64..sample],
+                            is_teddy,
+                            config.literal_pattern && matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL,
+                            pattern,
+                            literal_bytes,
+                            @literal_searcher,
+                            teddy_searcher
+                        ),
+                    false ->
+                        sample_is_sparse(
+                            @probe_buf[0u64..sample],
+                            is_teddy,
+                            config.literal_pattern && matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL,
+                            pattern,
+                            literal_bytes,
+                            @literal_searcher,
+                            teddy_searcher
+                        )
+                };
+                // Size the pool for concurrent output, independent
+                // of the total number of slices in the file.
+                // Atomic output blocks are initialized upfront, so
+                // keep large-file regions at 256 KiB (16 MiB total)
+                // to avoid serial page-fault stalls while still
+                // buffering 20+ concurrent slices without deferring.
+                let region_bytes: u64 = match {
+                    !is_line_output -> |pftypes|::OUTPUT_BLOCK_BYTES,
+                    sparse ->
+                        match file_size >= |pftypes|::CHUNK_LARGE_FILE_BYTES {
+                            true -> 0x8000u64,
+                            false -> |pftypes|::OUTPUT_BLOCK_BYTES
+                        },
+                    file_size < 0x0200_0000u64 -> 0x4000u64,
+                    config.output_mode in |types|::OutputMode::OnlyMatches && !show_line_number ->
+                        match file_size >= |pftypes|::CHUNK_LARGE_FILE_BYTES {
+                            true -> |pftypes|::BUFFERED_REGION_BYTES,
+                            false -> 0x8000u64
+                        },
+                    file_size >= |pftypes|::CHUNK_LARGE_FILE_BYTES -> 0x0004_0000u64,
+                    _ -> |pftypes|::BUFFERED_REGION_BYTES
+                };
+                let output_blocks: u64 = match is_line_output {
+                    true -> 64u64 *| (region_bytes / |pftypes|::OUTPUT_BLOCK_BYTES),
+                    false -> 1u64
+                };
+                match |pftypes|::allocate_output_blocks(output_blocks) {
+                    |pages|::ZeroedAllocation::<|pftypes|::OutputBlock>::Failed -> {
+                        let rewound: bool8 = match has_mapped {
+                            true -> true,
+                            false -> blocks? |fast_io|::PlatformFastIo::fast_seek_file(probe_handle, 0i64)
+                        };
+                        |pftypes|::ChunkOutcome { handled: !rewound, had_match: false, had_error: !rewound }
+                    },
+                    |pages|::ZeroedAllocation::<|pftypes|::OutputBlock>::Ready { storage } -> {
+                        mutable shared: |pftypes|::ChunkShared;
+                        shared.output_blocks = |pages|::as_slice::<|pftypes|::OutputBlock>(@storage);
+                        shared.has_mapped = has_mapped;
+                        shared.mapped_bytes = mapped_slice;
+                        shared.next_flush.store(0u64, NoOrdering);
+                        shared.next_line.store(1u64, NoOrdering);
+                        shared.occupied.store(0u64, NoOrdering);
+                        shared.region_bytes = region_bytes;
+                        shared.next_worker_id.store(1u64, NoOrdering);
+                        shared.had_match.store(0u64, NoOrdering);
+                        shared.had_error.store(0u64, NoOrdering);
+                        shared.stop_early.store(0u64, NoOrdering);
+                        shared.worker_count = workers;
+                        shared.next_slice.store(0u64, NoOrdering);
+                        shared.use_output_buffer = is_line_output;
+                        shared.plain_lines = is_line_output && (config.output_mode in |types|::OutputMode::Lines) && !show_line_number && !show_filename
+                            && !use_color && !config.null_delimited;
+                        shared.slice_count = slice_count;
+                        shared.show_filename = show_filename;
+                        shared.show_line_number = is_line_output && show_line_number;
+                        shared.use_color = use_color;
+                        shared.config = $config;
+                        shared.matcher_kind = matcher_kind;
+                        shared.case_insensitive = case_insensitive;
+                        shared.literal_searcher = literal_searcher;
+                        match is_teddy {
+                            true -> {
+                                shared.teddy_searcher = $teddy_searcher;
+                            },
+                            false -> {}
+                        };
+                        match config.literal_pattern && matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL {
+                            true -> {
+                                _ = |slices|::copy_bytes_range(pattern, @mutable shared.literal_bytes[..], 0u64, 0u64, pattern.length);
+                                shared.literal_len = pattern.length;
+                            },
+                            false -> {
+                                _ = |slices|::copy_bytes_range(literal_bytes, @mutable shared.literal_bytes[..], 0u64, 0u64, literal_bytes.length);
+                                shared.literal_len = literal_bytes.length;
+                            }
+                        };
+                        |pftypes|::copy_regex_program(@mutable shared.program, program);
+                        _ = |slices|::copy_bytes_range(path, @mutable shared.path_bytes[..], 0u64, 0u64, path.length);
+                        shared.path_len = path.length;
+
+                        let delim: u8 = |pftypes|::delimiter_byte(config.null_delimited);
+                        let use_guided: bool8 = !is_line_output || sparse;
+                        blocks? align_slices(probe_handle, @mutable shared, probe_buf, slice_count, file_size, delim, use_guided, 0u64, 0u64);
+
+                        let shared_ro: @|pftypes|::ChunkShared = @shared;
+                        mutable handles: [u64; 64];
+                        let spawned: u64 = spawn_workers(shared_ro, @mutable handles[..], 0u64, workers - 1u64);
+                        // No launch gate. Even a partial pool consumes the entire queue.
+                        blocks? run_chunk_worker(shared_ro, 0u64, $probe_handle, false);
+                        blocks? join_workers(@handles[..], 0u64, spawned);
+                        match is_line_output && shared_ro.next_flush.load(Receive) < slice_count && shared_ro.had_error
+                                .load(Receive) == 0u64 {
+                            true -> blocks? run_chunk_worker(shared_ro, 0u64, $probe_handle, true),
+                            false -> {}
+                        };
+
+                        let matched: bool8 = shared_ro.had_match.load(Receive) != 0u64;
+                        let errored: bool8 = shared_ro.had_error.load(Receive) != 0u64;
+                        match !config.quiet && matched {
+                            true -> {
+                                match config.output_mode {
+                                    |types|::OutputMode::CountLines -> {
+                                        let total: u64 = sum_array(shared_ro, 0u64, spawned +| 1u64, true, 0u64);
+                                        _ = |output|::format_count_line(writer, out_buf, path, total);
+                                    },
+                                    |types|::OutputMode::CountMatches -> {
+                                        let total: u64 = sum_array(shared_ro, 0u64, spawned +| 1u64, false, 0u64);
+                                        _ = |output|::format_count_line(writer, out_buf, path, total);
+                                    },
+                                    |types|::OutputMode::ListMatchingFiles -> {
+                                        _ = |output|::format_filename_line(writer, out_buf, path);
+                                    },
+                                    _ -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        |pages|::release_plain::<|pftypes|::OutputBlock>(move storage);
+                        |pftypes|::ChunkOutcome { handled: true, had_match: matched, had_error: errored }
+                    }
+                }
+            }
+        };
+        body_outcome
+    }
+
+    machine sample_is_sparse(
+        sample_slice: @[u8],
+        is_teddy: bool8,
+        pure_literal_pattern: bool8,
+        pattern: @[u8],
+        literal_bytes: @[u8],
+        literal_searcher: @|ktypes|::LiteralSearcher,
+        teddy_searcher: @|ttypes|::TeddySearcher
+    ) -> bool8
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        reaches none
+    {
+        let sparse: bool8 = match {
+            is_teddy -> !(|teddy|::find_teddy_avx2(sample_slice, 0u64, teddy_searcher).found),
+            pure_literal_pattern ->
+                match |literal|::find_literal_precomputed_avx2(sample_slice, pattern, 0u64, literal_searcher) {
+                    |types|::FindOffsetResult::NotFound -> true,
+                    _ -> false
+                },
+            _ ->
+                literal_bytes.length > 0u64 && match |literal|::find_literal_precomputed_avx2(sample_slice, literal_bytes, 0u64, literal_searcher) {
+                    |types|::FindOffsetResult::NotFound -> true,
+                    _ -> false
+                }
+        };
+        sparse
+    }
 
     machine align_slices(
         handle: @mutable |fast_io|::FastFileHandle,
@@ -1347,9 +1719,14 @@ public machine run_parallel_single_file(
                             },
                             false -> (file_size / slice_count) *| next_slice_idx
                         };
-                        match raw_next <= start || start >= file_size {
-                            true -> start,
-                            false -> blocks? snap_to_next_line(handle, probe_buf, raw_next, file_size, delim)
+                        match {
+                            raw_next <= start || start >= file_size -> start,
+                            shared.has_mapped ->
+                                match |literal|::find_byte_avx2(shared.mapped_bytes, delim, raw_next) {
+                                    |types|::FindOffsetResult::Found { offset } -> offset +| 1u64,
+                                    |types|::FindOffsetResult::NotFound -> file_size
+                                },
+                            _ -> blocks? snap_to_next_line(handle, probe_buf, raw_next, file_size, delim)
                         }
                     }
                 };
