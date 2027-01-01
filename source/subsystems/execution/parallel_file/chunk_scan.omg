@@ -19,6 +19,50 @@ use {omega}/language/core/authority/process_authority.omg as proc_auth;
 use {omega}/language/core/hardware/x86_64.omg as x86;
 use {omega}/language/core/numeric/integer.omg;
 
+ChunkNumberedSink satisfies |scan_dispatcher|::NumberedLineSink {
+    machine emit_numbered_line(
+        content: @[u8],
+        span_start: u64,
+        span_end: u64,
+        line_number: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |scan_dispatcher|::PlainScanSinkState
+    ) -> bool8
+        reaches |proc_auth|::StandardOutput
+    {
+        state.matched_any = true;
+        let should_continue: bool8 = match span_start <= span_end && span_end <= content.length {
+            false -> true,
+            true ->
+                match state.streaming {
+                    false -> {
+                        let staged: bool8 = |pftypes|::stage_numbered(
+                            writer,
+                            out_buf,
+                            line_number,
+                            @content[span_start..span_end],
+                            |types|::MatchSpan { start: 0u64, end: 0u64 }
+                        );
+                        match staged {
+                            true -> true,
+                            false -> {
+                                state.deferred = true;
+                                state.resume_offset = state.chunk_start +| span_start;
+                                false
+                            }
+                        }
+                    },
+                    true -> {
+                        _ = |output|::format_fast_numbered_line(writer, out_buf, line_number, @content[span_start..span_end]);
+                        true
+                    }
+                }
+        };
+        should_continue
+    }
+}
+
 public machine search_chunk(
     shared: @|pftypes|::ChunkShared,
     content: @[u8],
@@ -228,8 +272,10 @@ public machine search_chunk(
                 },
                 _ -> {
                     let has_effective_len: bool8 = |literal|::is_special_prefilter(shared.literal_searcher.scan_kind) || needle.length > 0u64;
-                    match shared.plain_lines && has_effective_len {
-                        true -> {
+                    let numbered_direct: bool8 = shared.show_line_number && !shared.use_color && !shared.show_filename && !shared.config.null_delimited
+                        && !shared.config.quiet && (shared.config.output_mode in |types|::OutputMode::Lines);
+                    match {
+                        shared.plain_lines && has_effective_len -> {
                             mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
                                 matched_any: state.matched_any,
                                 streaming: state.streaming,
@@ -252,7 +298,31 @@ public machine search_chunk(
                             state.resume_offset = sink_state.resume_offset;
                             base_line_num
                         },
-                        false -> {
+                        numbered_direct && has_effective_len -> {
+                            mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
+                                matched_any: state.matched_any,
+                                streaming: state.streaming,
+                                deferred: state.deferred,
+                                resume_offset: state.resume_offset,
+                                chunk_start: state.chunk_start
+                            };
+                            let next_line: u64 = |scan_dispatcher|::dispatch_scan_numbered_literal::<ChunkNumberedSink>(
+                                content,
+                                needle,
+                                @shared.literal_searcher,
+                                delim,
+                                delimiter_vec,
+                                base_line_num,
+                                writer,
+                                out_buf,
+                                @mutable sink_state
+                            );
+                            state.matched_any = sink_state.matched_any;
+                            state.deferred = sink_state.deferred;
+                            state.resume_offset = sink_state.resume_offset;
+                            next_line
+                        },
+                        _ -> {
                             let need_span: bool8 = !simple_lit && (shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches)
                                 || (shared.config.output_mode in |types|::OutputMode::CountMatches));
                             scan_hits_chunk_avx2(

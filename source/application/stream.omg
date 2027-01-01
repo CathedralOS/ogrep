@@ -768,6 +768,38 @@ public machine search_chunk_avx2(
                     };
                     base_line_number
                 },
+                exact_line_literal && direct_lines && need_line_numbers -> {
+                    match binary_already_checked || !is_binary_buffer_avx2(content, config) {
+                        true -> {
+                            mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
+                                matched_any: false,
+                                streaming: true,
+                                deferred: false,
+                                resume_offset: 0u64,
+                                chunk_start: 0u64
+                            };
+                            let updated_line: u64 = |scan_dispatcher|::dispatch_scan_numbered_literal::<|scan_dispatcher|::DirectNumberedSink>(
+                                content,
+                                needle,
+                                @matcher.literal_searcher,
+                                10u8,
+                                delimiter_vec,
+                                base_line_number,
+                                writer,
+                                output_buffer,
+                                @mutable sink_state
+                            );
+                            match sink_state.matched_any {
+                                true -> {
+                                    state.matched_any = true;
+                                },
+                                false -> {}
+                            };
+                            updated_line
+                        },
+                        false -> base_line_number
+                    }
+                },
                 (matcher.kind in |matcher|::MatcherKind::RegexPrefiltered) && plain_lines -> {
                     match binary_already_checked || !is_binary_buffer_avx2(content, config) {
                         true -> {

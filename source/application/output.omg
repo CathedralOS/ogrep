@@ -463,7 +463,7 @@ public machine format_match_line(
     result_value
 }
 
-machine format_fast_numbered_line(
+public machine format_fast_numbered_line(
     writer: @mutable OutputWriter,
     buffer: @mutable [u8],
     line_number: u64,

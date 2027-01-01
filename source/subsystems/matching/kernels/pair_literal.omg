@@ -2190,10 +2190,14 @@ data DenseCountResult [copy] {
     done: bool8;
 }
 
-// Pure self-recursive 32B dense line-counter leaf. Stays in a tight 32B AVX2
-// loop while hits arrive within 512B (16 consecutive 32B chunks), then hands
-// back to the 128B `pair32_exact` sparse scanner if the input turns sparse.
-machine count_dense_exact_pair_32(
+data DenseHitResult [copy] {
+    offset: u64;
+    found: bool8;
+}
+
+// Register-lean 32B dense probing leaf: scans up to 16 consecutive 32B chunks
+// (512B) without carrying delimiter/count/max state across iterations.
+machine find_exact_pair_dense_32(
     haystack: @[u8],
     needle: @[u8],
     stream1: @[u8],
@@ -2201,6 +2205,46 @@ machine count_dense_exact_pair_32(
     limit: u64,
     offset: u64,
     misses: u64,
+    pattern1: @|simd|::Lanes<u8, 32>,
+    pattern2: @|simd|::Lanes<u8, 32>
+) -> DenseHitResult
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+    requires offset <= limit
+    terminates by limit - offset
+    reaches none
+{
+    let has32: bool8 = misses < 16u64 && limit >= 32u64 && offset <= limit - 32u64;
+    mutable hit: u64 = |ktypes|::VERIFY_NOT_FOUND;
+    match has32 {
+        true -> {
+            let b1: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream1, offset);
+            let b2: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream2, offset);
+            let m: u32 = |u8x32|::to_bitmask(@|u8x32|::bit_and(@|u8x32|::equal_mask(@b1, pattern1), @|u8x32|::equal_mask(@b2, pattern2)));
+            hit = match m != 0u32 {
+                true -> verify_lanes_exact(haystack, needle, offset, m as u64),
+                false -> |ktypes|::VERIFY_NOT_FOUND
+            };
+        },
+        false -> {}
+    };
+    transition {
+        !has32 -> DenseHitResult { offset: offset, found: false },
+        hit != |ktypes|::VERIFY_NOT_FOUND -> DenseHitResult { offset: hit, found: true },
+        _ -> find_exact_pair_dense_32(haystack, needle, stream1, stream2, limit, offset + 32u64, misses +| 1u64, pattern1, pattern2)
+    }
+}
+
+// Outer dense line-counter loop: calls register-lean `find_exact_pair_dense_32`
+// once per matching line, skips past `\n` with an inline 32B check, and returns
+// to the 128B `pair32_exact` sparse scanner if 512B pass with no hit.
+machine count_dense_exact_pair_32(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    offset: u64,
     delimiter: u8,
     delimiter_vec: @|simd|::Lanes<u8, 32>,
     pattern1: @|simd|::Lanes<u8, 32>,
@@ -2217,68 +2261,58 @@ machine count_dense_exact_pair_32(
     reaches none
 {
     let at_limit: bool8 = offset >= limit || (has_max_count && total >= max_count);
-    let has32: bool8 = !at_limit && limit - offset >= 32u64;
     mutable next_offset: u64 = limit;
-    mutable next_misses: u64 = 0u64;
     mutable next_total: u64 = total;
     mutable keep_dense: bool8 = false;
     mutable finished: bool8 = true;
-    match {
-        at_limit -> {},
-        has32 -> {
-            let b1: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream1, offset);
-            let b2: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream2, offset);
-            let m: u32 = |u8x32|::to_bitmask(@|u8x32|::bit_and(@|u8x32|::equal_mask(@b1, pattern1), @|u8x32|::equal_mask(@b2, pattern2)));
-            let hit: u64 = match m != 0u32 {
-                true -> verify_lanes_exact(haystack, needle, offset, m as u64),
-                false -> |ktypes|::VERIFY_NOT_FOUND
-            };
-            match hit != |ktypes|::VERIFY_NOT_FOUND {
-                true -> {
+    match at_limit {
+        true -> {},
+        false -> {
+            let probe: DenseHitResult = find_exact_pair_dense_32(haystack, needle, stream1, stream2, limit, offset, 0u64, pattern1, pattern2);
+            match {
+                probe.found -> {
                     next_total = total +| 1u64;
-                    let after_hit: u64 = match hit +| needle.length <= haystack.length {
-                        true -> hit +| needle.length,
+                    let after_hit: u64 = match probe.offset +| needle.length <= haystack.length {
+                        true -> probe.offset +| needle.length,
                         false -> haystack.length
                     };
                     let next_line: u64 = skip_past_delimiter_avx2(haystack, after_hit, delimiter, delimiter_vec);
                     match next_line < limit && (!has_max_count || next_total < max_count) {
                         true -> {
                             next_offset = next_line;
-                            next_misses = 0u64;
                             keep_dense = true;
                             finished = false;
                         },
                         false -> {}
                     };
                 },
-                false -> {
-                    next_offset = offset + 32u64;
-                    next_misses = misses +| 1u64;
+                limit >= 32u64 && probe.offset <= limit - 32u64 -> {
+                    // 16 consecutive 32B misses (512B): hand back to 128B sparse scanner.
+                    next_offset = probe.offset;
                     finished = false;
-                    keep_dense = next_misses < 16u64;
-                }
-            };
-        },
-        _ -> {
-            match pair16(haystack, needle, stream1, stream2, limit, offset, searcher) {
-                |types|::FindOffsetResult::Found { offset as hit } -> {
-                    next_total = total +| 1u64;
-                    let after_hit: u64 = match hit +| needle.length <= haystack.length {
-                        true -> hit +| needle.length,
-                        false -> haystack.length
-                    };
-                    let next_line: u64 = skip_past_delimiter_avx2(haystack, after_hit, delimiter, delimiter_vec);
-                    match next_line < limit && (!has_max_count || next_total < max_count) {
-                        true -> {
-                            next_offset = next_line;
-                            next_misses = 0u64;
-                            keep_dense = true;
-                            finished = false;
+                },
+                probe.offset <= limit -> {
+                    match pair16(haystack, needle, stream1, stream2, limit, probe.offset, searcher) {
+                        |types|::FindOffsetResult::Found { offset as hit } -> {
+                            next_total = total +| 1u64;
+                            let after_hit: u64 = match hit +| needle.length <= haystack.length {
+                                true -> hit +| needle.length,
+                                false -> haystack.length
+                            };
+                            let next_line: u64 = skip_past_delimiter_avx2(haystack, after_hit, delimiter, delimiter_vec);
+                            match next_line < limit && (!has_max_count || next_total < max_count) {
+                                true -> {
+                                    next_offset = next_line;
+                                    keep_dense = true;
+                                    finished = false;
+                                },
+                                false -> {}
+                            };
                         },
-                        false -> {}
+                        |types|::FindOffsetResult::NotFound -> {}
                     };
                 },
-                |types|::FindOffsetResult::NotFound -> {}
+                _ -> {}
             };
         }
     };
@@ -2291,7 +2325,6 @@ machine count_dense_exact_pair_32(
                 stream2,
                 limit,
                 next_offset,
-                next_misses,
                 delimiter,
                 delimiter_vec,
                 pattern1,
@@ -2307,9 +2340,8 @@ machine count_dense_exact_pair_32(
 
 // Adaptive AVX2 line counter for ExactPair literals.
 // Uses leaf `pair32_exact` (128B single-bitmask stride, 6+ GB/s) on sparse
-// spans, and switches into leaf `count_dense_exact_pair_32` (32B probing) when
-// consecutive matches arrive within 512 bytes so dense files (~50% matching
-// lines) avoid 75% wasted SIMD loads with zero mutual-recursion overhead.
+// spans, and switches into register-lean `find_exact_pair_dense_32` when
+// consecutive matches arrive within 512 bytes.
 public machine count_exact_pair_lines_avx2(
     haystack: @[u8],
     needle: @[u8],
@@ -2397,7 +2429,6 @@ public machine count_exact_pair_lines_avx2(
                                             stream2,
                                             limit,
                                             next_line,
-                                            0u64,
                                             delimiter,
                                             delimiter_vec,
                                             pattern1,
@@ -2445,6 +2476,169 @@ public machine count_exact_pair_lines_avx2(
                     max_count,
                     next_total
                 ),
+            false -> next_total
+        }
+    }
+}
+
+data MatchDrainResult [copy] {
+    total: u64;
+    min_next: u64;
+}
+
+// Drains all non-overlapping verified matches in a 64-lane bitmask starting at
+// `base`, skipping any candidate start `< min_next`.
+machine drain_exact_matches_u64(
+    haystack: @[u8],
+    needle: @[u8],
+    base: u64,
+    bits: u64,
+    min_next: u64,
+    total: u64
+) -> MatchDrainResult
+    reaches none
+    terminates by bits
+{
+    let non_empty: bool8 = bits != 0u64;
+    mutable next_bits: u64 = 0u64;
+    mutable next_min: u64 = min_next;
+    mutable next_total: u64 = total;
+    match non_empty {
+        false -> {},
+        true -> {
+            let bit_index: u64 = |integer|::trailing_zeros_u64(bits) as u64;
+            let candidate: u64 = base +% bit_index;
+            next_bits = bits & (bits - 1u64);
+            match candidate >= min_next && matches_at_exact(haystack, needle, candidate) {
+                true -> {
+                    next_total = total +| 1u64;
+                    next_min = candidate +| needle.length;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition non_empty && next_bits != 0u64 && next_bits < bits {
+        true -> drain_exact_matches_u64(haystack, needle, base, next_bits, next_min, next_total),
+        false -> MatchDrainResult { total: next_total, min_next: next_min }
+    }
+}
+
+// Dedicated AVX2 non-overlapping match counter for ExactPair literals: drains
+// every 128B PairBlock in registers without boxing/unboxing LiteralCursor.
+public machine count_exact_pair_matches_avx2(
+    haystack: @[u8],
+    needle: @[u8],
+    stream1: @[u8],
+    stream2: @[u8],
+    limit: u64,
+    start_offset: u64,
+    searcher: @|ktypes|::LiteralSearcher,
+    initial_count: u64
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires limit <= haystack.length && limit <= stream1.length && limit <= stream2.length
+    requires start_offset <= limit
+    terminates?
+    reaches none
+{
+    let pattern1: @|simd|::Lanes<u8, 32> = @searcher.rare1.first;
+    let pattern2: @|simd|::Lanes<u8, 32> = @searcher.rare2.first;
+    step_blocks(haystack, needle, stream1, stream2, limit, start_offset, pattern1, pattern2, searcher, initial_count)
+
+    machine count_tail_matches(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        offset: u64,
+        searcher: @|ktypes|::LiteralSearcher,
+        total: u64
+    ) -> u64
+        requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches none
+    {
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = limit;
+        mutable next_total: u64 = total;
+        match offset < limit {
+            false -> {},
+            true ->
+                match pair16(haystack, needle, stream1, stream2, limit, offset, searcher) {
+                    |types|::FindOffsetResult::Found { offset as hit } -> {
+                        next_total = total +| 1u64;
+                        let after: u64 = hit +| needle.length;
+                        match after > offset && after < limit {
+                            true -> {
+                                next_offset = after;
+                                should_continue = true;
+                            },
+                            false -> {}
+                        };
+                    },
+                    |types|::FindOffsetResult::NotFound -> {}
+                }
+        };
+        transition should_continue && next_offset <= limit {
+            true -> count_tail_matches(haystack, needle, stream1, stream2, limit, next_offset, searcher, next_total),
+            false -> next_total
+        }
+    }
+
+    machine step_blocks(
+        haystack: @[u8],
+        needle: @[u8],
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        offset: u64,
+        pattern1: @|simd|::Lanes<u8, 32>,
+        pattern2: @|simd|::Lanes<u8, 32>,
+        searcher: @|ktypes|::LiteralSearcher,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+        terminates?
+        reaches none
+    {
+        let block: |ktypes|::PairBlock = scan_exact_pair_blocks(stream1, stream2, limit, offset, pattern1, pattern2);
+        let next: u64 = block.next;
+        mutable should_continue: bool8 = false;
+        mutable next_offset: u64 = limit;
+        mutable next_total: u64 = total;
+        match {
+            next > limit -> {},
+            block.base == next -> {
+                next_total = count_tail_matches(haystack, needle, stream1, stream2, limit, next, searcher, total);
+            },
+            _ -> {
+                let after_low: MatchDrainResult = match block.low != 0u64 {
+                    true -> drain_exact_matches_u64(haystack, needle, block.base, block.low, offset, total),
+                    false -> MatchDrainResult { total: total, min_next: offset }
+                };
+                let after_high: MatchDrainResult = match block.high != 0u64 {
+                    true -> drain_exact_matches_u64(haystack, needle, block.base +% 64u64, block.high, after_low.min_next, after_low.total),
+                    false -> after_low
+                };
+                next_total = after_high.total;
+                let resume: u64 = match after_high.min_next > next {
+                    true -> after_high.min_next,
+                    false -> next
+                };
+                match resume > offset && resume < limit {
+                    true -> {
+                        next_offset = resume;
+                        should_continue = true;
+                    },
+                    false -> {}
+                };
+            }
+        };
+        transition should_continue && next_offset <= limit {
+            true -> step_blocks(haystack, needle, stream1, stream2, limit, next_offset, pattern1, pattern2, searcher, next_total),
             false -> next_total
         }
     }
