@@ -1214,83 +1214,56 @@ machine run_search(
     }
 }
 
+// Coalesced process startup buffers (1 mmap + 1 munmap instead of 5).
+// Demand-paged via allocate_zeroed so unused buffers (path_storage, file_spans,
+// read_bytes on mapped/parallel runs) never fault into physical RAM.
+data AppBuffers {
+    argv_bytes: [u8; 65536]; // ARGV_BYTES_CAP (64 KiB)
+    output_bytes: [u8; 262144]; // STDOUT_BUFFER_CAP (256 KiB)
+    read_bytes: [u8; 8388608]; // READ_BUFFER_CAP (8 MiB)
+    path_storage: [u8; 67108864]; // PATH_STORAGE_CAP (64 MiB)
+    file_spans: [|types|::MatchSpan; 524288]; // FILE_LIST_CAP (512K entries)
+}
+
+machine run_with_app_buffers(
+    buffers: @mutable AppBuffers
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+{
+    blocks? run_with_buffers(
+        @mutable buffers.argv_bytes[..],
+        @mutable buffers.path_storage[..],
+        @mutable buffers.file_spans[..],
+        @mutable buffers.read_bytes[..],
+        @mutable buffers.output_bytes[..]
+    )
+}
+
 public machine main()
     blocks?
     terminates?
     crashes? Trap
     reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_exit|::ProcessExit + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
-    let argv_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(|matcher|::ARGV_BYTES_CAP);
-    match argv_alloc {
-        |pages|::ZeroedAllocation::<u8>::Failed -> {
+    match |pages|::allocate_zeroed::<AppBuffers>(1u64) {
+        |pages|::ZeroedAllocation::<AppBuffers>::Failed -> {
             |output|::write_error_line("out of memory");
             |proc_exit|::ProcessExit::exit_process(2);
         },
-        |pages|::ZeroedAllocation::<u8>::Ready { storage as argv_page } -> {
-            let paths_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(|matcher|::PATH_STORAGE_CAP);
-            match paths_alloc {
-                |pages|::ZeroedAllocation::<u8>::Failed -> {
-                    |pages|::release_plain::<u8>(move argv_page);
+        |pages|::ZeroedAllocation::<AppBuffers>::Ready { storage as app_page } -> {
+            mutable app_buffers: |pages|::PageBuffer<AppBuffers> = move app_page;
+            let app_slice: @mutable [AppBuffers] = |pages|::as_mut_slice::<AppBuffers>(@mutable app_buffers);
+            let exit_code: i32 = match app_slice.length > 0u64 {
+                true -> blocks? run_with_app_buffers(@mutable app_slice[0u64]),
+                false -> {
                     |output|::write_error_line("out of memory");
-                    |proc_exit|::ProcessExit::exit_process(2);
-                },
-                |pages|::ZeroedAllocation::<u8>::Ready { storage as paths_page } -> {
-                    let files_alloc: |pages|::ZeroedAllocation<|types|::MatchSpan> = |pages|::allocate_zeroed::<|types|::MatchSpan>(|matcher|::FILE_LIST_CAP);
-                    match files_alloc {
-                        |pages|::ZeroedAllocation::<|types|::MatchSpan>::Failed -> {
-                            |pages|::release_plain::<u8>(move paths_page);
-                            |pages|::release_plain::<u8>(move argv_page);
-                            |output|::write_error_line("out of memory");
-                            |proc_exit|::ProcessExit::exit_process(2);
-                        },
-                        |pages|::ZeroedAllocation::<|types|::MatchSpan>::Ready { storage as files_page } -> {
-                            let read_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(|matcher|::READ_BUFFER_CAP);
-                            match read_alloc {
-                                |pages|::ZeroedAllocation::<u8>::Failed -> {
-                                    |pages|::release_plain::<|types|::MatchSpan>(move files_page);
-                                    |pages|::release_plain::<u8>(move paths_page);
-                                    |pages|::release_plain::<u8>(move argv_page);
-                                    |output|::write_error_line("out of memory");
-                                    |proc_exit|::ProcessExit::exit_process(2);
-                                },
-                                |pages|::ZeroedAllocation::<u8>::Ready { storage as read_page } -> {
-                                    let out_alloc: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(|matcher|::STDOUT_BUFFER_CAP);
-                                    match out_alloc {
-                                        |pages|::ZeroedAllocation::<u8>::Failed -> {
-                                            |pages|::release_plain::<u8>(move read_page);
-                                            |pages|::release_plain::<|types|::MatchSpan>(move files_page);
-                                            |pages|::release_plain::<u8>(move paths_page);
-                                            |pages|::release_plain::<u8>(move argv_page);
-                                            |output|::write_error_line("out of memory");
-                                            |proc_exit|::ProcessExit::exit_process(2);
-                                        },
-                                        |pages|::ZeroedAllocation::<u8>::Ready { storage as out_page } -> {
-                                            mutable argv_buffer: |pages|::PageBuffer<u8> = move argv_page;
-                                            mutable paths_buffer: |pages|::PageBuffer<u8> = move paths_page;
-                                            mutable files_buffer: |pages|::PageBuffer<|types|::MatchSpan> = move files_page;
-                                            mutable read_buffer: |pages|::PageBuffer<u8> = move read_page;
-                                            mutable output_buffer: |pages|::PageBuffer<u8> = move out_page;
-                                            let exit_code: i32 = blocks? run_with_buffers(
-                                                |pages|::as_mut_slice::<u8>(@mutable argv_buffer),
-                                                |pages|::as_mut_slice::<u8>(@mutable paths_buffer),
-                                                |pages|::as_mut_slice::<|types|::MatchSpan>(@mutable files_buffer),
-                                                |pages|::as_mut_slice::<u8>(@mutable read_buffer),
-                                                |pages|::as_mut_slice::<u8>(@mutable output_buffer)
-                                            );
-                                            |pages|::release_plain::<u8>(move output_buffer);
-                                            |pages|::release_plain::<u8>(move read_buffer);
-                                            |pages|::release_plain::<|types|::MatchSpan>(move files_buffer);
-                                            |pages|::release_plain::<u8>(move paths_buffer);
-                                            |pages|::release_plain::<u8>(move argv_buffer);
-                                            |proc_exit|::ProcessExit::exit_process(exit_code);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    2
                 }
-            }
+            };
+            |pages|::release_plain::<AppBuffers>(move app_buffers);
+            |proc_exit|::ProcessExit::exit_process(exit_code);
         }
     };
 }

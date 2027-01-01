@@ -773,9 +773,10 @@ public machine drain_numbered(
                 true -> {
                     let end_offset: u64 = start + length;
                     let text: @[u8] = @records[start..end_offset];
-                    let ok: bool8 = match only_matches {
-                        true -> |output|::format_only_matching(writer, output, path, line, text),
-                        false -> {
+                    let ok: bool8 = match {
+                        only_matches -> |output|::format_only_matching(writer, output, path, line, text),
+                        !writer.use_color && !writer.show_filename && !writer.null_data -> |output|::format_fast_numbered_line(writer, output, line, text),
+                        _ -> {
                             let highlight: |types|::MatchSpan = match writer.use_color && records.length - pos >= 32u64 {
                                 true ->
                                     |types|::MatchSpan {
