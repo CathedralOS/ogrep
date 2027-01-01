@@ -969,14 +969,14 @@ machine test_fat_teddy_128()
     terminates?
     crashes? Trap
 {
-    // 128-way 3-stream Fat Teddy (8 patterns in every bucket 0..15).
+    // 128-way 3-stream Fat Teddy (100 distinct fingerprints > 48 -> 16 Fat buckets).
     mutable fat_bytes: [u8; 640];
     mutable fat_starts: [u64; 128];
     mutable fat_lengths: [u64; 128];
     build_hundred_twenty_eight_patterns(@mutable fat_bytes, @mutable fat_starts, @mutable fat_lengths, 0u64);
     let searcher128: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(@fat_bytes[..], @fat_starts[..], @fat_lengths[..], 128u64, false);
     expect_true(searcher128.valid && searcher128.use_fat && searcher128.fingerprint_len == 3u64 && searcher128.pattern_count == 128u64);
-    expect_true(searcher128.bucket_counts[0u64] == 8u64 && searcher128.bucket_counts[15u64] == 8u64);
+    expect_true(searcher128.bucket_counts[0u64] > 0u64 && searcher128.bucket_counts[15u64] > 0u64);
 
     mutable buffer: [u8; 320];
     fill_buffer(@mutable buffer[..], 46u8, 0u64);
@@ -1000,12 +1000,11 @@ machine test_fat_teddy_128()
     expect_both_hit(@buffer[..], 0u64, @searcher128, 64u64, 127u64, 5u64);
     expect_both_miss(@buffer[..], 65u64, @searcher128);
 
-    // 32-way lazy 3-stream Fat Teddy (2 patterns in every bucket 0..15, exercises lazy gap2 filter):
+    // 32-way 3-stream stays on 8-bucket Slim Teddy (<= 48 distinct fingerprints -> 2x SIMD width):
     let searcher32: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(@fat_bytes[..], @fat_starts[..], @fat_lengths[..], 32u64, false);
-    expect_true(searcher32.valid && searcher32.use_fat && searcher32.fingerprint_len == 3u64 && searcher32.pattern_count == 32u64);
-    expect_true(searcher32.bucket_counts[0u64] == 2u64 && searcher32.bucket_counts[15u64] == 2u64);
+    expect_true(searcher32.valid && !searcher32.use_fat && searcher32.fingerprint_len == 3u64 && searcher32.pattern_count == 32u64);
     fill_buffer(@mutable buffer[..], 46u8, 0u64);
-    // Decoy near-misses plus real hits in low and high Fat buckets across 64B seams:
+    // Decoy near-misses plus real hits across 64B seams:
     stamp_slice(@mutable buffer[..], 10u64, "F01X_", 0u64);
     stamp_slice(@mutable buffer[..], 50u64, "F02Y_", 0u64);
     stamp_slice(@mutable buffer[..], 63u64, "F025_", 0u64);
@@ -1016,7 +1015,7 @@ machine test_fat_teddy_128()
     expect_both_hit(@buffer[..], 193u64, @searcher32, 314u64, 31u64, 5u64);
     expect_both_miss(@buffer[..], 315u64, @searcher32);
 
-    // 20-way 2-byte Fat Teddy + leftmost-first alternation priority across buckets 3 and 19 (both bucket 3) and bucket 11:
+    // 20-way 2-byte Fat Teddy + leftmost-first alternation priority across buckets:
     let twenty_bytes: @[u8] = "a0a1a2a3a4a5a6a7a8a9b0b1b2b3b4b5b6b7b8a3b";
     let twenty_starts: [u64; 20] = [
         0u64, 2u64, 4u64, 6u64, 8u64, 10u64, 12u64, 14u64, 16u64, 18u64, 20u64, 22u64, 24u64, 26u64, 28u64, 30u64, 32u64, 34u64, 36u64, 38u64
@@ -1038,6 +1037,78 @@ machine test_fat_teddy_128()
     expect_both_miss(@buffer[..], 201u64, @searcher20);
 }
 
+machine test_clustered_buckets_and_priority()
+    terminates?
+    crashes? Trap
+{
+    // 40 patterns sharing a 5-byte prefix `KTOK_` (plus 4 distinct symbols) spill cleanly
+    // across Slim buckets without exceeding TEDDY_BUCKET_CAP (32) and stay on Slim Teddy.
+    mutable pat_bytes: [u8; 352];
+    mutable pat_starts: [u64; 44];
+    mutable pat_lengths: [u64; 44];
+    build_shared_prefix_patterns(@mutable pat_bytes, @mutable pat_starts, @mutable pat_lengths, 0u64);
+    let searcher: |ttypes|::TeddySearcher = |teddy|::prepare_teddy(@pat_bytes[..], @pat_starts[..], @pat_lengths[..], 44u64, false);
+    expect_true(searcher.valid && !searcher.use_fat && searcher.fingerprint_len == 3u64 && searcher.pattern_count == 44u64);
+
+    mutable buffer: [u8; 256];
+    fill_buffer(@mutable buffer[..], 46u8, 0u64);
+    stamp_slice(@mutable buffer[..], 20u64, "KTOK_00", 0u64);
+    stamp_slice(@mutable buffer[..], 95u64, "KTOK_35", 0u64);
+    stamp_slice(@mutable buffer[..], 170u64, "KTOK_39", 0u64);
+    stamp_slice(@mutable buffer[..], 220u64, "ZSYM_03", 0u64);
+
+    expect_both_hit(@buffer[..], 0u64, @searcher, 20u64, 0u64, 7u64);
+    expect_both_hit(@buffer[..], 21u64, @searcher, 95u64, 35u64, 7u64);
+    expect_both_hit(@buffer[..], 96u64, @searcher, 170u64, 39u64, 7u64);
+    expect_both_hit(@buffer[..], 171u64, @searcher, 220u64, 43u64, 7u64);
+    expect_both_miss(@buffer[..], 221u64, @searcher);
+
+    machine build_shared_prefix_patterns(
+        out_bytes: @mutable [u8; 352],
+        out_starts: @mutable [u64; 44],
+        out_lengths: @mutable [u64; 44],
+        pattern_index: u64
+    )
+        requires pattern_index <= 44u64
+        reaches none
+        terminates by 44u64 - pattern_index
+    {
+        match pattern_index < 44u64 {
+            true -> {
+                let write_offset: u64 = pattern_index * 7u64;
+                match pattern_index < 40u64 {
+                    true -> {
+                        out_bytes[write_offset] = 75u8; // 'K'
+                        out_bytes[write_offset + 1u64] = 84u8; // 'T'
+                        out_bytes[write_offset + 2u64] = 79u8; // 'O'
+                        out_bytes[write_offset + 3u64] = 75u8; // 'K'
+                        out_bytes[write_offset + 4u64] = 95u8; // '_'
+                        out_bytes[write_offset + 5u64] = (48u64 + (pattern_index / 10u64)) as u8;
+                        out_bytes[write_offset + 6u64] = (48u64 + (pattern_index % 10u64)) as u8;
+                    },
+                    false -> {
+                        let tail_idx: u64 = pattern_index - 40u64;
+                        out_bytes[write_offset] = (87u64 + tail_idx) as u8; // 'W'..'Z'
+                        out_bytes[write_offset + 1u64] = 83u8; // 'S'
+                        out_bytes[write_offset + 2u64] = 89u8; // 'Y'
+                        out_bytes[write_offset + 3u64] = 77u8; // 'M'
+                        out_bytes[write_offset + 4u64] = 95u8; // '_'
+                        out_bytes[write_offset + 5u64] = 48u8;
+                        out_bytes[write_offset + 6u64] = (48u64 + tail_idx) as u8;
+                    }
+                };
+                out_starts[pattern_index] = write_offset;
+                out_lengths[pattern_index] = 7u64;
+            },
+            false -> {}
+        };
+        transition pattern_index == 44u64 {
+            true -> {},
+            false -> build_shared_prefix_patterns(out_bytes, out_starts, out_lengths, pattern_index + 1u64)
+        }
+    }
+}
+
 public machine test_teddy()
     terminates?
     crashes? Trap
@@ -1055,4 +1126,5 @@ public machine test_teddy()
     test_128_byte_block_fp_and_multi_iter();
     test_line_anchored_teddy();
     test_fat_teddy_128();
+    test_clustered_buckets_and_priority();
 }

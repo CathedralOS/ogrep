@@ -974,7 +974,49 @@ public machine test_literal()
                 @semi_searcher
             );
             expect(se1.hit == 128u64);
+            // Empirical ExactPair calibration: verify <64 KiB fast bailout and recalibration
+            // on a compact 256-byte buffer with 16 near-misses ("PM_RESUMX\n") + true match at 200.
+            let cal_needle: @[u8] = "PM_RESUME";
+            let cal_base: |ktypes|::LiteralSearcher = |literal|::prepare_literal_searcher(cal_needle, false);
+            let cal_short: |ktypes|::LiteralSearcher = |pair_lit|::calibrate_exact_pair_avx2("short PM_RESUME", cal_needle, @cal_base);
+            expect(cal_short.rare1_index == cal_base.rare1_index && cal_short.rare2_index == cal_base.rare2_index);
+            mutable cal_buf: [u8; 256];
+            fill_nearmiss_prefix(@mutable cal_buf, "PM_RESUMX\n", 160u64, 0u64);
+            cal_buf[200u64] = 80u8;
+            cal_buf[201u64] = 77u8;
+            cal_buf[202u64] = 95u8;
+            cal_buf[203u64] = 82u8;
+            cal_buf[204u64] = 69u8;
+            cal_buf[205u64] = 83u8;
+            cal_buf[206u64] = 85u8;
+            cal_buf[207u64] = 77u8;
+            cal_buf[208u64] = 69u8;
+            let cal_tuned: |ktypes|::LiteralSearcher = |pair_lit|::calibrate_exact_pair_sample_avx2(@cal_buf[..], cal_needle, @cal_base, 256u64);
+            expect(cal_tuned.rare1_index == 8u64 || cal_tuned.rare2_index == 8u64);
+            expect_offset(|literal|::find_literal_precomputed_avx2(@cal_buf[..], cal_needle, 0u64, @cal_tuned), 200u64);
         },
         false -> {}
     };
+}
+
+machine fill_nearmiss_prefix(
+    buffer: @mutable [u8; 256],
+    chunk: @[u8],
+    limit: u64,
+    offset: u64
+)
+    requires chunk.length > 0u64 && limit <= 256u64 && offset <= limit
+    reaches none
+    terminates by limit - offset
+{
+    match offset < limit {
+        true -> {
+            buffer[offset] = chunk[offset % chunk.length];
+        },
+        false -> {}
+    };
+    transition offset == limit {
+        true -> {},
+        false -> fill_nearmiss_prefix(buffer, chunk, limit, offset + 1u64)
+    }
 }

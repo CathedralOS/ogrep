@@ -932,19 +932,28 @@ public machine dispatch_count_literal_lines(
                         max_count,
                         initial_count
                     ),
-                |ktypes|::LiteralScanKind::ExactPair ->
+                |ktypes|::LiteralScanKind::ExactPair -> {
+                    let cal: |ktypes|::LiteralSearcher = |pair_lit|::calibrate_exact_pair_avx2(content, needle, searcher);
+                    let cal_s1: @[u8] = match cal.rare1_index < needle.length {
+                        true -> @content[cal.rare1_index..],
+                        false -> stream1
+                    };
+                    let cal_s2: @[u8] = match cal.rare2_index < needle.length {
+                        true -> @content[cal.rare2_index..],
+                        false -> stream2
+                    };
                     match !check_binary && !stop_on_first {
                         true -> {
                             let final_count: u64 = |pair_lit|::count_exact_pair_lines_avx2(
                                 content,
                                 needle,
-                                stream1,
-                                stream2,
+                                cal_s1,
+                                cal_s2,
                                 limit,
                                 0u64,
                                 delimiter,
                                 delimiter_vec,
-                                searcher,
+                                @cal,
                                 has_max_count,
                                 max_count,
                                 initial_count
@@ -956,19 +965,20 @@ public machine dispatch_count_literal_lines(
                                 content,
                                 needle,
                                 needle.length,
-                                stream1,
-                                stream2,
+                                cal_s1,
+                                cal_s2,
                                 limit,
                                 delimiter,
                                 delimiter_vec,
-                                searcher,
+                                @cal,
                                 check_binary,
                                 stop_on_first,
                                 has_max_count,
                                 max_count,
                                 initial_count
                             )
-                    },
+                    }
+                },
                 |ktypes|::LiteralScanKind::FoldedPair ->
                     run_count_literal_lines_pair::<|pair_lit|::FoldedPairKernel>(
                         content,
@@ -2513,10 +2523,40 @@ public machine dispatch_scan_plain_literal<const Sink: PlainLineSink>(
                     scan_plain_literal_pair_avx2::<|pair_lit|::ExactPair2Kernel,
                 Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, 0u64, 0u64, 0u64, 0u64, false, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::FoldedPair2 ->
                     scan_plain_literal_pair_avx2::<|pair_lit|::FoldedPair2Kernel,
-                Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, 0u64, 0u64, 0u64, 0u64, false, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::ExactPair ->
-                    scan_plain_literal_pair_avx2::<|pair_lit|::ExactPairKernel,
-                Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, 0u64, 0u64, 0u64, 0u64, false, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::FoldedPair ->
-                    scan_plain_literal_pair_avx2::<|pair_lit|::FoldedPairKernel,
+                Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, 0u64, 0u64, 0u64, 0u64, false, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::ExactPair -> {
+                    let cal: |ktypes|::LiteralSearcher = |pair_lit|::calibrate_exact_pair_avx2(content, needle, searcher);
+                    let cal_s1: @[u8] = match cal.rare1_index < needle.length {
+                        true -> @content[cal.rare1_index..],
+                        false -> stream1
+                    };
+                    let cal_s2: @[u8] = match cal.rare2_index < needle.length {
+                        true -> @content[cal.rare2_index..],
+                        false -> stream2
+                    };
+                    scan_plain_literal_pair_avx2::<|pair_lit|::ExactPairKernel, Sink>(
+                        content,
+                        needle,
+                        needle.length,
+                        cal_s1,
+                        cal_s2,
+                        limit,
+                        @cal,
+                        delimiter,
+                        delimiter_vec,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        false,
+                        0u64,
+                        0u64,
+                        writer,
+                        out_buf,
+                        state
+                    );
+                },
+                |ktypes|::LiteralScanKind::FoldedPair -> scan_plain_literal_pair_avx2::<|pair_lit|::FoldedPairKernel,
                 Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, 0u64, 0u64, 0u64, 0u64, false, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::FoldExactPair ->
                     scan_plain_literal_pair_avx2::<|pair_lit|::FoldExactPairKernel,
                 Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, 0u64, 0u64, 0u64, 0u64, false, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::FoldExactPair2 ->
@@ -3306,10 +3346,38 @@ public machine dispatch_scan_numbered_literal<const Sink: NumberedLineSink>(
                     scan_numbered_literal_pair_avx2::<|pair_lit|::ExactPair2Kernel,
                 Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, base_line_number, 0u64, 0u64, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::FoldedPair2 ->
                     scan_numbered_literal_pair_avx2::<|pair_lit|::FoldedPair2Kernel,
-                Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, base_line_number, 0u64, 0u64, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::ExactPair ->
-                    scan_numbered_literal_pair_avx2::<|pair_lit|::ExactPairKernel,
-                Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, base_line_number, 0u64, 0u64, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::FoldedPair ->
-                    scan_numbered_literal_pair_avx2::<|pair_lit|::FoldedPairKernel,
+                Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, base_line_number, 0u64, 0u64, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::ExactPair -> {
+                    let cal: |ktypes|::LiteralSearcher = |pair_lit|::calibrate_exact_pair_avx2(content, needle, searcher);
+                    let cal_s1: @[u8] = match cal.rare1_index < needle.length {
+                        true -> @content[cal.rare1_index..],
+                        false -> stream1
+                    };
+                    let cal_s2: @[u8] = match cal.rare2_index < needle.length {
+                        true -> @content[cal.rare2_index..],
+                        false -> stream2
+                    };
+                    scan_numbered_literal_pair_avx2::<|pair_lit|::ExactPairKernel, Sink>(
+                        content,
+                        needle,
+                        needle.length,
+                        cal_s1,
+                        cal_s2,
+                        limit,
+                        @cal,
+                        delimiter,
+                        delimiter_vec,
+                        0u64,
+                        base_line_number,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        writer,
+                        out_buf,
+                        state
+                    )
+                },
+                |ktypes|::LiteralScanKind::FoldedPair -> scan_numbered_literal_pair_avx2::<|pair_lit|::FoldedPairKernel,
                 Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, base_line_number, 0u64, 0u64, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::FoldExactPair ->
                     scan_numbered_literal_pair_avx2::<|pair_lit|::FoldExactPairKernel,
                 Sink>(content, needle, needle.length, stream1, stream2, limit, searcher, delimiter, delimiter_vec, 0u64, base_line_number, 0u64, 0u64, 0u64, 0u64, writer, out_buf, state), |ktypes|::LiteralScanKind::FoldExactPair2 ->
