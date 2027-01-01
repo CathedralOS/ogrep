@@ -167,12 +167,32 @@ machine finish_teddy_hit_128(
     hit_block
 }
 
-machine scan_teddy3_full_blocks_128(
+machine finish_teddy3_full_hit_64(
+    offset: u64,
+    next_offset: u64,
+    candidates0: @|simd|::Lanes<u8, 32>,
+    candidates1: @|simd|::Lanes<u8, 32>,
+    zero_vec: @|simd|::Lanes<u8, 32>,
+    use_neon: bool8
+) -> |ttypes|::TeddyBlock
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let mask0: u64 = nonzero_mask_u8x32(candidates0, zero_vec, use_neon) as u64;
+    let mask1: u64 = nonzero_mask_u8x32(candidates1, zero_vec, use_neon) as u64;
+    |ttypes|::TeddyBlock {
+        base: offset,
+        next: next_offset,
+        hit_mask: mask0 | (mask1 << 32u64)
+    }
+}
+
+machine scan_teddy3_full_blocks_64(
     stream_first: @[u8],
     stream_second: @[u8],
     stream_third: @[u8],
     limit: u64,
-    end_128: u64,
+    end_64: u64,
     offset: u64,
     low_table_first: @|simd|::Lanes<u8, 32>,
     high_table_first: @|simd|::Lanes<u8, 32>,
@@ -184,52 +204,52 @@ machine scan_teddy3_full_blocks_128(
     zero_vec: @|simd|::Lanes<u8, 32>
 ) -> |ttypes|::TeddyBlock
     requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
-    requires limit >= 128u64 && end_128 == limit - 128u64 && offset <= end_128
+    requires limit >= 64u64 && end_64 == limit - 64u64 && offset <= end_64
     requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
     reaches none
     terminates by limit - offset
 {
     let use_neon: bool8 = !|x86|::cpu_supports(|x86|::Feature::Sse2);
-    // :StreamMajor128B
-    // Evaluate all four 32-byte chunks of each stream before moving to the
-    // next stream so only one (lo_mask, hi_mask) table pair is live at a
-    // time. LICM can then keep the nibble tables in vector registers with
-    // zero in-loop reloads or spills on x86-64 and ARM64.
-    let stream0_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset, low_table_first, high_table_first, nibble_mask);
-    let stream0_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 32u64, low_table_first, high_table_first, nibble_mask);
-    let stream0_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 64u64, low_table_first, high_table_first, nibble_mask);
-    let stream0_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_first, offset + 96u64, low_table_first, high_table_first, nibble_mask);
-
-    let stream1_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset, low_table_second, high_table_second, nibble_mask);
-    let pair_0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_0, @stream1_0);
-    let stream1_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 32u64, low_table_second, high_table_second, nibble_mask);
-    let pair_1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_1, @stream1_1);
-    let stream1_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 64u64, low_table_second, high_table_second, nibble_mask);
-    let pair_2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_2, @stream1_2);
-    let stream1_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_second, offset + 96u64, low_table_second, high_table_second, nibble_mask);
-    let pair_3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@stream0_3, @stream1_3);
-
-    let stream2_0: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset, low_table_third, high_table_third, nibble_mask);
-    let candidates0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@pair_0, @stream2_0);
-    let stream2_1: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset + 32u64, low_table_third, high_table_third, nibble_mask);
-    let candidates1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@pair_1, @stream2_1);
+    // Scan 2x32B = 64B per step: keeps both candidate vectors + 6 nibble tables +
+    // nibble_mask + zero_vec + 3 temps = 13 YMM registers (zero AVX2 spills) and
+    // extracts the 64-bit hit mask directly without recomputing or re-scanning.
+    let candidates0: |simd|::Lanes<u8, 32> = teddy3_lanes32(
+        stream_first,
+        stream_second,
+        stream_third,
+        offset,
+        low_table_first,
+        high_table_first,
+        low_table_second,
+        high_table_second,
+        low_table_third,
+        high_table_third,
+        nibble_mask
+    );
+    let candidates1: |simd|::Lanes<u8, 32> = teddy3_lanes32(
+        stream_first,
+        stream_second,
+        stream_third,
+        offset + 32u64,
+        low_table_first,
+        high_table_first,
+        low_table_second,
+        high_table_second,
+        low_table_third,
+        high_table_third,
+        nibble_mask
+    );
     let any_01: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates0, @candidates1);
-    let stream2_2: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset + 64u64, low_table_third, high_table_third, nibble_mask);
-    let candidates2: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@pair_2, @stream2_2);
-    let stream2_3: |simd|::Lanes<u8, 32> = nibble_lookup32(stream_third, offset + 96u64, low_table_third, high_table_third, nibble_mask);
-    let candidates3: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@pair_3, @stream2_3);
-    let any_23: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@candidates2, @candidates3);
-    let any_all: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@any_01, @any_23);
-    let has_hit: bool8 = any_nonzero_u8x32(@any_all, zero_vec, use_neon);
-    let next_offset: u64 = offset + 128u64;
+    let has_hit: bool8 = any_nonzero_u8x32(@any_01, zero_vec, use_neon);
+    let next_offset: u64 = offset + 64u64;
     transition {
-        !has_hit && next_offset <= end_128 ->
-            scan_teddy3_full_blocks_128(
+        !has_hit && next_offset <= end_64 ->
+            scan_teddy3_full_blocks_64(
                 stream_first,
                 stream_second,
                 stream_third,
                 limit,
-                end_128,
+                end_64,
                 next_offset,
                 low_table_first,
                 high_table_first,
@@ -241,7 +261,7 @@ machine scan_teddy3_full_blocks_128(
                 zero_vec
             ),
         !has_hit -> |ttypes|::TeddyBlock { base: next_offset, next: next_offset, hit_mask: 0u64 },
-        _ -> finish_teddy_hit_128(offset, next_offset, @candidates0, @candidates1, @candidates2, @candidates3, @any_01, zero_vec, use_neon)
+        _ -> finish_teddy3_full_hit_64(offset, next_offset, @candidates0, @candidates1, zero_vec, use_neon)
     }
 }
 
@@ -331,15 +351,15 @@ machine scan_teddy3_full_blocks(
     requires limit <= stream_first.length && limit <= stream_second.length && limit <= stream_third.length
     reaches none
 {
-    let result_block: |ttypes|::TeddyBlock = match limit >= 128u64 && offset <= limit - 128u64 {
+    let result_block: |ttypes|::TeddyBlock = match limit >= 64u64 && offset <= limit - 64u64 {
         true -> {
-            let end_128: u64 = limit - 128u64;
-            let block: |ttypes|::TeddyBlock = scan_teddy3_full_blocks_128(
+            let end_64: u64 = limit - 64u64;
+            let block: |ttypes|::TeddyBlock = scan_teddy3_full_blocks_64(
                 stream_first,
                 stream_second,
                 stream_third,
                 limit,
-                end_128,
+                end_64,
                 offset,
                 low_table_first,
                 high_table_first,

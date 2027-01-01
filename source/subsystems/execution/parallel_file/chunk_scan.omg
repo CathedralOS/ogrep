@@ -69,7 +69,7 @@ public machine search_chunk(
     delim: u8,
     delimiter_vec: @|simd|::Lanes<u8, 32>,
     dfa_ok: bool8,
-    scratch: @mutable |rtypes|::RegexScratch,
+    scratch: @mutable [|rtypes|::RegexScratch],
     motif_plan: @|motif|::MotifFilterPlan,
     motif_candidates: @mutable [|motif|::CandidateSpan],
     writer: @mutable |output|::OutputWriter,
@@ -350,108 +350,114 @@ public machine search_chunk(
         },
         _ -> {
             let is_regex_prefiltered: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_PREFILTERED;
-            let quick_ok: bool8 = is_regex_prefiltered && |literal|::allows_quick_prefix_check(shared.literal_searcher.scan_kind) && |regex|::can_quick_check_prefix_hit(
-                scratch,
-                delim
-            );
-            let prefix_step: u64 = |regex|::anchored_prefix_step(scratch);
-            match {
-                is_regex_prefiltered && !shared.config.quiet && (shared.config.output_mode in |types|::OutputMode::CountLines) -> {
-                    let counted: |scan_dispatcher|::CountScanResult = |scan_dispatcher|::dispatch_count_regex_lines(
-                        content,
-                        needle,
-                        delim,
-                        delimiter_vec,
-                        @shared.literal_searcher,
-                        @shared.program,
-                        dfa_ok,
-                        scratch,
-                        false,
-                        false,
-                        0u64,
-                        state.lines_matched
+            let has_scratch: bool8 = scratch.length > 0u64;
+            match has_scratch {
+                false -> base_line_num,
+                true -> {
+                    let quick_ok: bool8 = is_regex_prefiltered && |literal|::allows_quick_prefix_check(shared.literal_searcher.scan_kind) && |regex|::can_quick_check_prefix_hit(
+                        @scratch[0u64],
+                        delim
                     );
-                    match counted.matched_any {
-                        true -> {
-                            state.matched_any = true;
-                            state.lines_matched = counted.count;
-                        },
-                        false -> {}
-                    };
-                    base_line_num
-                },
-                is_regex_prefiltered && shared.plain_lines && (needle.length > 0u64 || |literal|::is_special_prefilter(shared.literal_searcher.scan_kind)) -> {
-                    mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
-                        matched_any: state.matched_any,
-                        streaming: state.streaming,
-                        deferred: state.deferred,
-                        resume_offset: state.resume_offset,
-                        chunk_start: state.chunk_start
-                    };
-                    |scan_dispatcher|::dispatch_scan_plain_regex::<|scan_dispatcher|::ChunkOutputSink>(
-                        content,
-                        needle,
-                        @shared.literal_searcher,
-                        @shared.program,
-                        dfa_ok,
-                        scratch,
-                        delim,
-                        delimiter_vec,
-                        quick_ok,
-                        prefix_step,
-                        writer,
-                        out_buf,
-                        @mutable sink_state
-                    );
-                    state.matched_any = sink_state.matched_any;
-                    state.deferred = sink_state.deferred;
-                    state.resume_offset = sink_state.resume_offset;
-                    base_line_num
-                },
-                _ -> {
-                    let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
-                    let is_regex_direct: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT;
-                    let chunk_is_ascii: bool8 = match is_regex_direct && dfa_ok && !need_span && motif_plan.ready && shared.program.uses_unicode {
-                        true -> |unicode|::is_pure_ascii_avx2(content),
-                        false -> false
-                    };
-                    let use_motif_filter: bool8 = is_regex_direct && dfa_ok && !need_span && motif_plan.ready && (!shared.program.uses_unicode
-                        || chunk_is_ascii);
-                    match use_motif_filter {
-                        true ->
-                            scan_motif_batches_chunk(
-                                shared,
-                                content,
-                                motif_plan,
-                                motif_candidates,
-                                scratch,
-                                dfa_ok,
-                                chunk_is_ascii,
-                                0u64,
-                                base_line_num,
-                                writer,
-                                out_buf,
-                                state
-                            ),
-                        false ->
-                            scan_hits_chunk_avx2(
-                                shared,
+                    let prefix_step: u64 = |regex|::anchored_prefix_step(@scratch[0u64]);
+                    match {
+                        is_regex_prefiltered && !shared.config.quiet && (shared.config.output_mode in |types|::OutputMode::CountLines) -> {
+                            let counted: |scan_dispatcher|::CountScanResult = |scan_dispatcher|::dispatch_count_regex_lines(
                                 content,
                                 needle,
                                 delim,
                                 delimiter_vec,
+                                @shared.literal_searcher,
+                                @shared.program,
                                 dfa_ok,
-                                scratch,
+                                @mutable scratch[0u64],
+                                false,
+                                false,
+                                0u64,
+                                state.lines_matched
+                            );
+                            match counted.matched_any {
+                                true -> {
+                                    state.matched_any = true;
+                                    state.lines_matched = counted.count;
+                                },
+                                false -> {}
+                            };
+                            base_line_num
+                        },
+                        is_regex_prefiltered && shared.plain_lines && (needle.length > 0u64 || |literal|::is_special_prefilter(shared.literal_searcher.scan_kind)) -> {
+                            mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
+                                matched_any: state.matched_any,
+                                streaming: state.streaming,
+                                deferred: state.deferred,
+                                resume_offset: state.resume_offset,
+                                chunk_start: state.chunk_start
+                            };
+                            |scan_dispatcher|::dispatch_scan_plain_regex::<|scan_dispatcher|::ChunkOutputSink>(
+                                content,
+                                needle,
+                                @shared.literal_searcher,
+                                @shared.program,
+                                dfa_ok,
+                                @mutable scratch[0u64],
+                                delim,
+                                delimiter_vec,
                                 quick_ok,
                                 prefix_step,
-                                need_span,
-                                0u64,
-                                0u64,
-                                base_line_num,
                                 writer,
                                 out_buf,
-                                state
-                            )
+                                @mutable sink_state
+                            );
+                            state.matched_any = sink_state.matched_any;
+                            state.deferred = sink_state.deferred;
+                            state.resume_offset = sink_state.resume_offset;
+                            base_line_num
+                        },
+                        _ -> {
+                            let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+                            let is_regex_direct: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT;
+                            let chunk_is_ascii: bool8 = match is_regex_direct && dfa_ok && !need_span && motif_plan.ready && shared.program.uses_unicode {
+                                true -> |unicode|::is_pure_ascii_avx2(content),
+                                false -> false
+                            };
+                            let use_motif_filter: bool8 = is_regex_direct && dfa_ok && !need_span && motif_plan.ready && (!shared.program.uses_unicode
+                                || chunk_is_ascii);
+                            match use_motif_filter {
+                                true ->
+                                    scan_motif_batches_chunk(
+                                        shared,
+                                        content,
+                                        motif_plan,
+                                        motif_candidates,
+                                        @mutable scratch[0u64],
+                                        dfa_ok,
+                                        chunk_is_ascii,
+                                        0u64,
+                                        base_line_num,
+                                        writer,
+                                        out_buf,
+                                        state
+                                    ),
+                                false ->
+                                    scan_hits_chunk_avx2(
+                                        shared,
+                                        content,
+                                        needle,
+                                        delim,
+                                        delimiter_vec,
+                                        dfa_ok,
+                                        scratch,
+                                        quick_ok,
+                                        prefix_step,
+                                        need_span,
+                                        0u64,
+                                        0u64,
+                                        base_line_num,
+                                        writer,
+                                        out_buf,
+                                        state
+                                    )
+                            }
+                        }
                     }
                 }
             }
@@ -824,7 +830,7 @@ machine scan_teddy_hits_chunk_avx2(
     delimiter_vec: @|simd|::Lanes<u8, 32>,
     teddy_pure: bool8,
     dfa_ok: bool8,
-    scratch: @mutable |rtypes|::RegexScratch,
+    scratch: @mutable [|rtypes|::RegexScratch],
     cursor: u64,
     line_num: u64,
     writer: @mutable |output|::OutputWriter,
@@ -872,7 +878,12 @@ machine scan_teddy_hits_chunk_avx2(
                             let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
                             match !need_span && span.start <= span.end && span.end <= content.length {
                                 true ->
-                                    match |regex|::is_match_line_prepared(@shared.program, scratch, @content[span.start..span.end], dfa_ok) {
+                                    match scratch.length > 0u64 && |regex|::is_match_line_prepared(
+                                            @shared.program,
+                                            @mutable scratch[0u64],
+                                            @content[span.start..span.end],
+                                            dfa_ok
+                                        ) {
                                         true -> |pftypes|::ChunkLineHit {
                                                 matched: true,
                                                 match_start: span.start,
@@ -998,7 +1009,7 @@ machine scan_hits_chunk_avx2(
     delim: u8,
     delimiter_vec: @|simd|::Lanes<u8, 32>,
     dfa_ok: bool8,
-    scratch: @mutable |rtypes|::RegexScratch,
+    scratch: @mutable [|rtypes|::RegexScratch],
     quick_ok: bool8,
     prefix_step: u64,
     need_span: bool8,
@@ -1030,8 +1041,8 @@ machine scan_hits_chunk_avx2(
                     };
                 },
                 |types|::FindOffsetResult::Found { offset } -> {
-                    let quick: u8 = match quick_ok {
-                        true -> |regex|::quick_check_prefix_hit(scratch, content, offset),
+                    let quick: u8 = match quick_ok && scratch.length > 0u64 {
+                        true -> |regex|::quick_check_prefix_hit(@scratch[0u64], content, offset),
                         false -> |rtypes|::PREFIX_HIT_FALLBACK
                     };
                     match {
@@ -1259,7 +1270,7 @@ machine verify_hit(
     line_end: u64,
     hit_offset: u64,
     needle: @[u8],
-    scratch: @mutable |rtypes|::RegexScratch,
+    scratch: @mutable [|rtypes|::RegexScratch],
     dfa_ok: bool8
 ) -> |pftypes|::ChunkLineHit
     requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
@@ -1301,9 +1312,9 @@ machine verify_hit(
             let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
             match !need_span {
                 true -> {
-                    match line_start <= line_end && line_end <= content.length && |regex|::is_match_line_from_hit(
+                    match scratch.length > 0u64 && line_start <= line_end && line_end <= content.length && |regex|::is_match_line_from_hit(
                             @shared.program,
-                            scratch,
+                            @mutable scratch[0u64],
                             @content[line_start..line_end],
                             hit_offset -| line_start,
                             dfa_ok
@@ -1329,7 +1340,7 @@ machine find_line_hit(
     line_start: u64,
     line_end: u64,
     search_start: u64,
-    scratch: @mutable |rtypes|::RegexScratch
+    scratch: @mutable [|rtypes|::RegexScratch]
 ) -> |pftypes|::ChunkLineHit
     requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
     terminates?
@@ -1357,13 +1368,17 @@ machine find_line_hit(
                     }
                 },
                 _ -> {
-                    match |regex|::find_in_line(@shared.program, scratch, line_slice, relative_start) {
-                        |types|::FindSpanResult::NotFound -> |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 },
-                        |types|::FindSpanResult::Found { start, end } ->
-                            |pftypes|::ChunkLineHit {
-                                matched: true,
-                                match_start: line_start +| start,
-                                match_end: line_start +| end
+                    match scratch.length > 0u64 {
+                        false -> |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 },
+                        true ->
+                            match |regex|::find_in_line(@shared.program, @mutable scratch[0u64], line_slice, relative_start) {
+                                |types|::FindSpanResult::NotFound -> |pftypes|::ChunkLineHit { matched: false, match_start: 0u64, match_end: 0u64 },
+                                |types|::FindSpanResult::Found { start, end } ->
+                                    |pftypes|::ChunkLineHit {
+                                        matched: true,
+                                        match_start: line_start +| start,
+                                        match_end: line_start +| end
+                                    }
                             }
                     }
                 }
@@ -1437,7 +1452,7 @@ machine count_line_matches(
     line_start: u64,
     line_end: u64,
     first: |pftypes|::ChunkLineHit,
-    scratch: @mutable |rtypes|::RegexScratch
+    scratch: @mutable [|rtypes|::RegexScratch]
 ) -> u64
     requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
     terminates?
@@ -1452,7 +1467,7 @@ machine count_line_matches(
         line_end: u64,
         previous_end: u64,
         current_hit: |pftypes|::ChunkLineHit,
-        scratch: @mutable |rtypes|::RegexScratch,
+        scratch: @mutable [|rtypes|::RegexScratch],
         total: u64
     ) -> u64
         requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
@@ -1539,7 +1554,7 @@ machine emit_only_matches(
     line_end: u64,
     line_num: u64,
     first: |pftypes|::ChunkLineHit,
-    scratch: @mutable |rtypes|::RegexScratch,
+    scratch: @mutable [|rtypes|::RegexScratch],
     writer: @mutable |output|::OutputWriter,
     out_buf: @mutable [u8],
     state: @mutable |pftypes|::ChunkFileState
@@ -1558,7 +1573,7 @@ machine emit_only_matches(
         line_num: u64,
         previous_end: u64,
         current_hit: |pftypes|::ChunkLineHit,
-        scratch: @mutable |rtypes|::RegexScratch,
+        scratch: @mutable [|rtypes|::RegexScratch],
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable |pftypes|::ChunkFileState

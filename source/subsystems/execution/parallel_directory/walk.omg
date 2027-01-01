@@ -18,6 +18,7 @@ use {omega}/language/core/collections/slice.omg as slices;
 use {omega}/language/core/hardware/x86_64.omg as x86;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/filesystem/mapping.omg as file_map;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use source/subsystems/matching/literal.omg;
 use {system}/virtual_memory/pages.omg;
@@ -1628,18 +1629,58 @@ public machine walk_and_search_subtree<const Simd: |pdsearch|::WorkerSimdMode, c
                 local.local_error = true;
             },
             true -> {
-                let deferred: bool8 = match shared.allow_big_file_defer && path.length > 0u64 && path.length <= 4096u64 {
-                    false -> false,
-                    true -> {
-                        let file_size: i64 = blocks? |fast_io|::PlatformFastIo::fast_get_file_size(file);
-                        file_size >= (|pdtypes|::BIG_FILE_MIN_BYTES as i64) && |pdqueues|::try_defer_big_file(shared, path)
-                    }
-                };
-                match deferred {
-                    true -> {
+                let file_size: i64 = blocks? |fast_io|::PlatformFastIo::fast_get_file_size(file);
+                let deferred: bool8 = shared.allow_big_file_defer && path.length > 0u64 && path.length <= 4096u64 && file_size >= (|pdtypes|::BIG_FILE_MIN_BYTES as i64)
+                    && |pdqueues|::try_defer_big_file(shared, path);
+                match {
+                    deferred -> {
                         blocks? |fast_io|::PlatformFastIo::fast_close_file(file);
                     },
-                    false -> {
+                    file_size >= 0x0010_0000i64 && file.raw > 0i64 -> {
+                        match blocks? |file_map|::map_read_slice(|fs|::File { handle: file.raw as u64 }) {
+                            |file_map|::MapReadResult::Ok { mapped } -> {
+                                let mapped_slice: @[u8] = |file_map|::as_read_slice(@mapped);
+                                |pdsearch|::search_worker_buffer::<Simd, NEEDS_AVX2>(mapped_slice, path, shared, local, writer, out_buf);
+                                _ = blocks? |file_map|::unmap_read_slice(move mapped);
+                                blocks? |fast_io|::PlatformFastIo::fast_close_file(file);
+                            },
+                            |file_map|::MapReadResult::Error -> {
+                                mutable state: |pdtypes|::FileState;
+                                let resume: u64 = blocks? stream_file(
+                                    @mutable file,
+                                    path,
+                                    shared,
+                                    local,
+                                    read_buf,
+                                    writer,
+                                    out_buf,
+                                    @mutable state,
+                                    0u64,
+                                    1u64,
+                                    true
+                                );
+                                match resume > 0u64 {
+                                    true ->
+                                        blocks? grow_record(
+                                            @mutable file,
+                                            path,
+                                            shared,
+                                            local,
+                                            writer,
+                                            out_buf,
+                                            @mutable state,
+                                            extend_record(read_buf),
+                                            read_buf.length,
+                                            resume
+                                        ),
+                                    false -> {}
+                                };
+                                blocks? |fast_io|::PlatformFastIo::fast_close_file(file);
+                                |pdsearch|::finalize_file(path, shared, writer, out_buf, @state, local);
+                            }
+                        };
+                    },
+                    _ -> {
                         mutable state: |pdtypes|::FileState;
                         let resume: u64 = blocks? stream_file(@mutable file, path, shared, local, read_buf, writer, out_buf, @mutable state, 0u64, 1u64, true);
                         match resume > 0u64 {

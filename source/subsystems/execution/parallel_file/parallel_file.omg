@@ -12,6 +12,7 @@ use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
 use source/subsystems/execution/parallel_file/chunk_scan.omg as pfscan;
 use source/subsystems/execution/parallel_file/types.omg as pftypes;
 use source/subsystems/matching/kernels/motif_filter.omg as motif;
+use source/subsystems/matching/kernels/pair_literal.omg as pair_lit;
 use source/subsystems/matching/kernels/types.omg as ktypes;
 use source/subsystems/matching/literal.omg;
 use source/subsystems/matching/regex.omg;
@@ -171,7 +172,7 @@ machine run_chunk_worker_with_slices(
                     let skip_scratch: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_PURE_LITERAL || shared.matcher_kind == |pdtypes|::MATCHER_TEDDY_PURE;
                     match skip_scratch {
                         true -> {
-                            mutable dummy_scratch: |rtypes|::RegexScratch;
+                            mutable empty_scratch: [|rtypes|::RegexScratch; 0];
                             let empty_plan: |motif|::MotifFilterPlan = |literal|::empty_motif_filter_plan();
                             mutable dummy_candidates: [|motif|::CandidateSpan; 1];
                             blocks? process_slices(
@@ -182,7 +183,7 @@ machine run_chunk_worker_with_slices(
                                 delim,
                                 @delimiter_vec,
                                 false,
-                                @mutable dummy_scratch,
+                                @mutable empty_scratch[..],
                                 @empty_plan,
                                 @mutable dummy_candidates[..],
                                 @mutable writer,
@@ -244,7 +245,7 @@ machine run_chunk_worker_with_slices(
                                                 delim,
                                                 @delimiter_vec,
                                                 dfa_ok,
-                                                @mutable scratch_slice[0u64],
+                                                scratch_slice,
                                                 @motif_plan,
                                                 @mutable motif_candidates[..],
                                                 @mutable writer,
@@ -297,7 +298,7 @@ machine run_chunk_worker_with_slices(
         delim: u8,
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
-        scratch: @mutable |rtypes|::RegexScratch,
+        scratch: @mutable [|rtypes|::RegexScratch],
         motif_plan: @|motif|::MotifFilterPlan,
         motif_candidates: @mutable [|motif|::CandidateSpan],
         writer: @mutable |output|::OutputWriter,
@@ -588,7 +589,7 @@ machine run_chunk_worker_with_slices(
         delim: u8,
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
-        scratch: @mutable |rtypes|::RegexScratch,
+        scratch: @mutable [|rtypes|::RegexScratch],
         motif_plan: @|motif|::MotifFilterPlan,
         motif_candidates: @mutable [|motif|::CandidateSpan],
         writer: @mutable |output|::OutputWriter,
@@ -674,7 +675,7 @@ machine run_chunk_worker_with_slices(
         delim: u8,
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
-        scratch: @mutable |rtypes|::RegexScratch,
+        scratch: @mutable [|rtypes|::RegexScratch],
         motif_plan: @|motif|::MotifFilterPlan,
         motif_candidates: @mutable [|motif|::CandidateSpan],
         writer: @mutable |output|::OutputWriter,
@@ -1020,7 +1021,7 @@ machine run_chunk_worker_with_slices(
         delim: u8,
         delimiter_vec: @|simd|::Lanes<u8, 32>,
         dfa_ok: bool8,
-        scratch: @mutable |rtypes|::RegexScratch,
+        scratch: @mutable [|rtypes|::RegexScratch],
         motif_plan: @|motif|::MotifFilterPlan,
         motif_candidates: @mutable [|motif|::CandidateSpan],
         writer: @mutable |output|::OutputWriter,
@@ -1204,6 +1205,20 @@ machine run_chunk_worker(
                         @mutable dummy_read[..],
                         @mutable dummy_out[..],
                         @mutable dummy_fmt[..]
+                    );
+                },
+                shared.has_mapped && shared.region_bytes <= 0x8000u64 -> {
+                    mutable dummy_read: [u8; 64];
+                    mutable sparse_out: [u8; 65536];
+                    mutable sparse_fmt: [u8; 16384];
+                    blocks? run_chunk_worker_with_slices(
+                        shared,
+                        worker_id,
+                        probe_handle,
+                        drain,
+                        @mutable dummy_read[..],
+                        @mutable sparse_out[..],
+                        @mutable sparse_fmt[..]
                     );
                 },
                 shared.has_mapped ->
@@ -1579,7 +1594,6 @@ public machine run_parallel_single_file(
                         shared.config = $config;
                         shared.matcher_kind = matcher_kind;
                         shared.case_insensitive = case_insensitive;
-                        shared.literal_searcher = literal_searcher;
                         match is_teddy {
                             true -> {
                                 shared.teddy_searcher = $teddy_searcher;
@@ -1595,6 +1609,21 @@ public machine run_parallel_single_file(
                                 _ = |slices|::copy_bytes_range(literal_bytes, @mutable shared.literal_bytes[..], 0u64, 0u64, literal_bytes.length);
                                 shared.literal_len = literal_bytes.length;
                             }
+                        };
+                        let cal_len: u64 = |pftypes|::min_u64(shared.literal_len, 256u64);
+                        shared.literal_searcher = match sample >= 0x1_0000u64 && (literal_searcher.scan_kind in |ktypes|::LiteralScanKind::ExactPair) {
+                            false -> literal_searcher,
+                            true ->
+                                match has_mapped {
+                                    true ->
+                                        |pair_lit|::calibrate_exact_pair_avx2(
+                                            @mapped_slice[0u64..sample],
+                                            @shared.literal_bytes[0u64..cal_len],
+                                            @literal_searcher
+                                        ),
+                                    false ->
+                                        |pair_lit|::calibrate_exact_pair_avx2(@probe_buf[0u64..sample], @shared.literal_bytes[0u64..cal_len], @literal_searcher)
+                                }
                         };
                         |pftypes|::copy_regex_program(@mutable shared.program, program);
                         _ = |slices|::copy_bytes_range(path, @mutable shared.path_bytes[..], 0u64, 0u64, path.length);

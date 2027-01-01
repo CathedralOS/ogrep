@@ -2149,6 +2149,255 @@ public machine verify_lanes_folded(
     }
 }
 
+data PartnerChoice [copy] {
+    best_index: u64;
+    best_hits: u64;
+}
+
+// Empirical 8 KiB sample calibration for ExactPair literals: when the static
+// byte-frequency pair produces > 8 candidate hits in the first 8 KiB of a
+// >= 64 KiB buffer (e.g. shared timestamps, JSON prefixes, or near-misses),
+// select the empirically rarest anchor byte in the sample and the partner byte
+// that minimizes joint pair hits. Zero-cost fast bailout (~250 ns) on normal inputs.
+public machine calibrate_exact_pair_avx2(
+    content: @[u8],
+    needle: @[u8],
+    searcher: @|ktypes|::LiteralSearcher
+) -> |ktypes|::LiteralSearcher
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    transition content.length >= 0x1_0000u64 {
+        true -> calibrate_exact_pair_sample_avx2(content, needle, searcher, 0x2000u64),
+        false -> $searcher
+    }
+}
+
+public machine calibrate_exact_pair_sample_avx2(
+    content: @[u8],
+    needle: @[u8],
+    searcher: @|ktypes|::LiteralSearcher,
+    max_sample_bytes: u64
+) -> |ktypes|::LiteralSearcher
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    reaches none
+{
+    let eligible: bool8 = (searcher.scan_kind in |ktypes|::LiteralScanKind::ExactPair) && content.length >= 64u64 && max_sample_bytes >= 64u64
+        && needle.length >= 3u64 && needle.length <= 64u64 && needle.length <= content.length && searcher.rare1_index < needle.length && searcher.rare2_index < needle.length;
+    let calibrated: |ktypes|::LiteralSearcher = match eligible {
+        false -> $searcher,
+        true -> {
+            let full_limit: u64 = (content.length - needle.length) + 1u64;
+            let sample_limit: u64 = match full_limit > max_sample_bytes {
+                true -> max_sample_bytes,
+                false -> full_limit
+            };
+            let static_hits: u64 = count_pair_hits_sample(
+                @content[searcher.rare1_index..],
+                @content[searcher.rare2_index..],
+                sample_limit,
+                0u64,
+                @searcher.rare1.first,
+                @searcher.rare2.first,
+                0u64
+            );
+            match static_hits <= 8u64 {
+                true -> $searcher,
+                false -> {
+                    let anchor_idx: u64 = pick_rarest_anchor(content, needle, sample_limit, 0u64, searcher.rare1_index, 0xFFFF_FFFF_FFFF_FFFFu64);
+                    let anchor_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(needle[anchor_idx]);
+                    let anchor_stream: @[u8] = @content[anchor_idx..];
+                    let partner_res: PartnerChoice = pick_best_partner(
+                        content,
+                        needle,
+                        anchor_stream,
+                        @anchor_vec,
+                        anchor_idx,
+                        sample_limit,
+                        0u64,
+                        searcher.rare2_index,
+                        static_hits,
+                        1u64
+                    );
+                    match partner_res.best_index < needle.length && partner_res.best_index != anchor_idx && partner_res.best_hits < static_hits {
+                        false -> $searcher,
+                        true -> {
+                            let b1: u8 = needle[anchor_idx];
+                            let b2: u8 = needle[partner_res.best_index];
+                            mutable updated: |ktypes|::LiteralSearcher = $searcher;
+                            updated.rare1_index = anchor_idx;
+                            updated.rare2_index = partner_res.best_index;
+                            updated.rare1_lo = b1;
+                            updated.rare1_hi = b1;
+                            updated.rare2_lo = b2;
+                            updated.rare2_hi = b2;
+                            updated.rare1 = |ktypes|::broadcast(|ktypes|::ByteSet { first: b1, second: b1 });
+                            updated.rare2 = |ktypes|::broadcast(|ktypes|::ByteSet { first: b2, second: b2 });
+                            updated
+                        }
+                    }
+                }
+            }
+        }
+    };
+    calibrated
+
+    machine count_byte_sample(
+        stream: @[u8],
+        limit: u64,
+        offset: u64,
+        target: @|simd|::Lanes<u8, 32>,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= limit && limit <= stream.length
+        reaches none
+        terminates by limit - offset
+    {
+        let has64: bool8 = limit >= 64u64 && offset <= limit - 64u64;
+        let next_total: u64 = match has64 {
+            true -> {
+                let eq0: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@|u8x32|::from_slice(stream, offset), target);
+                let eq1: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@|u8x32|::from_slice(stream, offset + 32u64), target);
+                let m0: u32 = |u8x32|::to_bitmask(@eq0);
+                let m1: u32 = |u8x32|::to_bitmask(@eq1);
+                let combined: u64 = (m0 as u64) | ((m1 as u64) << 32u64);
+                total +| (|integer|::count_ones_u64(combined) as u64)
+            },
+            false -> total
+        };
+        transition has64 {
+            true -> count_byte_sample(stream, limit, offset + 64u64, target, next_total),
+            false -> total
+        }
+    }
+
+    machine count_pair_hits_sample(
+        stream1: @[u8],
+        stream2: @[u8],
+        limit: u64,
+        offset: u64,
+        pattern1: @|simd|::Lanes<u8, 32>,
+        pattern2: @|simd|::Lanes<u8, 32>,
+        total: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires offset <= limit && limit <= stream1.length && limit <= stream2.length
+        reaches none
+        terminates by limit - offset
+    {
+        let has64: bool8 = limit >= 64u64 && offset <= limit - 64u64;
+        let next_total: u64 = match has64 {
+            true -> {
+                let eq1_0: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@|u8x32|::from_slice(stream1, offset), pattern1);
+                let eq2_0: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@|u8x32|::from_slice(stream2, offset), pattern2);
+                let hit0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@eq1_0, @eq2_0);
+                let eq1_1: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@|u8x32|::from_slice(stream1, offset + 32u64), pattern1);
+                let eq2_1: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@|u8x32|::from_slice(stream2, offset + 32u64), pattern2);
+                let hit1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@eq1_1, @eq2_1);
+                let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@hit0, @hit1);
+                match |ktypes|::is_zero_u8x32(@any) {
+                    true -> total,
+                    false -> {
+                        let m0: u32 = |u8x32|::to_bitmask(@hit0);
+                        let m1: u32 = |u8x32|::to_bitmask(@hit1);
+                        let combined: u64 = (m0 as u64) | ((m1 as u64) << 32u64);
+                        total +| (|integer|::count_ones_u64(combined) as u64)
+                    }
+                }
+            },
+            false -> total
+        };
+        transition has64 {
+            true -> count_pair_hits_sample(stream1, stream2, limit, offset + 64u64, pattern1, pattern2, next_total),
+            false -> total
+        }
+    }
+
+    machine pick_rarest_anchor(
+        content: @[u8],
+        needle: @[u8],
+        sample_limit: u64,
+        index: u64,
+        best_index: u64,
+        best_freq: u64
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires needle.length >= 3u64 && content.length >= needle.length && index <= needle.length && best_index < needle.length
+        requires sample_limit <= (content.length - needle.length) + 1u64
+        ensures result < needle.length
+        reaches none
+        terminates by needle.length - index
+    {
+        let freq: u64 = match index < needle.length {
+            true -> {
+                let cand_stream: @[u8] = @content[index..];
+                match sample_limit <= cand_stream.length {
+                    true -> {
+                        let target: |simd|::Lanes<u8, 32> = |u8x32|::splat(needle[index]);
+                        count_byte_sample(cand_stream, sample_limit, 0u64, @target, 0u64)
+                    },
+                    false -> best_freq
+                }
+            },
+            false -> best_freq
+        };
+        let beats: bool8 = index < needle.length && (freq < best_freq || (freq == best_freq && |ktypes|::rank(needle[index], false) < |ktypes|::rank(
+            needle[best_index],
+            false
+        )));
+        transition {
+            index == needle.length -> best_index,
+            beats -> pick_rarest_anchor(content, needle, sample_limit, index + 1u64, index, freq),
+            _ -> pick_rarest_anchor(content, needle, sample_limit, index + 1u64, best_index, best_freq)
+        }
+    }
+
+    machine pick_best_partner(
+        content: @[u8],
+        needle: @[u8],
+        anchor_stream: @[u8],
+        anchor_vec: @|simd|::Lanes<u8, 32>,
+        anchor_idx: u64,
+        sample_limit: u64,
+        index: u64,
+        best_index: u64,
+        best_hits: u64,
+        best_adj: u64
+    ) -> PartnerChoice
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires needle.length >= 3u64 && content.length >= needle.length && index <= needle.length && anchor_idx < needle.length && best_index < needle.length
+        requires sample_limit <= anchor_stream.length && sample_limit <= (content.length - needle.length) + 1u64
+        reaches none
+        terminates by needle.length - index
+    {
+        let valid_cand: bool8 = index < needle.length && index != anchor_idx;
+        let hits: u64 = match valid_cand {
+            true -> {
+                let cand_stream: @[u8] = @content[index..];
+                match sample_limit <= cand_stream.length {
+                    true -> {
+                        let cand_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(needle[index]);
+                        count_pair_hits_sample(anchor_stream, cand_stream, sample_limit, 0u64, anchor_vec, @cand_vec, 0u64)
+                    },
+                    false -> best_hits
+                }
+            },
+            false -> best_hits
+        };
+        let is_adj: u64 = match valid_cand && (index +| 1u64 == anchor_idx || anchor_idx +| 1u64 == index) {
+            true -> 1u64,
+            false -> 0u64
+        };
+        let beats: bool8 = valid_cand && (hits < best_hits || (hits == best_hits && is_adj < best_adj));
+        transition {
+            index == needle.length -> PartnerChoice { best_index: best_index, best_hits: best_hits },
+            beats -> pick_best_partner(content, needle, anchor_stream, anchor_vec, anchor_idx, sample_limit, index + 1u64, index, hits, is_adj),
+            _ -> pick_best_partner(content, needle, anchor_stream, anchor_vec, anchor_idx, sample_limit, index + 1u64, best_index, best_hits, best_adj)
+        }
+    }
+}
+
 machine skip_past_delimiter_avx2(
     haystack: @[u8],
     offset: u64,
@@ -2161,7 +2410,40 @@ machine skip_past_delimiter_avx2(
     reaches none
     terminates by haystack.length - offset
 {
-    let has32: bool8 = haystack.length - offset >= 32u64;
+    let remaining: u64 = haystack.length - offset;
+    let has64: bool8 = remaining >= 64u64;
+    let has32: bool8 = !has64 && remaining >= 32u64;
+    let step64: u64 = match has64 {
+        false -> 0u64,
+        true -> {
+            let eq0: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@|u8x32|::from_slice(haystack, offset), delimiter_vec);
+            let eq1: |simd|::Lanes<u8, 32> = |u8x32|::equal_mask(@|u8x32|::from_slice(haystack, offset + 32u64), delimiter_vec);
+            let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@eq0, @eq1);
+            match |ktypes|::is_zero_u8x32(@any) {
+                true -> 0u64,
+                false -> {
+                    let m0: u32 = |u8x32|::to_bitmask(@eq0);
+                    match m0 != 0u32 {
+                        true -> {
+                            let tz0: u64 = |integer|::trailing_zeros_u32(m0) as u64;
+                            match tz0 < 32u64 {
+                                true -> tz0 + 1u64,
+                                false -> 0u64
+                            }
+                        },
+                        false -> {
+                            let m1: u32 = |u8x32|::to_bitmask(@eq1);
+                            let tz1: u64 = |integer|::trailing_zeros_u32(m1) as u64;
+                            match m1 != 0u32 && tz1 < 32u64 {
+                                true -> 33u64 + tz1,
+                                false -> 0u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
     let mask32: u32 = match has32 {
         true -> |u8x32|::to_bitmask(@|u8x32|::equal_mask(@|u8x32|::from_slice(haystack, offset), delimiter_vec)),
         false -> 0u32
@@ -2174,9 +2456,11 @@ machine skip_past_delimiter_avx2(
         true -> offset + tz + 1u64,
         false -> haystack.length
     };
-    let scalar_hit: bool8 = !has32 && offset < haystack.length && haystack[offset] == delimiter;
+    let scalar_hit: bool8 = !has64 && !has32 && offset < haystack.length && haystack[offset] == delimiter;
     transition {
         offset >= haystack.length -> haystack.length,
+        has64 && step64 > 0u64 && step64 <= 64u64 -> offset + step64,
+        has64 -> skip_past_delimiter_avx2(haystack, offset + 64u64, delimiter, delimiter_vec),
         has32 && mask32 != 0u32 -> next_after_delim,
         has32 -> skip_past_delimiter_avx2(haystack, offset + 32u64, delimiter, delimiter_vec),
         scalar_hit -> offset + 1u64,
@@ -2195,8 +2479,8 @@ data DenseHitResult [copy] {
     found: bool8;
 }
 
-// Register-lean 32B dense probing leaf: scans up to 16 consecutive 32B chunks
-// (512B) without carrying delimiter/count/max state across iterations.
+// Register-lean 64B (2x32B) dense probing leaf: scans up to 8 consecutive 64B
+// chunks (512B) using vptest fast-skip so misses avoid vpmovmskb latency.
 machine find_exact_pair_dense_32(
     haystack: @[u8],
     needle: @[u8],
@@ -2214,10 +2498,29 @@ machine find_exact_pair_dense_32(
     terminates by limit - offset
     reaches none
 {
-    let has32: bool8 = misses < 16u64 && limit >= 32u64 && offset <= limit - 32u64;
+    let has64: bool8 = misses < 8u64 && limit >= 64u64 && offset <= limit - 64u64;
+    let has32: bool8 = !has64 && misses < 8u64 && limit >= 32u64 && offset <= limit - 32u64;
     mutable hit: u64 = |ktypes|::VERIFY_NOT_FOUND;
-    match has32 {
-        true -> {
+    match {
+        has64 -> {
+            let b1_0: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream1, offset);
+            let b2_0: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream2, offset);
+            let m0: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::equal_mask(@b1_0, pattern1), @|u8x32|::equal_mask(@b2_0, pattern2));
+            let b1_1: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream1, offset + 32u64);
+            let b2_1: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream2, offset + 32u64);
+            let m1: |simd|::Lanes<u8, 32> = |u8x32|::bit_and(@|u8x32|::equal_mask(@b1_1, pattern1), @|u8x32|::equal_mask(@b2_1, pattern2));
+            let any: |simd|::Lanes<u8, 32> = |u8x32|::bit_or(@m0, @m1);
+            match |ktypes|::is_zero_u8x32(@any) {
+                true -> {},
+                false -> {
+                    let bits0: u32 = |u8x32|::to_bitmask(@m0);
+                    let bits1: u32 = |u8x32|::to_bitmask(@m1);
+                    let combined: u64 = (bits0 as u64) | ((bits1 as u64) << 32u64);
+                    hit = verify_lanes_exact(haystack, needle, offset, combined);
+                }
+            };
+        },
+        has32 -> {
             let b1: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream1, offset);
             let b2: |simd|::Lanes<u8, 32> = |u8x32|::from_slice(stream2, offset);
             let m: u32 = |u8x32|::to_bitmask(@|u8x32|::bit_and(@|u8x32|::equal_mask(@b1, pattern1), @|u8x32|::equal_mask(@b2, pattern2)));
@@ -2226,17 +2529,18 @@ machine find_exact_pair_dense_32(
                 false -> |ktypes|::VERIFY_NOT_FOUND
             };
         },
-        false -> {}
+        _ -> {}
     };
     transition {
-        !has32 -> DenseHitResult { offset: offset, found: false },
+        !has64 && !has32 -> DenseHitResult { offset: offset, found: false },
         hit != |ktypes|::VERIFY_NOT_FOUND -> DenseHitResult { offset: hit, found: true },
+        has64 -> find_exact_pair_dense_32(haystack, needle, stream1, stream2, limit, offset + 64u64, misses +| 1u64, pattern1, pattern2),
         _ -> find_exact_pair_dense_32(haystack, needle, stream1, stream2, limit, offset + 32u64, misses +| 1u64, pattern1, pattern2)
     }
 }
 
 // Outer dense line-counter loop: calls register-lean `find_exact_pair_dense_32`
-// once per matching line, skips past `\n` with an inline 32B check, and returns
+// once per matching line, skips past `\n` with a 64B AVX2 check, and returns
 // to the 128B `pair32_exact` sparse scanner if 512B pass with no hit.
 machine count_dense_exact_pair_32(
     haystack: @[u8],
@@ -2287,7 +2591,7 @@ machine count_dense_exact_pair_32(
                     };
                 },
                 limit >= 32u64 && probe.offset <= limit - 32u64 -> {
-                    // 16 consecutive 32B misses (512B): hand back to 128B sparse scanner.
+                    // 8 consecutive 64B misses (512B): hand back to 128B sparse scanner.
                     next_offset = probe.offset;
                     finished = false;
                 },
