@@ -41,7 +41,7 @@ public machine build_tool_args(
     let is_patfile: bool8 = (flags & |types|::FLAG_PATTERN_FILE) != 0u32;
     match tool_id {
         0u64 -> {
-            // ogrep: full-word flags only.
+            // holygrep: full-word flags only.
             count = push_arg(args_out, count, "--color=never");
             count = push_arg(args_out, count, "--no-heading");
             match single_thread {
@@ -558,32 +558,32 @@ public machine benchmark_single_case(
         @mutable samples_4
     );
 
-    record_quartiles(@mutable samples_0, rounds, |types|::TOOL_OGREP, @mutable out);
+    record_quartiles(@mutable samples_0, rounds, |types|::TOOL_HOLYGREP, @mutable out);
     record_quartiles(@mutable samples_1, rounds, |types|::TOOL_BGREP, @mutable out);
     record_quartiles(@mutable samples_2, rounds, |types|::TOOL_RG, @mutable out);
     record_quartiles(@mutable samples_3, rounds, |types|::TOOL_UGREP, @mutable out);
     record_quartiles(@mutable samples_4, rounds, |types|::TOOL_RAWGREP, @mutable out);
 
-    // Verify parity: ogrep vs rg (primary oracle), falling back to bgrep if rg unavailable.
+    // Verify parity: holygrep vs rg (primary oracle), falling back to bgrep if rg unavailable.
     let ref_id: u64 = match {
         out.valid[|types|::TOOL_RG] -> |types|::TOOL_RG,
         out.valid[|types|::TOOL_BGREP] -> |types|::TOOL_BGREP,
         _ -> |types|::TOOL_COUNT
     };
-    match out.valid[|types|::TOOL_OGREP] && ref_id < |types|::TOOL_COUNT {
+    match out.valid[|types|::TOOL_HOLYGREP] && ref_id < |types|::TOOL_COUNT {
         true -> {
             out.parity_checked = true;
-            let rc_ok: bool8 = out.exit_codes[|types|::TOOL_OGREP] == out.exit_codes[ref_id];
+            let rc_ok: bool8 = out.exit_codes[|types|::TOOL_HOLYGREP] == out.exit_codes[ref_id];
             let og_content: u64 = match spec.is_dir && (spec.flags & |types|::FLAG_CONTEXT_2) != 0u32 {
-                true -> out.out_lines[|types|::TOOL_OGREP] -| out.out_sep_lines[|types|::TOOL_OGREP],
-                false -> out.out_lines[|types|::TOOL_OGREP]
+                true -> out.out_lines[|types|::TOOL_HOLYGREP] -| out.out_sep_lines[|types|::TOOL_HOLYGREP],
+                false -> out.out_lines[|types|::TOOL_HOLYGREP]
             };
             let ref_content: u64 = match spec.is_dir && (spec.flags & |types|::FLAG_CONTEXT_2) != 0u32 {
                 true -> out.out_lines[ref_id] -| out.out_sep_lines[ref_id],
                 false -> out.out_lines[ref_id]
             };
             let lines_ok: bool8 = og_content == ref_content;
-            let exact_ok: bool8 = out.out_bytes[|types|::TOOL_OGREP] == out.out_bytes[ref_id] && out.out_hash[|types|::TOOL_OGREP] == out.out_hash[ref_id];
+            let exact_ok: bool8 = out.out_bytes[|types|::TOOL_HOLYGREP] == out.out_bytes[ref_id] && out.out_hash[|types|::TOOL_HOLYGREP] == out.out_hash[ref_id];
             out.parity_ok = match spec.is_dir {
                 true -> rc_ok && lines_ok,
                 false -> rc_ok && lines_ok && exact_ok
@@ -759,7 +759,7 @@ public machine benchmark_single_case(
         match round_index == rounds {
             true -> {},
             false -> {
-                samples_0[round_index] = blocks? time_one_tool(|types|::TOOL_OGREP, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_OGREP]);
+                samples_0[round_index] = blocks? time_one_tool(|types|::TOOL_HOLYGREP, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_HOLYGREP]);
                 samples_1[round_index] = blocks? time_one_tool(|types|::TOOL_BGREP, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_BGREP]);
                 samples_2[round_index] = blocks? time_one_tool(|types|::TOOL_RG, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_RG]);
                 samples_3[round_index] = blocks? time_one_tool(|types|::TOOL_UGREP, spec, reg, target_path, single_thread, out.valid[|types|::TOOL_UGREP]);

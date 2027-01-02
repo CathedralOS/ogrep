@@ -1,4 +1,4 @@
-// Leaf POD contracts shared across `ogrep`. Every subsystem
+// Leaf POD contracts shared across `holygrep`. Every subsystem
 // (`matching/`, `traversal/`, `platform/`, `execution/`) and `application/`
 // imports downward from here so no subsystem ever has to import upward or
 // create a cycle just to share search options, result spans, error codes, or

@@ -13,7 +13,7 @@ use {system}/console/stderr.omg;
 public machine write_version()
     reaches |proc_auth|::StandardOutput
 {
-    |console|::Console::write_line("ogrep 0.1.0");
+    |console|::Console::write_line("holygrep 0.1.0");
 }
 
 public machine write_error_line(
@@ -21,7 +21,7 @@ public machine write_error_line(
 )
     reaches |proc_auth|::StandardError
 {
-    |stderr|::ErrorConsole::write("ogrep: ");
+    |stderr|::ErrorConsole::write("holygrep: ");
     |stderr|::ErrorConsole::write_line(message);
 }
 

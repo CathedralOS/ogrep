@@ -1,4 +1,4 @@
-// Shared pure-safe utilities for `ogrep-tools`: byte-slice builders, path
+// Shared pure-safe utilities for `holygrep-tools`: byte-slice builders, path
 // joins, `PATH` executable resolution, parent-creating file writers, and
 // portable `ConsoleProcessService` subprocess launch with stdout/stderr capture.
 

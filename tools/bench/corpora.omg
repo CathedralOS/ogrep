@@ -91,7 +91,7 @@ public machine ensure_tarball_corpus(
 public machine prepare_real_corpora(
     curl_exe: @[u8],
     tar_exe: @[u8],
-    ogrep_exe: @[u8],
+    holygrep_exe: @[u8],
     cache_dir: @[u8],
     allow_fetch: bool8,
     suite_kind: u64,
@@ -109,7 +109,7 @@ public machine prepare_real_corpora(
             let outcome: |fetcher|::CorpusOutcome = blocks? |fetcher|::fetch_linux_corpus(
                 curl_exe,
                 tar_exe,
-                ogrep_exe,
+                holygrep_exe,
                 cache_dir,
                 allow_fetch,
                 need_single,

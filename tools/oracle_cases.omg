@@ -1,4 +1,4 @@
-// Complete 238-case differential test catalog for `ogrep-tools oracle`.
+// Complete 238-case differential test catalog for `holygrep-tools oracle`.
 // Organized by feature tier: literals & flags, regex engine, multi-pattern &
 // pattern files, directory traversal & ignore precedence, columns/offsets/
 // headings/replace/passthrough, multiline/JSON/stats, Slim Teddy & Unicode,

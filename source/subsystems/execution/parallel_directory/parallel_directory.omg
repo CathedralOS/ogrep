@@ -1,4 +1,4 @@
-// Multi-core work-stealing directory search coordinator for `ogrep`.
+// Multi-core work-stealing directory search coordinator for `holygrep`.
 //
 // Module layout under `source/subsystems/execution/parallel_directory/`:
 //   - parallel_directory.omg : `ParallelThreadPlatform`, `parallel_worker_main`,

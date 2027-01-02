@@ -1,25 +1,25 @@
-# ogrep
+# HolyGrep
 
-`ogrep` searches files, directory trees, and standard input with literal strings, multi-literal alternations, or regular expressions. It is written in pure safe **Omega** — **proved crash-free at compile time, zero `RawMemory`, and zero assembly** — cross-compiles to standalone native binaries for **Windows, Linux, and macOS on x86-64 and Arm64**, and is engineered from measured OS and hardware ceilings upward.
+**HolyGrep** (`holygrep`) searches files, directory trees, and standard input with literal strings, multi-literal alternations, or regular expressions. It is written in pure safe **Omega** — **proved crash-free at compile time, zero `RawMemory`, and zero assembly** — cross-compiles to standalone native binaries for **Windows, Linux, and macOS on x86-64 and Arm64**, and is engineered from measured OS and hardware ceilings upward.
 
-![ogrep vs bgrep & ripgrep 16](assets/ogrep_all_benches_side_by_side.png)
+![HolyGrep vs bgrep & ripgrep 16](assets/holygrep_all_benches_side_by_side.png)
 
 <details>
 <summary>More launch benchmark &amp; safety slides (per-OS hero, real-world repositories, single-core comparison, compile-time proof)</summary>
 
-![ogrep — 50.5 GB/s on a laptop](assets/ogrep_hero.png)
-![Real-world codebase throughput](assets/ogrep_codebases.png)
-![Single-core comparison](assets/ogrep_single_core.png)
-![Proved crash-free without unsafe memory or assembly](assets/ogrep_verified_safety.png)
+![HolyGrep — 50.5 GB/s on a laptop](assets/holygrep_hero.png)
+![Real-world codebase throughput](assets/holygrep_codebases.png)
+![Single-core comparison](assets/holygrep_single_core.png)
+![Proved crash-free without unsafe memory or assembly](assets/holygrep_verified_safety.png)
 
 </details>
 
 ```text
-ogrep [OPTIONS] PATTERN [PATH ...]
-ogrep [OPTIONS] --pattern PATTERN ... [PATH ...]
-ogrep [OPTIONS] --pattern-file PATH ... [PATH ...]
-ogrep --list-files [OPTIONS] [PATH ...]
-ogrep --list-types
+holygrep [OPTIONS] PATTERN [PATH ...]
+holygrep [OPTIONS] --pattern PATTERN ... [PATH ...]
+holygrep [OPTIONS] --pattern-file PATH ... [PATH ...]
+holygrep --list-files [OPTIONS] [PATH ...]
+holygrep --list-types
 ```
 
 Use **full-word flags only**. Single-letter options such as `-i`, `-l`, `-c`, `-r`, `-U`, `-b`, and `-p`, short-flag clusters, and a bare `-` are rejected with exit code `2`. Supply values as `--flag VALUE` or `--flag=VALUE`. Use `--` before a positional argument beginning with a dash.
@@ -32,7 +32,7 @@ With no paths, a terminal search starts in the current directory. Piped input is
 
 All numbers below are measured end-to-end CLI wall times (including process startup, file I/O, search, and output formatting) against official prebuilt release binaries:
 
-- **`ogrep`:** `v0.1.0`, full UTF-8 Unicode enabled by default
+- **`holygrep`:** `v0.1.0`, full UTF-8 Unicode enabled by default
 - **`ripgrep 16.0.0`:** official release (`rev 669cb4c755`), tested in both default Unicode mode and `--no-unicode` ASCII mode
 - **`ripgrep 14.1.1`:** official Windows MSVC release (included in the Windows 4-way sweep)
 - **`bgrep 0.1.9`:** official release (`anoma.ly/release/bgrep/cli/stable.json`)
@@ -45,7 +45,7 @@ Read these conditions before drawing conclusions from any row:
 2. **Output redirected to `/dev/null` (`NUL` on Windows):** Every tool still formats every matching line and executes every `write`/`WriteFile` syscall; redirecting to null avoids capping all tools at the benchmark harness's parent-process pipe reader.
 3. **Interleaved round-robin execution:** Within every table, all tools are executed back-to-back in interleaved rounds (`5` rounds on `torvalds/linux v6.12`, `7` rounds on Windows) and reported by **median** so transient host load affects every competitor equally.
 4. **Exact output parity verified before timing:** Every single-file row verified **exact SHA-256 stdout parity** against `rg 16.0.0`; every directory-tree row verified **exact matching line count** (and sorted-line SHA-256 on Windows).
-5. **Single-file multithreading caveat:** `ripgrep` intentionally runs **1 thread** on a single file, whereas both `ogrep` and `bgrep` parallelize large single files across threads. Always check the **`1T` (`--threads 1` vs `-j1`)** rows for strict single-core comparisons and the **`torvalds/linux v6.12` directory** tables for multi-file parallel scaling.
+5. **Single-file multithreading caveat:** `ripgrep` intentionally runs **1 thread** on a single file, whereas both `holygrep` and `bgrep` parallelize large single files across threads. Always check the **`1T` (`--threads 1` vs `-j1`)** rows for strict single-core comparisons and the **`torvalds/linux v6.12` directory** tables for multi-file parallel scaling.
 6. **Live host contention recorded candidly:**
    - **Windows 7950X:** Desktop with light ambient activity during the 19-case 4-way sweep (and quiet-host 1.08 GB 1T A/B reaching `7.35 GB/s` rare / `7.15 GB/s` common = **96%** of raw `7.69 GB/s` 1 MiB `ReadFile(SEQ)` ceiling).
    - **Linux (x86-64 KVM host):** Quiet host (`loadavg 0.47` during the 86,668-file kernel tree sweep; `loadavg 4.31` during the `1.05 GB` single-file sweep).
@@ -53,9 +53,9 @@ Read these conditions before drawing conclusions from any row:
 
 ### Test Machines & Measured Raw Hardware Ceilings
 
-Before optimizing `ogrep`, we measured the literal single-process OS and DRAM ceilings on each host using standalone C/Rust probes on a `1.075 GB` warm-cache file:
+Before optimizing `holygrep`, we measured the literal single-process OS and DRAM ceilings on each host using standalone C/Rust probes on a `1.075 GB` warm-cache file:
 
-| Host | CPU / Memory / OS | Warm-PTE DRAM Ceiling | Cold-Process OS Read Ceiling (`pread` / `ReadFile`) | Cold-Process `mmap` (with page faults) | `ogrep` End-to-End Peak (% of OS Ceiling) |
+| Host | CPU / Memory / OS | Warm-PTE DRAM Ceiling | Cold-Process OS Read Ceiling (`pread` / `ReadFile`) | Cold-Process `mmap` (with page faults) | `holygrep` End-to-End Peak (% of OS Ceiling) |
 |---|---|---:|---:|---:|---:|
 | **Windows x86-64** | AMD Ryzen 9 7950X (16C/32T, 2×32 MiB L3 CCDs, AVX2/AVX-512BW), 126.9 GiB RAM, Windows 11 Build 26300 | `38.0 GB/s` | `15.09 GB/s` unpinned<br>**`21.66 GB/s`** single-L3 CCD (`0xffff`)<br>**`7.69 GB/s`** 1T (1 MiB `SEQ`) | `5.7–7.8 GB/s`<br>(`263,089` faults) | **`23.30 GB/s`** MT / **`7.35 GB/s`** 1T (**96–100%** of Windows `ReadFile` walls) |
 | **Linux x86-64** | AMD Ryzen 9 5950X (16 vCPU KVM guest, Zen 3, AVX2), 11 GiB RAM, Ubuntu 24.04.5 LTS (`Linux 6.8.0-151`) | `36.9 GB/s` | **`32.21 GB/s`** MT<br>**`10.79 GB/s`** 1T (256 KiB) | `18.18 GB/s`<br>(`16,424` faults) | **`32.08 GB/s`** MT / **`11.38 GB/s`** 1T (**99.6–100%** of Linux `pread`/`read` walls) |
@@ -63,7 +63,7 @@ Before optimizing `ogrep`, we measured the literal single-process OS and DRAM ce
 
 > **Why cold `mmap` lost on every OS:** For a one-shot CLI process, mapping a 1 GB file incurs `16k`–`263k` minor page faults (and `munmap` TLB shootdowns) before scanning even finishes. Repeated `pread`/`NtReadFile` into L2-resident reusable worker buffers incurred `20`–`2,700` total faults and beat cold `mmap` by **1.4×–2.8×** on every tested OS.
 >
-> **Why Windows jumped +44% with single-L3-CCD pinning:** On dual-CCD Ryzen CPUs (like the 7950X), unpinned threads reading the same file across both 32 MiB L3 chiplets bounce Windows Cache Manager / `NTFS.sys` locks across the Infinity Fabric (`15.09 GB/s` raw `ReadFile`, `136.9 ms` NTFS directory walk). `ogrep` dynamically queries `GetLogicalProcessorInformationEx(RelationCache, Level 3)` at startup and, when multiple L3 domains exist with `>= 4` logical CPUs per domain, pins its worker pool to the first L3 domain via `SetThreadAffinityMask` (`21.66 GB/s` raw `ReadFile`, `105.1 ms` NTFS walk). On single-L3 CPUs or VMs this is a clean no-op.
+> **Why Windows jumped +44% with single-L3-CCD pinning:** On dual-CCD Ryzen CPUs (like the 7950X), unpinned threads reading the same file across both 32 MiB L3 chiplets bounce Windows Cache Manager / `NTFS.sys` locks across the Infinity Fabric (`15.09 GB/s` raw `ReadFile`, `136.9 ms` NTFS directory walk). `holygrep` dynamically queries `GetLogicalProcessorInformationEx(RelationCache, Level 3)` at startup and, when multiple L3 domains exist with `>= 4` logical CPUs per domain, pins its worker pool to the first L3 domain via `SetThreadAffinityMask` (`21.66 GB/s` raw `ReadFile`, `105.1 ms` NTFS walk). On single-L3 CPUs or VMs this is a clean no-op.
 
 ---
 
@@ -78,7 +78,7 @@ tar -xf linux-6.12.tar.xz
 
 #### Linux (`x86_64`, Ryzen 9 5950X 16-vCPU KVM) — `torvalds/linux v6.12` Directory Tree (`86,668` files, `1.476 GB`, `loadavg 0.47`, **6/6 sweep over `bgrep` & `rg 16`**)
 
-| Workload | Pattern | **`ogrep`** | `bgrep 0.1.9` | `rg 16.0.0` | `rg 16 --no-unicode` | vs `bgrep` | vs `rg 16` | Lines (`og/rg`) |
+| Workload | Pattern | **`holygrep`** | `bgrep 0.1.9` | `rg 16.0.0` | `rg 16 --no-unicode` | vs `bgrep` | vs `rg 16` | Lines (`hg/rg`) |
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | **rare** | `PM_QOS_NONEXISTENT_SYMBOL_42` | **89.9 ms** (`964k f/s`) | 95.5 ms | 135.2 ms | 135.4 ms | **1.06× faster** | **1.50× faster** | `0/0` |
 | **count-lines** | `EXPORT_SYMBOL_GPL` | **94.1 ms** (`921k f/s`) | 105.9 ms | 142.4 ms | 143.7 ms | **1.13× faster** | **1.51× faster** | `3,481/3,481` |
@@ -87,11 +87,11 @@ tar -xf linux-6.12.tar.xz
 | **regex** | `\bstatic\s+inline\s+[a-z_]+\(` | **103.6 ms** (`836k f/s`) | 109.1 ms | 150.1 ms | 150.9 ms | **1.05× faster** | **1.45× faster** | `122/122` |
 | **4-way Teddy** | `spin_lock_irqsave\|mutex_lock_interruptible\|rcu_read_lock\|down_read_trylock` | **104.1 ms** (`833k f/s`) | 108.8 ms | 149.6 ms | 150.2 ms | **1.05× faster** | **1.44× faster** | `24,207/24,207` |
 
-*(Linux `--list-files` on `linux-6.12` runs in `23.4 ms` (`3.70M files/sec` vs `rg 52.0 ms`); across all 86,668 files, `ogrep` makes `285,684` total syscalls vs `bgrep 380,247` and incurs `1,890` minor page faults vs `bgrep 3,703` / `rg 6,252`.)*
+*(Linux `--list-files` on `linux-6.12` runs in `23.4 ms` (`3.70M files/sec` vs `rg 52.0 ms`); across all 86,668 files, `holygrep` makes `285,684` total syscalls vs `bgrep 380,247` and incurs `1,890` minor page faults vs `bgrep 3,703` / `rg 6,252`.)*
 
 #### Linux (`x86_64`) — `1.050 GB` `linux_kernel_1g.c` (`loadavg 4.31`, **12/12 sweep over `bgrep` & `rg 16`**)
 
-| Workload | **`ogrep`** | `bgrep 0.1.9` | `rg 16.0.0` *(1T)* | `rg 16 --no-unicode` *(1T)* | vs `bgrep` | vs `rg 16` | Parity |
+| Workload | **`holygrep`** | `bgrep 0.1.9` | `rg 16.0.0` *(1T)* | `rg 16 --no-unicode` *(1T)* | vs `bgrep` | vs `rg 16` | Parity |
 |---|---:|---:|---:|---:|---:|---:|---|
 | **1G count-lines (MT)** | **32.08 GB/s** | 25.18 GB/s | 7.55 GB/s | 7.48 GB/s | **1.27× faster** | **4.25× faster** | EXACT |
 | **1G ignore-case (MT)** | **30.15 GB/s** | 18.23 GB/s | 6.05 GB/s | 6.10 GB/s | **1.65× faster** | **4.99× faster** | EXACT |
@@ -108,7 +108,7 @@ tar -xf linux-6.12.tar.xz
 
 #### Apple M4 (`macos_arm64`, 10C) — `torvalds/linux v6.12` Directory Tree (`86,655` files, **`loadavg 2.66`**, **6/6 sweep over `bgrep` & `rg 16`**)
 
-| Workload | **`ogrep`** | `bgrep 0.1.9` | `rg 16.0.0` | `rg 16 --no-unicode` | vs `bgrep` | vs `rg 16` | Lines (`og/rg`) |
+| Workload | **`holygrep`** | `bgrep 0.1.9` | `rg 16.0.0` | `rg 16 --no-unicode` | vs `bgrep` | vs `rg 16` | Lines (`hg/rg`) |
 |---|---:|---:|---:|---:|---:|---:|---|
 | **count-lines** | **629.3 ms** (`138k f/s`) | 631.4 ms | 644.7 ms | 621.2 ms | **1.00×** | **1.02× faster** | `3,480/3,480` |
 | **rare** | **629.9 ms** (`138k f/s`) | 656.9 ms | 639.9 ms | 617.3 ms | **1.04× faster** | **1.02× faster** | `0/0` |
@@ -119,7 +119,7 @@ tar -xf linux-6.12.tar.xz
 
 #### Apple M4 (`macos_arm64`) — `1.050 GB` `linux_kernel_1g.c` (**`loadavg 10.30`**, **12/12 sweep over BOTH `bgrep` & `rg 16`**)
 
-| Workload | **`ogrep`** | `bgrep 0.1.9` | `rg 16.0.0` *(1T)* | `rg 16 --no-unicode` *(1T)* | vs `bgrep` | vs `rg 16` | Parity |
+| Workload | **`holygrep`** | `bgrep 0.1.9` | `rg 16.0.0` *(1T)* | `rg 16 --no-unicode` *(1T)* | vs `bgrep` | vs `rg 16` | Parity |
 |---|---:|---:|---:|---:|---:|---:|---|
 | **1G count-lines (MT)** | **50.54 GB/s** | 29.21 GB/s | 11.68 GB/s | 11.61 GB/s | **1.73× faster** | **4.33× faster** | EXACT |
 | **1G common (MT)** | **49.38 GB/s** | 24.52 GB/s | 11.45 GB/s | 11.57 GB/s | **2.01× faster** | **4.31× faster** | EXACT |
@@ -134,7 +134,7 @@ tar -xf linux-6.12.tar.xz
 | **1G regex (1T)** | **10.86 GB/s** | 6.38 GB/s | 8.38 GB/s | 9.64 GB/s | **1.70× faster** | **1.30× faster** | EXACT |
 | **1G 4-way Teddy (1T)** | **6.62 GB/s** | 6.37 GB/s | 6.50 GB/s | 6.49 GB/s | **1.04× faster** | **1.02× faster** | EXACT |
 
-*(When idle on Apple M4, `ogrep` reaches `53.04 GB/s` median / `56.87 GB/s` peak on `1.11 GB` MT rare and `15.46 GB/s` on 1T rare.)*
+*(When idle on Apple M4, `holygrep` reaches `53.04 GB/s` median / `56.87 GB/s` peak on `1.11 GB` MT rare and `15.46 GB/s` on 1T rare.)*
 
 ---
 
@@ -142,7 +142,7 @@ tar -xf linux-6.12.tar.xz
 
 Measured on `Omega/source` (`7,830` files, `175.8 MB`), `corpus_179m.omg` (`179.2 MB` concatenated source), and `corpus_1g.omg` (`1.075 GB` = 6× concatenated source), median of 7 interleaved rounds, exact SHA-256 parity:
 
-| Workload | **`ogrep`** | `bgrep 0.1.9` | `rg 16.0.0` | `rg 14.1.1` | vs `bgrep` | vs `rg 16` | vs `rg 14` | Parity |
+| Workload | **`holygrep`** | `bgrep 0.1.9` | `rg 16.0.0` | `rg 14.1.1` | vs `bgrep` | vs `rg 16` | vs `rg 14` | Parity |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | **1.08 GB count-lines (MT)** | **18.99 GB/s** | 10.78 GB/s | 2.52 GB/s | 2.44 GB/s | **1.76× faster** | **7.53× faster** | **7.77× faster** | EXACT |
 | **1.08 GB rare (MT)** | **18.55 GB/s** | 9.30 GB/s | 2.71 GB/s | 2.62 GB/s | **1.99× faster** | **6.84× faster** | **7.07× faster** | EXACT |
@@ -164,7 +164,7 @@ Measured on `Omega/source` (`7,830` files, `175.8 MB`), `corpus_179m.omg` (`179.
 | **Dir ignore-case** | **2.15 GB/s** (`81.9 ms`) | 1.08 GB/s | 1.11 GB/s | 0.49 GB/s | **1.99× faster** | **1.94× faster** | **4.39× faster** | `81,596/81,596` |
 | **Dir regex** | **1.92 GB/s** (`91.4 ms`) | 1.03 GB/s | 1.11 GB/s | 0.47 GB/s | **1.86× faster** | **1.73× faster** | **4.09× faster** | `113,231/113,231` |
 
-*(On quiet Windows 7950X, `1.08 GB` peaks reach **`23.30 GB/s`** count-lines MT / **`23.07 GB/s`** rare MT, **`7.35 GB/s`** rare 1T (**96%** of raw 1 MiB `ReadFile(SEQ)`), **`7.15 GB/s`** common 1T, **`5.22 GB/s`** 179 MB common 1T (`1.25×` bgrep / `2.38×` ripgrep 16), and **`6.05 GB/s`** 8-way Teddy 1T. Under heavy background load — 10 busy CPU burners saturating the host — `ogrep` still wins `Dir rare` in `86.2 ms` (`1.87×` bgrep), `Dir count-lines` in `87.1 ms` (`2.26×` bgrep), `Dir regex` in `98.9 ms` (`2.12×` bgrep), and `179 MB common 1T` in `46.9 ms` (`1.24×` bgrep). Prefix-less `[0-9]{4}-[0-9]{2}-[0-9]{2}` hits **`6.13 GB/s`** vs `rg 16 0.97 GB/s` (**6.3× faster**); `^[a-z]+_[a-z]+\(` hits **`6.52 GB/s`** vs `rg 16 1.12 GB/s` (**5.8× faster**).)*
+*(On quiet Windows 7950X, `1.08 GB` peaks reach **`23.30 GB/s`** count-lines MT / **`23.07 GB/s`** rare MT, **`7.35 GB/s`** rare 1T (**96%** of raw 1 MiB `ReadFile(SEQ)`), **`7.15 GB/s`** common 1T, **`5.22 GB/s`** 179 MB common 1T (`1.25×` bgrep / `2.38×` ripgrep 16), and **`6.05 GB/s`** 8-way Teddy 1T. Under heavy background load — 10 busy CPU burners saturating the host — `holygrep` still wins `Dir rare` in `86.2 ms` (`1.87×` bgrep), `Dir count-lines` in `87.1 ms` (`2.26×` bgrep), `Dir regex` in `98.9 ms` (`2.12×` bgrep), and `179 MB common 1T` in `46.9 ms` (`1.24×` bgrep). Prefix-less `[0-9]{4}-[0-9]{2}-[0-9]{2}` hits **`6.13 GB/s`** vs `rg 16 0.97 GB/s` (**6.3× faster**); `^[a-z]+_[a-z]+\(` hits **`6.52 GB/s`** vs `rg 16 1.12 GB/s` (**5.8× faster**).)*
 
 ---
 
@@ -191,32 +191,32 @@ Measured on `Omega/source` (`7,830` files, `175.8 MB`), `corpus_179m.omg` (`179.
 
 ```powershell
 # Show the first matching byte column and the line offset for each result.
-ogrep --literal --show-columns --show-byte-offset 'machine ' ./src
+holygrep --literal --show-columns --show-byte-offset 'machine ' ./src
 
 # Group results by file and include two lines of context.
-ogrep --heading --context 2 '\bmachine\s+[a-z_]+\(' ./src
+holygrep --heading --context 2 '\bmachine\s+[a-z_]+\(' ./src
 
 # Count individual occurrences of multiple patterns (Teddy SIMD accelerated).
-ogrep --count-matches --pattern TODO --pattern FIXME ./src
+holygrep --count-matches --pattern TODO --pattern FIXME ./src
 
 # Search UTF-8 Unicode words (default) or restrict to ASCII with --no-unicode.
-ogrep --only-matches '\w+' unicode.txt
-ogrep --no-unicode --only-matches '\w+' unicode.txt
+holygrep --only-matches '\w+' unicode.txt
+holygrep --no-unicode --only-matches '\w+' unicode.txt
 
 # Wrap every occurrence in brackets and leave the files unchanged.
-ogrep --replace '[$0]' 'TODO|FIXME' ./src
+holygrep --replace '[$0]' 'TODO|FIXME' ./src
 
 # Search across line breaks and print only the matching spans.
-ogrep --multiline --dot-matches-newline --only-matches 'start.*?end' notes.txt
+holygrep --multiline --dot-matches-newline --only-matches 'start.*?end' notes.txt
 
 # Parse one JSON event at a time.
-ogrep --json --context 1 'TODO' ./src | ForEach-Object { $_ | ConvertFrom-Json }
+holygrep --json --context 1 'TODO' ./src | ForEach-Object { $_ | ConvertFrom-Json }
 
 # List Rust files in path order while excluding generated files.
-ogrep --list-files --sort-paths --type rust --exclude-glob '**/generated/**' .
+holygrep --list-files --sort-paths --type rust --exclude-glob '**/generated/**' .
 
 # Search standard input explicitly.
-Get-Content input.txt | ogrep --stdin --literal --ignore-case 'needle'
+Get-Content input.txt | holygrep --stdin --literal --ignore-case 'needle'
 ```
 
 ## CLI reference
@@ -328,16 +328,16 @@ Directory filters apply to discovered entries. Explicit file arguments are searc
 
 ## Cross-platform builds
 
-Use a matching Omega compiler and library tree. Set `OMEGA_LIBRARY_ROOT` to the library directory. Put `omega` on `PATH`, set `OMEGA_COMPILER`, or supply `--omega PATH` to the Python 3 helper.
+Use a matching Omega compiler and library tree. Set `OMEGA_LIBRARY_ROOT` to the library directory. Put `omega` on `PATH`, set `OMEGA_COMPILER`, or supply `--omega PATH` to `holygrep_tools build-all`.
 
 | Operating system | CPU | Build target | Build output |
 | --- | --- | --- | --- |
-| Windows | x86-64 | `windows_x86_64` | `dist/windows_x86_64/ogrep.exe` |
-| Windows | Arm64 | `windows_arm64` | `dist/windows_arm64/ogrep.exe` |
-| Linux | x86-64 | `linux_x86_64` | `dist/linux_x86_64/ogrep` |
-| Linux | Arm64 | `linux_arm64` | `dist/linux_arm64/ogrep` |
-| macOS | Arm64 | `macos_arm64` | `dist/macos_arm64/ogrep` |
-| macOS | x86-64 | `macos_x86_64` | `dist/macos_x86_64/ogrep` |
+| Windows | x86-64 | `windows_x86_64` | `dist/windows_x86_64/holygrep.exe` |
+| Windows | Arm64 | `windows_arm64` | `dist/windows_arm64/holygrep.exe` |
+| Linux | x86-64 | `linux_x86_64` | `dist/linux_x86_64/holygrep` |
+| Linux | Arm64 | `linux_arm64` | `dist/linux_arm64/holygrep` |
+| macOS | Arm64 | `macos_arm64` | `dist/macos_arm64/holygrep` |
+| macOS | x86-64 | `macos_x86_64` | `dist/macos_x86_64/holygrep` |
 
 Linux builds use glibc 2.34 pthread symbols. The helper cross-compiles each target in a temporary directory under `target/` and leaves `target/release/` intact. Repeat `--target` to select several targets or omit it to build all six.
 
@@ -351,15 +351,15 @@ $env:OMEGA_COMPILER = 'C:\path\to\omega.exe'
 & $env:OMEGA_COMPILER build --build-dir target/release/tools tools/build.omg
 
 # Build all six targets or just the local one.
-.\target\release\tools\omega-program.exe build-all
-.\target\release\tools\omega-program.exe build-all --target windows_x86_64
+.\target\release\tools\holygrep_tools.exe build-all
+.\target\release\tools\holygrep_tools.exe build-all --target windows_x86_64
 
 # Install the build for your CPU and enable it in this session.
 $bin = Join-Path $HOME 'bin'
 New-Item -ItemType Directory -Path $bin -Force | Out-Null
-Copy-Item -LiteralPath '.\dist\windows_x86_64\ogrep.exe' -Destination $bin
+Copy-Item -LiteralPath '.\dist\windows_x86_64\holygrep.exe' -Destination $bin
 $env:Path = "$bin;$env:Path"
-ogrep --version
+holygrep --version
 ```
 
 ### Linux and macOS
@@ -369,33 +369,33 @@ export OMEGA_LIBRARY_ROOT=/path/to/Omega/source/library
 export OMEGA_COMPILER=/path/to/omega
 target=linux_x86_64   # or macos_arm64, macos_x86_64, linux_arm64
 "$OMEGA_COMPILER" build --build-dir target/release/tools tools/build.omg
-./target/release/tools/omega-program build-all --target "$target"
+./target/release/tools/holygrep_tools build-all --target "$target"
 mkdir -p "$HOME/.local/bin"
-install -m 755 "dist/$target/ogrep" "$HOME/.local/bin/ogrep"
+install -m 755 "dist/$target/holygrep" "$HOME/.local/bin/holygrep"
 export PATH="$HOME/.local/bin:$PATH"
-ogrep --version
+holygrep --version
 ```
 
 ## Testing & Multi-Corpus Benchmark Suite
 
-Run all `8` registered Omega Psi unit test suites (`cli`, `output`, `literal`, `regex`+`unicode`, `walker`, `glob`, `teddy`, `scan_dispatcher`) and the pure-Omega differential oracle against `ripgrep 16.0.0`:
+Run all `9` registered Omega Psi unit test suites (`cli`, `output`, `literal`, `regex`+`unicode`, `walker`, `glob`, `teddy`, `encoding`, `jit`) and the pure-Omega differential oracle against `ripgrep 16.0.0`:
 
 ```sh
 "$OMEGA_COMPILER" run --tests build.omg
-./target/release/tools/ogrep_tools oracle --ogrep ./dist/linux_x86_64/ogrep --rg rg
+./target/release/tools/holygrep_tools oracle --holygrep ./dist/linux_x86_64/holygrep --rg rg
 ```
 
-Run the pure-Omega multi-corpus benchmark suite (`ogrep_tools suite`), which downloads pinned real codebases (`torvalds/linux v6.12`, `python/cpython v3.13.1`, `golang/go go1.23.4`, `microsoft/TypeScript v5.7.2`, `rust-lang/rust 1.84.0`) and competitor releases (`ripgrep`, `bgrep`, `ugrep`, `rawgrep`) into gitignored `.bench_cache/`, generates deterministic synthetic log/stress corpora on demand, verifies streaming `rg` parity on every case, and reports separate **Real-World Headline** vs **Diagnostic & Stress** rollups (median + IQR + geometric mean):
+Run the pure-Omega multi-corpus benchmark suite (`holygrep_tools suite`), which downloads pinned real codebases (`torvalds/linux v6.12`, `python/cpython v3.13.1`, `golang/go go1.23.4`, `microsoft/TypeScript v5.7.2`, `rust-lang/rust 1.84.0`) and competitor releases (`ripgrep`, `bgrep`, `ugrep`, `rawgrep`) into gitignored `.bench_cache/`, generates deterministic synthetic log/stress corpora on demand, verifies streaming `rg` parity on every case, and reports separate **Real-World Headline** vs **Diagnostic & Stress** rollups (median + IQR + geometric mean):
 
 ```sh
 # Fast offline self-test exercising all 6 suites (zero downloads, < 20s):
-./target/release/tools/ogrep_tools suite --ogrep ./dist/linux_x86_64/ogrep --smoke --rounds 3
+./target/release/tools/holygrep_tools suite --holygrep ./dist/linux_x86_64/holygrep --smoke --rounds 3
 
 # Real-world headline suites (Linux C + Polyglot + 1.05 GB Single-File + 256 MiB NDJSON Logs):
-./target/release/tools/ogrep_tools suite --ogrep ./dist/linux_x86_64/ogrep --suite headline --rounds 5 --markdown bench.md --json bench.json
+./target/release/tools/holygrep_tools suite --holygrep ./dist/linux_x86_64/holygrep --suite headline --rounds 5 --markdown bench.md --json bench.json
 
 # Full 98-case suite (Headline + SIMD Kernels + Minified/UTF-8/Adversarial/.gitignore/-f Stress):
-./target/release/tools/ogrep_tools suite --ogrep ./dist/linux_x86_64/ogrep --suite all --ephemeral --rounds 5
+./target/release/tools/holygrep_tools suite --holygrep ./dist/linux_x86_64/holygrep --suite all --ephemeral --rounds 5
 ```
 
 ## Implementation
@@ -422,8 +422,8 @@ See [source/README.md](source/README.md) for the layered subsystem map and depen
 | `source/subsystems/platform/threads.omg` | Anchor | Windows L3-CCD affinity pinning, Linux pthreads, and Darwin P-core QoS worker pools |
 | `source/subsystems/platform/windows_io.omg` | Support | Windows `CreateFileW`/`NtOpenFile`/`NtReadFile`/`NtQueryDirectoryFile` backend |
 | `source/subsystems/platform/posix_io.omg` | Support | Linux/macOS 64 KiB `getdents64`/`getdirentries64` batching and zero-`memset` relative `openat` |
-| `source/tests.omg` | Support | Registered Omega Psi unit test suites (`8/8`) |
-| `tools/build.omg` | Tool | Build plan for pure-safe `ogrep_tools` (zero `Unsafe`, zero Python) |
+| `source/tests.omg` | Support | Registered Omega Psi unit test suites (`9/9`) |
+| `tools/build.omg` | Tool | Build plan for pure-safe `holygrep_tools` (zero `Unsafe`, zero Python) |
 | `tools/tools.omg` | Tool | Subcommand router (`build-all`, `oracle`, `bench`, `suite`) |
 | `tools/build_all.omg` | Tool | 6-target cross-platform build packager |
 | `tools/oracle.omg` | Tool | Pure-Omega differential test suite and `hyperfine` benchmark runner against `ripgrep 16.0.0` |

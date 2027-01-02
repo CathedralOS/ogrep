@@ -1,6 +1,6 @@
-# ogrep Source Map
+# HolyGrep Source Map
 
-`ogrep` follows the Omega compiler's layered layout: shared POD contracts sit in `foundation/`, self-contained domain engines live under `subsystems/`, and CLI parsing, presentation, and top-level dispatch live in `application/`. Dependencies flow strictly downward — no subsystem imports from `application/`.
+`HolyGrep` (`holygrep`) follows the Omega compiler's layered layout: shared POD contracts sit in `foundation/`, self-contained domain engines live under `subsystems/`, and CLI parsing, presentation, and top-level dispatch live in `application/`. Dependencies flow strictly downward — no subsystem imports from `application/`.
 
 Deep design narratives, hardware causal chains, scope boundaries, and measured justifications live directly in each module's **anchor file** (`anchor-doc-style`) so design reasoning stays beside the code it governs.
 

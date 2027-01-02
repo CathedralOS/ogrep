@@ -1,4 +1,4 @@
-// Non-UTF-8 input encoding resolution and chunked streaming UTF-8 transcoding for `ogrep`.
+// Non-UTF-8 input encoding resolution and chunked streaming UTF-8 transcoding for `holygrep`.
 //
 // Uses `CathedralOS/Strings` (`{strings}/encodings/stream.omg`, `registry.omg`,
 // and `domains.omg`) to detect BOM prefixes (`UTF-8`, `UTF-16LE`, `UTF-16BE`,
@@ -46,7 +46,7 @@ public data DecodeToUtf8Outcome [copy] {
     case BufferTooSmall;
 }
 
-// Parse `--encoding NAME`: handles `auto`, preserves `ogrep`'s historical shorthand
+// Parse `--encoding NAME`: handles `auto`, preserves `holygrep`'s historical shorthand
 // aliases (including strict ISO-8859-1 for `latin1`/`latin-1`/`iso-8859-1`), and
 // delegates all other labels to `{strings}/encodings/registry.omg` (44 WHATWG encodings).
 public machine parse_encoding_name(

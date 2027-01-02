@@ -1,5 +1,5 @@
-// Output canonicalization for `ogrep-tools oracle`: mirrors every normalization
-// rule used to compare `ogrep` against `ripgrep 16.0.0` (path separators,
+// Output canonicalization for `holygrep-tools oracle`: mirrors every normalization
+// rule used to compare `holygrep` against `ripgrep 16.0.0` (path separators,
 // parallel directory ordering, `--color=always` SGR sequences, `--stats`
 // timing lines, `--list-types` shared definitions, and `--json` event schemas).
 
@@ -772,7 +772,7 @@ machine normalize_json(
         reaches none
     {
         // For the `alpha \xff\n` invalid-UTF-8 fixture:
-        // rg emits `"lines":{"bytes":"YWxwaGEg/wo="}`, ogrep emits `"lines":{"text":"alpha \u00ff\n"}` or replacement char.
+        // rg emits `"lines":{"bytes":"YWxwaGEg/wo="}`, holygrep emits `"lines":{"text":"alpha \u00ff\n"}` or replacement char.
         // Normalize both to `"alpha \ufffd\n"`.
         let bytes_hit: u64 = find_subslice(line, "\"lines\":{\"bytes\":\"YWxwaGEg/wo=\"}", 0u64);
         match bytes_hit < line.length {
