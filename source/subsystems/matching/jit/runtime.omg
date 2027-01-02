@@ -2,8 +2,9 @@
 // invocation, and linear retirement for `source/subsystems/matching/jit/`.
 //
 // Security & architectural guarantees:
-// - Zero subprocesses: compiles `CHI\0` wire bytes directly in-process via
-//   `{omega}/compiler/compiler.omg::CompilerInvocation` (`libomega_compiler`).
+// - Zero subprocesses, zero shared libraries: compiles `CHI\0` wire bytes
+//   directly in-process via the bundled pure-Omega `compiler` library
+//   (`Source::Bundled { name: "compiler" }`) under `OsPageMemory` reach only.
 // - Zero `Unsafe`, zero `dlopen`: verifies `OMGCMPD\0` BLAKE3 realization
 //   identity and self-contained ELF64 container via `{system}/provider/native_image.omg`,
 //   installs into hardware-enforced W^X OS pages via linear `CodePlacement`, and
@@ -18,8 +19,8 @@ use source/subsystems/matching/jit/platform.omg as jit_platform;
 use source/subsystems/matching/jit/shift_or_jit.omg;
 use source/subsystems/matching/jit/types.omg as jtypes;
 use source/subsystems/matching/regex/types.omg as rtypes;
+use {compiler}/compiler.omg;
 use {omega}/compiler/chi.omg;
-use {omega}/compiler/compiler.omg;
 use {system}/executable_installation/executable_installation.omg as exec;
 use {system}/provider/native_image.omg as native_img;
 use {system}/virtual_memory/virtual_memory.omg as vm;
@@ -116,9 +117,9 @@ public machine config_allows_jit(
         && !config.has_max_matches && config.context_before == 0u64 && config.context_after == 0u64
 }
 
-// Compiles an eligible `RegexProgram` ONCE in-process via `CompilerInvocation`
-// for the single active scan mode (`is_count_only`) into verified ELF64 provider
-// bytes + OMGCMPD\0 description stored inside `buf`.
+// Compiles an eligible `RegexProgram` ONCE in-process via the bundled pure-Omega
+// `compiler` library for the single active scan mode (`is_count_only`) into
+// verified ELF64 provider bytes + OMGCMPD\0 description stored inside `buf`.
 // Prefers Compiled-DFA JIT first (register-only state machine with 4x newline
 // skipping and exact CRLF handling); falls back to Shift-Or JIT when `allow_shift_or`
 // is set and the DFA exceeds the 48-state / 16-class budget.
@@ -131,7 +132,7 @@ public machine compile_jit_image(
     allow_shift_or: bool8,
     buf: @mutable JitCompileScratch
 ) -> |jtypes|::JitCompiledImage
-    reaches |compiler|::CompilerInvocation
+    reaches |vm|::OsPageMemory
 {
     let target_info: |jit_platform|::JitTargetInfo = |jit_platform|::JitTargetPlatform::target_info();
     transition target_info.supported {
@@ -149,7 +150,7 @@ public machine compile_jit_image(
         target_info: |jit_platform|::JitTargetInfo,
         buf: @mutable JitCompileScratch
     ) -> |jtypes|::JitCompiledImage
-        reaches |compiler|::CompilerInvocation
+        reaches |vm|::OsPageMemory
     {
         // Step 1: Emit single-mode `CHI\0` v1 wire bytes.
         mutable jit_kind: |jtypes|::JitKind = |jtypes|::JitKind::Inactive;
@@ -203,15 +204,16 @@ public machine compile_jit_image(
         target_info: |jit_platform|::JitTargetInfo,
         buf: @mutable JitCompileScratch
     ) -> |jtypes|::JitCompiledImage
-        reaches |compiler|::CompilerInvocation
+        reaches |vm|::OsPageMemory
     {
-        // Step 2: Compile in-process through `libomega_compiler` (zero subprocess!).
+        // Step 2: Compile in-process through the bundled pure-Omega compiler library
+        // (zero subprocesses, zero shared libraries, zero `CompilerInvocation`).
         let env: |compiler|::TargetEnvironment = |compiler|::TargetEnvironment {
             architecture: target_info.architecture,
             operating_system: target_info.operating_system
         };
         let session: |compiler|::CompilerSession = |compiler|::open_session(env);
-        let result: |jtypes|::JitCompiledImage = match session.session_token == 0u64 || chi_len == 0u64 || chi_len > |jtypes|::CHI_WIRE_CAP {
+        let result: |jtypes|::JitCompiledImage = match chi_len == 0u64 || chi_len > |jtypes|::CHI_WIRE_CAP {
             true -> empty_compiled_image(),
             false -> {
                 let req: |compiler|::CompileChiRequest = |compiler|::compile_chi_request(

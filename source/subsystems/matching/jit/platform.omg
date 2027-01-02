@@ -5,7 +5,7 @@
 // `{system}/provider/native_image.omg`. Other targets cleanly report
 // unsupported and fall back to AOT SIMD/DFA with zero errors.
 
-use {omega}/compiler/compiler.omg;
+use {compiler}/compiler.omg;
 use {system}/executable_installation/executable_installation.omg as exec;
 use {system}/executable_installation/native_call.omg;
 use {system}/provider/native_image.omg as native_img;

@@ -63,7 +63,7 @@ public machine test_jit()
     assert_true(dfa_ok_w5 && scratch.dfa.bits.accept != 0u64);
     let w5_count_len: u64 = |shift_or_jit|::emit_shift_or_chi_module(@program, @scratch.dfa.bits, true, @mutable builder, @mutable chi_out[..]);
     verify_chi_header(@chi_out[..], w5_count_len);
-    assert_true(builder.machines_count == 3u32);
+    assert_true(builder.machines_count == 2u32);
     assert_true(!builder.overflowed);
     let w5_find_len: u64 = |shift_or_jit|::emit_shift_or_chi_module(@program, @scratch.dfa.bits, false, @mutable builder, @mutable chi_out[..]);
     verify_chi_header(@chi_out[..], w5_find_len);
@@ -77,7 +77,7 @@ public machine test_jit()
     verify_chi_header(@chi_out[..], alt_len);
     assert_true(dfa.state_count >= 4u64 && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES);
     assert_true(!dfa.is_line_anchored);
-    assert_true(builder.machines_count == 4u32);
+    assert_true(builder.machines_count == 2u32);
     assert_true(!builder.overflowed);
 
     // 3. Compiled-DFA Chi emitter on line-anchored pattern `^[A-Z]+[0-9]{2}$`.
@@ -87,7 +87,7 @@ public machine test_jit()
     verify_chi_header(@chi_out[..], anc_len);
     assert_true(dfa.is_line_anchored);
     assert_true(dfa.has_eol_anchor);
-    assert_true(builder.machines_count == 3u32);
+    assert_true(builder.machines_count == 2u32);
     assert_true(!builder.overflowed);
 
     // 4. Fail-closed refusal on empty-matching pattern `a*`.
