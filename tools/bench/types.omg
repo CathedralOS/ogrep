@@ -1,7 +1,7 @@
 // Core types, bitflags, suite selectors, and statistics accumulators
-// for the pure-Omega multi-corpus benchmark suite (`ogrep-tools suite`).
+// for the pure-Omega multi-corpus benchmark suite (`holygrep-tools suite`).
 
-public const TOOL_OGREP: u64 = 0u64;
+public const TOOL_HOLYGREP: u64 = 0u64;
 public const TOOL_BGREP: u64 = 1u64;
 public const TOOL_RG: u64 = 2u64;
 public const TOOL_UGREP: u64 = 3u64;
@@ -55,8 +55,8 @@ public data ToolRegistry {
 }
 
 public data SuiteConfig {
-    ogrep_buf: [u8; 512];
-    ogrep_len: u64;
+    holygrep_buf: [u8; 512];
+    holygrep_len: u64;
     cache_buf: [u8; 512];
     cache_len: u64;
     filter_buf: [u8; 256];

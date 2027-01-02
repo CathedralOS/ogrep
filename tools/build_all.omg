@@ -1,6 +1,6 @@
-// Pure-Omega 6-target cross-compiler packager for `ogrep`.
+// Pure-Omega 6-target cross-compiler packager for `holygrep`.
 // Replaces `tools/build_all.py`: builds each selected target into an isolated
-// scratch build directory under `target/`, publishes only `dist/<target>/ogrep[.exe]`,
+// scratch build directory under `target/`, publishes only `dist/<target>/holygrep[.exe]`,
 // and cleans up the scratch tree so `target/release/` stays untouched.
 
 use support.omg;
@@ -69,9 +69,9 @@ machine target_suffix(
 public machine print_build_all_help()
     reaches |proc_auth|::StandardOutput
 {
-    |console|::Console::write_line("Usage: ogrep-tools build-all [--omega PATH] [--target TARGET]...");
+    |console|::Console::write_line("Usage: holygrep-tools build-all [--omega PATH] [--target TARGET]...");
     |console|::Console::write_line("");
-    |console|::Console::write_line("Cross-compile ogrep into dist/<target>/ for the selected hosted targets.");
+    |console|::Console::write_line("Cross-compile holygrep into dist/<target>/ for the selected hosted targets.");
     |console|::Console::write_line("");
     |console|::Console::write_line("Options:");
     |console|::Console::write_line("  --omega PATH     Compiler path (default: OMEGA_COMPILER or omega on PATH)");
@@ -115,7 +115,7 @@ public machine run_build_all(
             let compiler_len: u64 = blocks? |support|::resolve_executable(@compiler_spec[0u64..spec_len], @mutable compiler_path[..]);
             let result_value: u32 = match compiler_len == 0u64 {
                 true -> {
-                    |stderr|::ErrorConsole::write("ogrep-tools: Omega compiler not found: ");
+                    |stderr|::ErrorConsole::write("holygrep-tools: Omega compiler not found: ");
                     |stderr|::ErrorConsole::write_line(@compiler_spec[0u64..spec_len]);
                     2u32
                 },
@@ -151,7 +151,7 @@ public machine run_build_all(
                 match arg_read {
                     |support|::ReadResult::End -> {},
                     |support|::ReadResult::Failed -> {
-                        |stderr|::ErrorConsole::write_line("ogrep-tools: failed to read argument");
+                        |stderr|::ErrorConsole::write_line("holygrep-tools: failed to read argument");
                         done_ok = false;
                     },
                     |support|::ReadResult::Ok { length } -> {
@@ -174,7 +174,7 @@ public machine run_build_all(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools: --omega requires a path");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools: --omega requires a path");
                                         done_ok = false;
                                     }
                                 };
@@ -199,7 +199,7 @@ public machine run_build_all(
                                             }
                                         },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools: --target requires a target name");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools: --target requires a target name");
                                         done_ok = false;
                                     }
                                 };
@@ -215,7 +215,7 @@ public machine run_build_all(
                                     }
                                 },
                             _ -> {
-                                |stderr|::ErrorConsole::write("ogrep-tools: unknown build-all option: ");
+                                |stderr|::ErrorConsole::write("holygrep-tools: unknown build-all option: ");
                                 |stderr|::ErrorConsole::write_line(arg);
                                 done_ok = false;
                             }
@@ -245,7 +245,7 @@ public machine run_build_all(
                 true
             },
             false -> {
-                |stderr|::ErrorConsole::write("ogrep-tools: unsupported target: ");
+                |stderr|::ErrorConsole::write("holygrep-tools: unsupported target: ");
                 |stderr|::ErrorConsole::write_line(name);
                 false
             }
@@ -319,7 +319,7 @@ public machine run_build_all(
         let target_dir_ok: bool8 = blocks? |support|::ensure_dir_all("target");
         let result_value: bool8 = match target_dir_ok {
             false -> {
-                |stderr|::ErrorConsole::write_line("ogrep-tools: failed to create target/");
+                |stderr|::ErrorConsole::write_line("holygrep-tools: failed to create target/");
                 false
             },
             true -> {
@@ -349,7 +349,7 @@ public machine run_build_all(
                 let result_value: bool8 = match code != 0u32 {
                     true -> {
                         blocks? |support|::remove_dir_tree(scratch_slice);
-                        |stderr|::ErrorConsole::write("ogrep-tools: failed to build ");
+                        |stderr|::ErrorConsole::write("holygrep-tools: failed to build ");
                         |stderr|::ErrorConsole::write_line(target);
                         false
                     },
@@ -375,7 +375,7 @@ public machine run_build_all(
     {
         mutable src_name: [u8; 64];
         mutable src_name_cursor: u64 = 0u64;
-        _ = |support|::append_bytes(@mutable src_name[..], @mutable src_name_cursor, "omega-program");
+        _ = |support|::append_bytes(@mutable src_name[..], @mutable src_name_cursor, "holygrep");
         _ = |support|::append_bytes(@mutable src_name[..], @mutable src_name_cursor, suffix);
         let src_name_len: u64 = |support|::min_u64(src_name_cursor, 64u64);
 
@@ -387,7 +387,7 @@ public machine run_build_all(
 
         mutable dst_name: [u8; 32];
         mutable dst_name_cursor: u64 = 0u64;
-        _ = |support|::append_bytes(@mutable dst_name[..], @mutable dst_name_cursor, "ogrep");
+        _ = |support|::append_bytes(@mutable dst_name[..], @mutable dst_name_cursor, "holygrep");
         _ = |support|::append_bytes(@mutable dst_name[..], @mutable dst_name_cursor, suffix);
         let dst_name_len: u64 = |support|::min_u64(dst_name_cursor, 32u64);
 
@@ -399,7 +399,7 @@ public machine run_build_all(
         let dist_ready: bool8 = blocks? |support|::ensure_dir_all(@dist_dir[0u64..dist_dir_len]);
         let result_value: bool8 = match dist_ready && |byte_obs|::no_nul(src_slice) && |byte_obs|::no_nul(dst_slice) {
             false -> {
-                |stderr|::ErrorConsole::write_line("ogrep-tools: failed to prepare dist/<target>/");
+                |stderr|::ErrorConsole::write_line("holygrep-tools: failed to prepare dist/<target>/");
                 false
             },
             true -> {
@@ -411,7 +411,7 @@ public machine run_build_all(
                         true
                     },
                     |fs|::UnitResult::Error { kind as _ } -> {
-                        |stderr|::ErrorConsole::write("ogrep-tools: failed to publish ");
+                        |stderr|::ErrorConsole::write("holygrep-tools: failed to publish ");
                         |stderr|::ErrorConsole::write_line(dst_slice);
                         false
                     }

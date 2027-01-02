@@ -1,5 +1,5 @@
 // Serial DFS directory traversal, `--follow` symlink cycle detection, and
-// `--sort-paths` ordering for `ogrep`'s `traversal/` subsystem.
+// `--sort-paths` ordering for `holygrep`'s `traversal/` subsystem.
 //
 // Module layout under `source/subsystems/traversal/walker/`:
 //   - walker.omg : `walk_directory`, `WalkResult`, DFS traversal, `sort_paths`

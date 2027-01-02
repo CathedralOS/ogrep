@@ -1,4 +1,4 @@
-// Hosted target metadata boundary for `ogrep-tools`.
+// Hosted target metadata boundary for `holygrep-tools`.
 // Selected per target in `tools/build.omg` so path separators, executable
 // suffixes, and default candidate binary paths stay portable with zero `#ifdef`.
 
@@ -11,7 +11,7 @@ public boundary trait HostPlatform {
     ) -> @[u8]
         reaches none;
 
-    machine default_ogrep_binary(
+    machine default_holygrep_binary(
     ) -> @[u8]
         reaches none;
 
@@ -47,11 +47,11 @@ public WindowsX86_64Platform satisfies HostPlatform {
         ".exe"
     }
 
-    machine default_ogrep_binary(
+    machine default_holygrep_binary(
     ) -> @[u8]
         reaches none
     {
-        "target/release/omega-program.exe"
+        "target/release/holygrep.exe"
     }
 
     machine platform_label(
@@ -98,11 +98,11 @@ public WindowsArm64Platform satisfies HostPlatform {
         ".exe"
     }
 
-    machine default_ogrep_binary(
+    machine default_holygrep_binary(
     ) -> @[u8]
         reaches none
     {
-        "target/release/omega-program.exe"
+        "target/release/holygrep.exe"
     }
 
     machine platform_label(
@@ -149,11 +149,11 @@ public LinuxX86_64Platform satisfies HostPlatform {
         ""
     }
 
-    machine default_ogrep_binary(
+    machine default_holygrep_binary(
     ) -> @[u8]
         reaches none
     {
-        "target/release/omega-program"
+        "target/release/holygrep"
     }
 
     machine platform_label(
@@ -200,11 +200,11 @@ public LinuxArm64Platform satisfies HostPlatform {
         ""
     }
 
-    machine default_ogrep_binary(
+    machine default_holygrep_binary(
     ) -> @[u8]
         reaches none
     {
-        "target/release/omega-program"
+        "target/release/holygrep"
     }
 
     machine platform_label(
@@ -251,11 +251,11 @@ public MacosArm64Platform satisfies HostPlatform {
         ""
     }
 
-    machine default_ogrep_binary(
+    machine default_holygrep_binary(
     ) -> @[u8]
         reaches none
     {
-        "target/release/omega-program"
+        "target/release/holygrep"
     }
 
     machine platform_label(
@@ -302,11 +302,11 @@ public MacosX86_64Platform satisfies HostPlatform {
         ""
     }
 
-    machine default_ogrep_binary(
+    machine default_holygrep_binary(
     ) -> @[u8]
         reaches none
     {
-        "target/release/omega-program"
+        "target/release/holygrep"
     }
 
     machine platform_label(

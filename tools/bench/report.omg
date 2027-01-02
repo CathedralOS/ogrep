@@ -31,7 +31,7 @@ public machine write_report_header(
     reaches |proc_auth|::StandardOutput
 {
     mutable line: [u8; 512];
-    let h0: u64 = |support|::copy_slice(@mutable line[..], "# ogrep-tools Multi-Corpus Benchmark Profile (");
+    let h0: u64 = |support|::copy_slice(@mutable line[..], "# holygrep-tools Multi-Corpus Benchmark Profile (");
     let h1: u64 = |support|::push_bytes(@mutable line[..], h0, |host_platform|::HostPlatform::platform_label());
     let h2: u64 = |support|::push_bytes(@mutable line[..], h1, ", ");
     let h3: u64 = |support|::push_u64(@mutable line[..], h2, cfg.rounds);
@@ -39,7 +39,7 @@ public machine write_report_header(
     emit_line(@line[0u64..h4], md_buf, rep);
     emit_line("", md_buf, rep);
 
-    emit_tool_line("ogrep", @reg.slots[|types|::TOOL_OGREP], md_buf, rep);
+    emit_tool_line("holygrep", @reg.slots[|types|::TOOL_HOLYGREP], md_buf, rep);
     emit_tool_line("bgrep", @reg.slots[|types|::TOOL_BGREP], md_buf, rep);
     emit_tool_line("rg", @reg.slots[|types|::TOOL_RG], md_buf, rep);
     emit_tool_line("ugrep", @reg.slots[|types|::TOOL_UGREP], md_buf, rep);
@@ -128,11 +128,15 @@ public machine print_table_header(
     emit_line("", md_buf, rep);
     match show_gbs {
         true -> {
-            emit_line("| Case | ogrep (ms) | IQR | ogrep (GB/s) | bgrep (ms) | rg (ms) | ugrep (ms) | vs bgrep | vs rg | vs ugrep | Parity |", md_buf, rep);
+            emit_line(
+                "| Case | holygrep (ms) | IQR | holygrep (GB/s) | bgrep (ms) | rg (ms) | ugrep (ms) | vs bgrep | vs rg | vs ugrep | Parity |",
+                md_buf,
+                rep
+            );
             emit_line("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|", md_buf, rep);
         },
         false -> {
-            emit_line("| Case | ogrep (ms) | IQR | bgrep (ms) | rg (ms) | ugrep (ms) | vs bgrep | vs rg | vs ugrep | Parity |", md_buf, rep);
+            emit_line("| Case | holygrep (ms) | IQR | bgrep (ms) | rg (ms) | ugrep (ms) | vs bgrep | vs rg | vs ugrep | Parity |", md_buf, rep);
             emit_line("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|", md_buf, rep);
         }
     };
@@ -173,7 +177,7 @@ public machine print_section_footer(
     reaches |proc_auth|::StandardOutput
 {
     mutable line: [u8; 384];
-    let p0: u64 = |support|::copy_slice(@mutable line[..], "*Section summary: ogrep beat rg ");
+    let p0: u64 = |support|::copy_slice(@mutable line[..], "*Section summary: holygrep beat rg ");
     let p1: u64 = |support|::push_u64(@mutable line[..], p0, stats.beat_rg);
     let p2: u64 = |support|::push_byte(@mutable line[..], p1, 47u8);
     let p3: u64 = |support|::push_u64(@mutable line[..], p2, stats.cmp_rg);
@@ -318,10 +322,10 @@ public machine record_and_emit_row(
     reaches |proc_auth|::StandardOutput
 {
     stats.total = stats.total +| 1u64;
-    let og_valid: bool8 = meas.valid[|types|::TOOL_OGREP];
-    let og_ns: u64 = meas.median_ns[|types|::TOOL_OGREP];
+    let og_valid: bool8 = meas.valid[|types|::TOOL_HOLYGREP];
+    let og_ns: u64 = meas.median_ns[|types|::TOOL_HOLYGREP];
 
-    match (og_valid || meas.timed_out[|types|::TOOL_OGREP]) && meas.valid[|types|::TOOL_RG] {
+    match (og_valid || meas.timed_out[|types|::TOOL_HOLYGREP]) && meas.valid[|types|::TOOL_RG] {
         true -> {
             stats.cmp_rg = stats.cmp_rg +| 1u64;
             match og_valid && og_ns > 0u64 {
@@ -341,7 +345,7 @@ public machine record_and_emit_row(
         false -> {}
     };
 
-    match (og_valid || meas.timed_out[|types|::TOOL_OGREP]) && meas.valid[|types|::TOOL_BGREP] {
+    match (og_valid || meas.timed_out[|types|::TOOL_HOLYGREP]) && meas.valid[|types|::TOOL_BGREP] {
         true -> {
             stats.cmp_bgrep = stats.cmp_bgrep +| 1u64;
             match og_valid && og_ns > 0u64 {
@@ -361,7 +365,7 @@ public machine record_and_emit_row(
         false -> {}
     };
 
-    match (og_valid || meas.timed_out[|types|::TOOL_OGREP]) && meas.valid[|types|::TOOL_UGREP] {
+    match (og_valid || meas.timed_out[|types|::TOOL_HOLYGREP]) && meas.valid[|types|::TOOL_UGREP] {
         true -> {
             stats.cmp_ugrep = stats.cmp_ugrep +| 1u64;
             match og_valid && og_ns > 0u64 {
@@ -392,8 +396,8 @@ public machine record_and_emit_row(
     let r0: u64 = |support|::copy_slice(@mutable row[..], "| `");
     let r1: u64 = |support|::push_bytes(@mutable row[..], r0, spec.id);
     let r2: u64 = |support|::push_bytes(@mutable row[..], r1, "` |");
-    let r3: u64 = append_ms_cell(@mutable row[..], r2, og_valid, meas.timed_out[|types|::TOOL_OGREP], og_ns);
-    let r4: u64 = append_iqr_cell(@mutable row[..], r3, og_valid, og_ns, meas.p25_ns[|types|::TOOL_OGREP], meas.p75_ns[|types|::TOOL_OGREP]);
+    let r3: u64 = append_ms_cell(@mutable row[..], r2, og_valid, meas.timed_out[|types|::TOOL_HOLYGREP], og_ns);
+    let r4: u64 = append_iqr_cell(@mutable row[..], r3, og_valid, og_ns, meas.p25_ns[|types|::TOOL_HOLYGREP], meas.p75_ns[|types|::TOOL_HOLYGREP]);
     let r5: u64 = match show_gbs {
         true -> append_gbs_cell(@mutable row[..], r4, og_valid, corpus_bytes, og_ns),
         false -> r4
@@ -417,7 +421,7 @@ public machine record_and_emit_row(
     let r10: u64 = append_ratio_cell(@mutable row[..], r9, og_valid, og_ns, meas.valid[|types|::TOOL_RG], meas.median_ns[|types|::TOOL_RG]);
     let r11: u64 = append_ratio_cell(@mutable row[..], r10, og_valid, og_ns, meas.valid[|types|::TOOL_UGREP], meas.median_ns[|types|::TOOL_UGREP]);
     let parity_str: @[u8] = match {
-        meas.timed_out[|types|::TOOL_OGREP] -> " T/O |",
+        meas.timed_out[|types|::TOOL_HOLYGREP] -> " T/O |",
         !meas.parity_checked -> " - |",
         meas.parity_ok && !spec.is_dir -> " EXACT |",
         meas.parity_ok -> " OK |",
@@ -437,12 +441,12 @@ public machine record_and_emit_row(
     let j3: u64 = |support|::push_bytes(json_buf, j2, mode_tag);
     let j4: u64 = |support|::push_bytes(json_buf, j3, "\", \"id\": \"");
     let j5: u64 = |support|::push_bytes(json_buf, j4, spec.id);
-    let j6: u64 = |support|::push_bytes(json_buf, j5, "\", \"ogrep_ns\": ");
+    let j6: u64 = |support|::push_bytes(json_buf, j5, "\", \"holygrep_ns\": ");
     let j7: u64 = |support|::push_u64(json_buf, j6, og_ns);
-    let j8: u64 = |support|::push_bytes(json_buf, j7, ", \"ogrep_p25_ns\": ");
-    let j9: u64 = |support|::push_u64(json_buf, j8, meas.p25_ns[|types|::TOOL_OGREP]);
-    let j10: u64 = |support|::push_bytes(json_buf, j9, ", \"ogrep_p75_ns\": ");
-    let j11: u64 = |support|::push_u64(json_buf, j10, meas.p75_ns[|types|::TOOL_OGREP]);
+    let j8: u64 = |support|::push_bytes(json_buf, j7, ", \"holygrep_p25_ns\": ");
+    let j9: u64 = |support|::push_u64(json_buf, j8, meas.p25_ns[|types|::TOOL_HOLYGREP]);
+    let j10: u64 = |support|::push_bytes(json_buf, j9, ", \"holygrep_p75_ns\": ");
+    let j11: u64 = |support|::push_u64(json_buf, j10, meas.p75_ns[|types|::TOOL_HOLYGREP]);
     let j12: u64 = |support|::push_bytes(json_buf, j11, ", \"bgrep_ns\": ");
     let j13: u64 = |support|::push_u64(json_buf, j12, meas.median_ns[|types|::TOOL_BGREP]);
     let j14: u64 = |support|::push_bytes(json_buf, j13, ", \"rg_ns\": ");
@@ -450,10 +454,10 @@ public machine record_and_emit_row(
     let j16: u64 = |support|::push_bytes(json_buf, j15, ", \"ugrep_ns\": ");
     let j17: u64 = |support|::push_u64(json_buf, j16, meas.median_ns[|types|::TOOL_UGREP]);
     let j18: u64 = |support|::push_bytes(json_buf, j17, ", \"lines\": ");
-    let j19: u64 = |support|::push_u64(json_buf, j18, meas.out_lines[|types|::TOOL_OGREP]);
+    let j19: u64 = |support|::push_u64(json_buf, j18, meas.out_lines[|types|::TOOL_HOLYGREP]);
     let j20: u64 = |support|::push_bytes(json_buf, j19, ", \"parity\": \"");
     let j21: u64 = match {
-        meas.timed_out[|types|::TOOL_OGREP] -> |support|::push_bytes(json_buf, j20, "timeout"),
+        meas.timed_out[|types|::TOOL_HOLYGREP] -> |support|::push_bytes(json_buf, j20, "timeout"),
         !meas.parity_checked -> |support|::push_bytes(json_buf, j20, "unchecked"),
         meas.parity_ok -> |support|::push_bytes(json_buf, j20, "ok"),
         _ -> |support|::push_bytes(json_buf, j20, "diff")

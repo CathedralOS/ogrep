@@ -1,5 +1,5 @@
 // Cross-OS synchronous fast I/O boundary (`PlatformFastIo`) and target-neutral
-// directory batch decoders for ogrep's `platform/` subsystem.
+// directory batch decoders for holygrep's `platform/` subsystem.
 //
 // How the boundary works:
 // `parallel_directory.omg` and `parallel_file.omg` call `PlatformFastIo`

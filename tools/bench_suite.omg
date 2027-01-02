@@ -1,4 +1,4 @@
-// Pure-Omega multi-corpus standardized benchmark CLI (`ogrep-tools suite`).
+// Pure-Omega multi-corpus standardized benchmark CLI (`holygrep-tools suite`).
 // Thin orchestrator delegating to modular subsystems under `tools/bench/`:
 //   - `bench/types.omg`:   configuration, bitflags, measurements, fixed-point geomean
 //   - `bench/corpora.omg`: on-demand pinned real codebases (Linux, CPython, Go, TypeScript, Rust)
@@ -27,7 +27,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 public machine print_suite_help()
     reaches |proc_auth|::StandardOutput
 {
-    |console|::Console::write_line("Usage: ogrep-tools suite [options]");
+    |console|::Console::write_line("Usage: holygrep-tools suite [options]");
     |console|::Console::write_line("");
     |console|::Console::write_line("Pure-Omega multi-corpus standardized benchmark fetcher and runner.");
     |console|::Console::write_line("Fetches latest ripgrep, bgrep, rawgrep, ugrep plus pinned real codebases");
@@ -35,7 +35,7 @@ public machine print_suite_help()
     |console|::Console::write_line("and generates deterministic synthetic log/stress corpora on demand.");
     |console|::Console::write_line("");
     |console|::Console::write_line("Options:");
-    |console|::Console::write_line("  --ogrep PATH       Candidate ogrep binary (default: target/release/omega-program[.exe])");
+    |console|::Console::write_line("  --holygrep PATH       Candidate holygrep binary (default: target/release/holygrep[.exe])");
     |console|::Console::write_line("  --suite NAME       all | headline | linux | polyglot | single | logs | kernels | stress");
     |console|::Console::write_line("  --rounds N         Timed interleaved rounds per case, 1..25 (default: 5)");
     |console|::Console::write_line("  --cache-dir DIR    Download/corpus cache directory (default: .bench_cache)");
@@ -58,7 +58,7 @@ public machine run_suite_cli(
     reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     mutable cfg: |types|::SuiteConfig;
-    cfg.ogrep_len = |support|::copy_slice(@mutable cfg.ogrep_buf[..], |host_platform|::HostPlatform::default_ogrep_binary());
+    cfg.holygrep_len = |support|::copy_slice(@mutable cfg.holygrep_buf[..], |host_platform|::HostPlatform::default_holygrep_binary());
     cfg.cache_len = |support|::copy_slice(@mutable cfg.cache_buf[..], ".bench_cache");
     cfg.filter_len = 0u64;
     cfg.md_out_len = 0u64;
@@ -139,15 +139,15 @@ public machine run_suite_cli(
                                 next_index = arg_index + 1u64;
                                 keep_going = true;
                             },
-                            |support|::bytes_equal(arg, "--ogrep") ->
-                                match |support|::read_argument_into(arg_index + 1u64, @mutable cfg.ogrep_buf[..]) {
+                            |support|::bytes_equal(arg, "--holygrep") ->
+                                match |support|::read_argument_into(arg_index + 1u64, @mutable cfg.holygrep_buf[..]) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
-                                        cfg.ogrep_len = vlen;
+                                        cfg.holygrep_len = vlen;
                                         next_index = arg_index + 2u64;
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools suite: --ogrep requires a path");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools suite: --holygrep requires a path");
                                         ok = false;
                                     }
                                 },
@@ -159,7 +159,7 @@ public machine run_suite_cli(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools suite: --cache-dir requires a path");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools suite: --cache-dir requires a path");
                                         ok = false;
                                     }
                                 },
@@ -171,7 +171,7 @@ public machine run_suite_cli(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools suite: --filter requires a string");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools suite: --filter requires a string");
                                         ok = false;
                                     }
                                 },
@@ -183,7 +183,7 @@ public machine run_suite_cli(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools suite: --markdown requires a path");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools suite: --markdown requires a path");
                                         ok = false;
                                     }
                                 },
@@ -195,7 +195,7 @@ public machine run_suite_cli(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools suite: --json requires a path");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools suite: --json requires a path");
                                         ok = false;
                                     }
                                 },
@@ -246,14 +246,14 @@ public machine run_suite_cli(
                                                 keep_going = true;
                                             },
                                             _ -> {
-                                                |stderr|::ErrorConsole::write("ogrep-tools suite: unknown --suite value: ");
+                                                |stderr|::ErrorConsole::write("holygrep-tools suite: unknown --suite value: ");
                                                 |stderr|::ErrorConsole::write_line(name);
                                                 ok = false;
                                             }
                                         };
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools suite: --suite requires a value");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools suite: --suite requires a value");
                                         ok = false;
                                     }
                                 };
@@ -272,13 +272,13 @@ public machine run_suite_cli(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools suite: --rounds requires a positive integer");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools suite: --rounds requires a positive integer");
                                         ok = false;
                                     }
                                 };
                             },
                             _ -> {
-                                |stderr|::ErrorConsole::write("ogrep-tools suite: unknown option: ");
+                                |stderr|::ErrorConsole::write("holygrep-tools suite: unknown option: ");
                                 |stderr|::ErrorConsole::write_line(arg);
                                 ok = false;
                             }
@@ -430,20 +430,20 @@ machine execute_suite(
     mutable reg: |types|::ToolRegistry;
     reg.timeout_len = blocks? |support|::resolve_executable("timeout", @mutable reg.timeout_buf[..]);
 
-    let og_spec: @[u8] = @cfg.ogrep_buf[0u64..|support|::min_u64(cfg.ogrep_len, |types|::PATH_BUF_CAP)];
-    reg.slots[|types|::TOOL_OGREP].path_len = blocks? |support|::resolve_executable(og_spec, @mutable reg.slots[|types|::TOOL_OGREP].path_buf[..]);
-    reg.slots[|types|::TOOL_OGREP].active = reg.slots[|types|::TOOL_OGREP].path_len > 0u64;
-    reg.slots[|types|::TOOL_OGREP].ver_len = |support|::copy_slice(@mutable reg.slots[|types|::TOOL_OGREP].ver_buf[..], "local");
+    let og_spec: @[u8] = @cfg.holygrep_buf[0u64..|support|::min_u64(cfg.holygrep_len, |types|::PATH_BUF_CAP)];
+    reg.slots[|types|::TOOL_HOLYGREP].path_len = blocks? |support|::resolve_executable(og_spec, @mutable reg.slots[|types|::TOOL_HOLYGREP].path_buf[..]);
+    reg.slots[|types|::TOOL_HOLYGREP].active = reg.slots[|types|::TOOL_HOLYGREP].path_len > 0u64;
+    reg.slots[|types|::TOOL_HOLYGREP].ver_len = |support|::copy_slice(@mutable reg.slots[|types|::TOOL_HOLYGREP].ver_buf[..], "local");
 
-    let exit_code: u32 = match !reg.slots[|types|::TOOL_OGREP].active {
+    let exit_code: u32 = match !reg.slots[|types|::TOOL_HOLYGREP].active {
         true -> {
-            |stderr|::ErrorConsole::write("ogrep-tools suite: ogrep binary not found: ");
+            |stderr|::ErrorConsole::write("holygrep-tools suite: holygrep binary not found: ");
             |stderr|::ErrorConsole::write_line(og_spec);
             2u32
         },
         false -> {
             blocks? resolve_competitors(cfg, curl_exe, tar_exe, chmod_exe, sh_exe, make_exe, cache_dir, @mutable reg);
-            let og_exe: @[u8] = @reg.slots[|types|::TOOL_OGREP].path_buf[0u64..|support|::min_u64(reg.slots[|types|::TOOL_OGREP].path_len, |types|::PATH_BUF_CAP)];
+            let og_exe: @[u8] = @reg.slots[|types|::TOOL_HOLYGREP].path_buf[0u64..|support|::min_u64(reg.slots[|types|::TOOL_HOLYGREP].path_len, |types|::PATH_BUF_CAP)];
 
             mutable corpora: |types|::CorpusSet;
             let real_ok: bool8 = match cfg.smoke_mode {
@@ -475,7 +475,7 @@ machine execute_suite(
 
             let code: u32 = match !real_ok && !synth_ok {
                 true -> {
-                    |stderr|::ErrorConsole::write_line("ogrep-tools suite: no corpora ready (run without --no-fetch or use --smoke).");
+                    |stderr|::ErrorConsole::write_line("holygrep-tools suite: no corpora ready (run without --no-fetch or use --smoke).");
                     2u32
                 },
                 false -> blocks? run_selected_sections(cfg, @reg, @corpora)
@@ -600,7 +600,7 @@ machine run_selected_sections(
                                 linux_single,
                                 corpora.linux_single_bytes,
                                 false,
-                                "Headline 3b — Single-File Default/MT (ogrep & bgrep parallel pread vs rg 1T)",
+                                "Headline 3b — Single-File Default/MT (holygrep & bgrep parallel pread vs rg 1T)",
                                 |pages|::as_mut_slice::<u8>(@mutable md_storage),
                                 |pages|::as_mut_slice::<u8>(@mutable json_storage),
                                 @mutable rep

@@ -1,5 +1,5 @@
-// Per-case execution and comparison harness for `ogrep-tools oracle`.
-// Runs `ogrep` and `ripgrep` with captured stdin/stdout/stderr, canonicalizes
+// Per-case execution and comparison harness for `holygrep-tools oracle`.
+// Runs `holygrep` and `ripgrep` with captured stdin/stdout/stderr, canonicalizes
 // both outputs via `oracle_canonical`, updates pass/fail/skip counters, and
 // prints one concise status row per case.
 
@@ -27,8 +27,8 @@ public data OracleCounters [copy] {
 }
 
 public data OraclePaths [copy] {
-    ogrep_buf: [u8; 1024];
-    ogrep_len: u64;
+    holygrep_buf: [u8; 1024];
+    holygrep_len: u64;
     rg_buf: [u8; 1024];
     rg_len: u64;
     filter_buf: [u8; 256];
@@ -289,7 +289,7 @@ public machine check_case(
                     let root_slice: @[u8] = @paths.root_buf[0u64..|support|::min_u64(paths.root_len, 512u64)];
                     let work_len: u64 = |support|::join_path(root_slice, fixture_subdir_name(fixture), @mutable work_dir[..]);
                     let cwd: @[u8] = @work_dir[0u64..work_len];
-                    let og_exe: @[u8] = @paths.ogrep_buf[0u64..|support|::min_u64(paths.ogrep_len, 1024u64)];
+                    let og_exe: @[u8] = @paths.holygrep_buf[0u64..|support|::min_u64(paths.holygrep_len, 1024u64)];
                     let rg_exe: @[u8] = @paths.rg_buf[0u64..|support|::min_u64(paths.rg_len, 1024u64)];
 
                     let og_run: |support|::CapturedRun = blocks? |support|::run_captured(
@@ -439,11 +439,11 @@ public machine check_case(
         _ = |support|::append_u64(@mutable line[..], @mutable cursor, want_rc as u64);
         _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " rg=");
         _ = |support|::append_u64(@mutable line[..], @mutable cursor, rg_rc as u64);
-        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " ogrep=");
+        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " holygrep=");
         _ = |support|::append_u64(@mutable line[..], @mutable cursor, og_rc as u64);
         _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " | rg_bytes=");
         _ = |support|::append_u64(@mutable line[..], @mutable cursor, expected.length);
-        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " ogrep_bytes=");
+        _ = |support|::append_bytes(@mutable line[..], @mutable cursor, " holygrep_bytes=");
         _ = |support|::append_u64(@mutable line[..], @mutable cursor, actual.length);
         |console|::Console::write_line(@line[0u64..|support|::min_u64(cursor, 256u64)]);
     }

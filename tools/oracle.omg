@@ -1,4 +1,4 @@
-// Top-level CLI entry for `ogrep-tools oracle` and `ogrep-tools bench`.
+// Top-level CLI entry for `holygrep-tools oracle` and `holygrep-tools bench`.
 // Parses explicit full-word flags, builds isolated fixtures under `target/`,
 // allocates reusable page buffers for the 238 differential cases, and cleans
 // up the temporary fixture directory on exit.
@@ -24,19 +24,19 @@ public machine print_oracle_help(
 {
     match bench_mode {
         true -> {
-            |console|::Console::write_line("Usage: ogrep-tools bench [--ogrep PATH] [--rg PATH] [--corpus DIR]");
+            |console|::Console::write_line("Usage: holygrep-tools bench [--holygrep PATH] [--rg PATH] [--corpus DIR]");
             |console|::Console::write_line("");
-            |console|::Console::write_line("Run the five-workload hyperfine benchmark comparing ogrep against ripgrep.");
+            |console|::Console::write_line("Run the five-workload hyperfine benchmark comparing holygrep against ripgrep.");
         },
         false -> {
-            |console|::Console::write_line("Usage: ogrep-tools oracle [--ogrep PATH] [--rg PATH] [--filter SUBSTR]");
+            |console|::Console::write_line("Usage: holygrep-tools oracle [--holygrep PATH] [--rg PATH] [--filter SUBSTR]");
             |console|::Console::write_line("");
             |console|::Console::write_line("Run the 238-case differential compatibility suite against ripgrep.");
         }
     };
     |console|::Console::write_line("");
     |console|::Console::write_line("Options:");
-    |console|::Console::write_line("  --ogrep PATH     Candidate ogrep executable (default: target/release/omega-program[.exe])");
+    |console|::Console::write_line("  --holygrep PATH     Candidate holygrep executable (default: target/release/holygrep[.exe])");
     |console|::Console::write_line("  --rg PATH        Reference ripgrep executable (default: rg on PATH)");
     |console|::Console::write_line("  --filter SUBSTR  Only run cases whose name matches SUBSTR (oracle mode)");
     |console|::Console::write_line("  --corpus DIR     Directory to benchmark (bench mode, default: .)");
@@ -51,8 +51,8 @@ public machine run_oracle(
     terminates?
     reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
-    mutable ogrep_spec: [u8; 512];
-    mutable ogrep_spec_len: u64 = |support|::copy_slice(@mutable ogrep_spec[..], |host_platform|::HostPlatform::default_ogrep_binary());
+    mutable holygrep_spec: [u8; 512];
+    mutable holygrep_spec_len: u64 = |support|::copy_slice(@mutable holygrep_spec[..], |host_platform|::HostPlatform::default_holygrep_binary());
     mutable rg_spec: [u8; 512];
     mutable rg_spec_len: u64 = |support|::copy_slice(@mutable rg_spec[..], "rg");
     mutable filter_buf: [u8; 256];
@@ -63,8 +63,8 @@ public machine run_oracle(
 
     let parse_ok: bool8 = parse_oracle_args(
         first_arg_index,
-        @mutable ogrep_spec[..],
-        @mutable ogrep_spec_len,
+        @mutable holygrep_spec[..],
+        @mutable holygrep_spec_len,
         @mutable rg_spec[..],
         @mutable rg_spec_len,
         @mutable filter_buf[..],
@@ -81,17 +81,20 @@ public machine run_oracle(
         !parse_ok -> 2u32,
         _ -> {
             mutable paths: |runner|::OraclePaths;
-            paths.ogrep_len = blocks? |support|::resolve_executable(@ogrep_spec[0u64..|support|::min_u64(ogrep_spec_len, 512u64)], @mutable paths.ogrep_buf[..]);
+            paths.holygrep_len = blocks? |support|::resolve_executable(
+                @holygrep_spec[0u64..|support|::min_u64(holygrep_spec_len, 512u64)],
+                @mutable paths.holygrep_buf[..]
+            );
             paths.rg_len = blocks? |support|::resolve_executable(@rg_spec[0u64..|support|::min_u64(rg_spec_len, 512u64)], @mutable paths.rg_buf[..]);
             paths.filter_len = |support|::copy_slice(@mutable paths.filter_buf[..], @filter_buf[0u64..|support|::min_u64(filter_len, 256u64)]);
             let result_value: u32 = match {
-                paths.ogrep_len == 0u64 -> {
-                    |stderr|::ErrorConsole::write("ogrep-tools: candidate executable not found: ");
-                    |stderr|::ErrorConsole::write_line(@ogrep_spec[0u64..|support|::min_u64(ogrep_spec_len, 512u64)]);
+                paths.holygrep_len == 0u64 -> {
+                    |stderr|::ErrorConsole::write("holygrep-tools: candidate executable not found: ");
+                    |stderr|::ErrorConsole::write_line(@holygrep_spec[0u64..|support|::min_u64(holygrep_spec_len, 512u64)]);
                     2u32
                 },
                 paths.rg_len == 0u64 -> {
-                    |stderr|::ErrorConsole::write("ogrep-tools: ripgrep executable not found: ");
+                    |stderr|::ErrorConsole::write("holygrep-tools: ripgrep executable not found: ");
                     |stderr|::ErrorConsole::write_line(@rg_spec[0u64..|support|::min_u64(rg_spec_len, 512u64)]);
                     2u32
                 },
@@ -105,8 +108,8 @@ public machine run_oracle(
 
     machine parse_oracle_args(
         index: u64,
-        ogrep_spec: @mutable [u8],
-        ogrep_spec_len: @mutable u64,
+        holygrep_spec: @mutable [u8],
+        holygrep_spec_len: @mutable u64,
         rg_spec: @mutable [u8],
         rg_spec_len: @mutable u64,
         filter_buf: @mutable [u8],
@@ -136,8 +139,8 @@ public machine run_oracle(
                     |support|::ReadResult::Ok { length } -> {
                         let arg: @[u8] = @arg_buf[0u64..|support|::min_u64(length, 512u64)];
                         let is_help: bool8 = |support|::bytes_equal(arg, "--help");
-                        let is_ogrep: bool8 = |support|::bytes_equal(arg, "--ogrep");
-                        let is_ogrep_eq: bool8 = arg.length >= 8u64 && |support|::starts_with(arg, "--ogrep=");
+                        let is_holygrep: bool8 = |support|::bytes_equal(arg, "--holygrep");
+                        let is_holygrep_eq: bool8 = arg.length >= 11u64 && |support|::starts_with(arg, "--holygrep=");
                         let is_rg: bool8 = |support|::bytes_equal(arg, "--rg");
                         let is_rg_eq: bool8 = arg.length >= 5u64 && |support|::starts_with(arg, "--rg=");
                         let is_filter: bool8 = |support|::bytes_equal(arg, "--filter");
@@ -148,20 +151,20 @@ public machine run_oracle(
                             is_help -> {
                                 $show_help = true;
                             },
-                            is_ogrep ->
-                                match |support|::read_argument_into(index + 1u64, ogrep_spec) {
+                            is_holygrep ->
+                                match |support|::read_argument_into(index + 1u64, holygrep_spec) {
                                     |support|::ReadResult::Ok { length as vlen } -> {
-                                        $ogrep_spec_len = vlen;
+                                        $holygrep_spec_len = vlen;
                                         next_index = index + 2u64;
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools: --ogrep requires a path");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools: --holygrep requires a path");
                                         done_ok = false;
                                     }
                                 },
-                            is_ogrep_eq -> {
-                                $ogrep_spec_len = |support|::copy_slice(ogrep_spec, @arg[8u64..arg.length]);
+                            is_holygrep_eq -> {
+                                $holygrep_spec_len = |support|::copy_slice(holygrep_spec, @arg[11u64..arg.length]);
                                 next_index = index + 1u64;
                                 keep_going = true;
                             },
@@ -173,7 +176,7 @@ public machine run_oracle(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools: --rg requires a path");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools: --rg requires a path");
                                         done_ok = false;
                                     }
                                 },
@@ -190,7 +193,7 @@ public machine run_oracle(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools: --filter requires a substring");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools: --filter requires a substring");
                                         done_ok = false;
                                     }
                                 },
@@ -207,7 +210,7 @@ public machine run_oracle(
                                         keep_going = true;
                                     },
                                     _ -> {
-                                        |stderr|::ErrorConsole::write_line("ogrep-tools: --corpus requires a directory");
+                                        |stderr|::ErrorConsole::write_line("holygrep-tools: --corpus requires a directory");
                                         done_ok = false;
                                     }
                                 },
@@ -217,7 +220,7 @@ public machine run_oracle(
                                 keep_going = true;
                             },
                             _ -> {
-                                |stderr|::ErrorConsole::write("ogrep-tools: unknown option: ");
+                                |stderr|::ErrorConsole::write("holygrep-tools: unknown option: ");
                                 |stderr|::ErrorConsole::write_line(arg);
                                 done_ok = false;
                             }
@@ -226,7 +229,8 @@ public machine run_oracle(
                 }
         };
         transition keep_going {
-            true -> parse_oracle_args(next_index, ogrep_spec, ogrep_spec_len, rg_spec, rg_spec_len, filter_buf, filter_len, corpus_buf, corpus_len, show_help),
+            true ->
+                parse_oracle_args(next_index, holygrep_spec, holygrep_spec_len, rg_spec, rg_spec_len, filter_buf, filter_len, corpus_buf, corpus_len, show_help),
             false -> done_ok
         }
     }
@@ -239,7 +243,7 @@ public machine run_oracle(
         reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |launch_auth|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
     {
         _ = blocks? |support|::ensure_dir_all("target");
-        paths.root_len = |support|::format_unique_dir("target", "ogrep-oracle-", @mutable paths.root_buf[..]);
+        paths.root_len = |support|::format_unique_dir("target", "holygrep-oracle-", @mutable paths.root_buf[..]);
         let root_slice: @[u8] = @paths.root_buf[0u64..|support|::min_u64(paths.root_len, 512u64)];
 
         mutable basic_dir: [u8; 768];
@@ -260,7 +264,7 @@ public machine run_oracle(
         let result_value: u32 = match fixtures_ok {
             false -> {
                 blocks? |support|::remove_dir_tree(root_slice);
-                |stderr|::ErrorConsole::write_line("ogrep-tools: failed to create oracle fixtures");
+                |stderr|::ErrorConsole::write_line("holygrep-tools: failed to create oracle fixtures");
                 2u32
             },
             true -> {
@@ -394,7 +398,7 @@ public machine run_oracle(
     {
         let result_value: u32 = match blocks? |support|::is_directory(corpus) {
             false -> {
-                |stderr|::ErrorConsole::write("ogrep-tools: corpus directory not found: ");
+                |stderr|::ErrorConsole::write("holygrep-tools: corpus directory not found: ");
                 |stderr|::ErrorConsole::write_line(corpus);
                 2u32
             },
@@ -403,12 +407,12 @@ public machine run_oracle(
                 let hf_len: u64 = blocks? |support|::resolve_executable("hyperfine", @mutable hf_path[..]);
                 let result_value: u32 = match hf_len == 0u64 {
                     true -> {
-                        |stderr|::ErrorConsole::write_line("ogrep-tools: hyperfine executable not found on PATH");
+                        |stderr|::ErrorConsole::write_line("holygrep-tools: hyperfine executable not found on PATH");
                         2u32
                     },
                     false -> {
                         let hf_exe: @[u8] = @hf_path[0u64..hf_len];
-                        let og_exe: @[u8] = @paths.ogrep_buf[0u64..|support|::min_u64(paths.ogrep_len, 1024u64)];
+                        let og_exe: @[u8] = @paths.holygrep_buf[0u64..|support|::min_u64(paths.holygrep_len, 1024u64)];
                         let rg_exe: @[u8] = @paths.rg_buf[0u64..|support|::min_u64(paths.rg_len, 1024u64)];
                         let ok: bool8 = blocks? run_one_bench(
                             hf_exe,

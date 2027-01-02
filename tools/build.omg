@@ -1,13 +1,13 @@
-// Build plan for the pure-Omega developer and verification tools (`ogrep-tools`).
+// Build plan for the pure-Omega developer and verification tools (`holygrep-tools`).
 // Replaces all Python scripts with a single proved-safe native CLI across all six
 // hosted targets (`windows_x86_64`, `windows_arm64`, `linux_x86_64`, `linux_arm64`,
 // `macos_arm64`, `macos_x86_64`) with zero `Unsafe` and zero assembly.
 //
 // Usage:
 //   omega build --build-dir target/release/tools tools/build.omg
-//   ./target/release/tools/ogrep-tools build-all [--target windows_x86_64]
-//   ./target/release/tools/ogrep-tools oracle [--ogrep PATH] [--rg PATH] [--filter SUBSTR]
-//   ./target/release/tools/ogrep-tools bench [--ogrep PATH] [--rg PATH] [--corpus DIR]
+//   ./target/release/tools/holygrep-tools build-all [--target windows_x86_64]
+//   ./target/release/tools/holygrep-tools oracle [--holygrep PATH] [--rg PATH] [--filter SUBSTR]
+//   ./target/release/tools/holygrep-tools bench [--holygrep PATH] [--rg PATH] [--corpus DIR]
 
 use tools.omg as app;
 use platform.omg as host_platform;
@@ -23,7 +23,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 machine build(
     builder: @mutable BuildPlan
 ) {
-    builder.product = BuildProduct::Application { name: "ogrep_tools" };
+    builder.product = BuildProduct::Application { name: "holygrep_tools" };
 
     let system_reach: [BoundaryServiceReference; 15] = [
         Build::service::<|proc_auth|::ProcessArguments>(builder),

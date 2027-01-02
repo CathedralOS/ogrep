@@ -1,4 +1,4 @@
-// Root build plan for the `ogrep` application across all six hosted
+// Root build plan for the `holygrep` application across all six hosted
 // targets (`windows_x86_64`, `windows_arm64`, `linux_x86_64`, `linux_arm64`,
 // `macos_arm64`, `macos_x86_64`). We request 13 bundled `system` boundary
 // services plus `hardware` for portable wide SIMD (`u8x32`), and enable
@@ -42,7 +42,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 machine build(
     builder: @mutable BuildPlan
 ) {
-    builder.product = BuildProduct::Application { name: "ogrep" };
+    builder.product = BuildProduct::Application { name: "holygrep" };
     Build::enable_unsafe::<|unsafe_cap|::ForeignCodeExecution>(builder);
 
     let system_reach: [BoundaryServiceReference; 13] = [

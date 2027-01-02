@@ -1,4 +1,4 @@
-// Pure-Omega fixture tree generators for `ogrep-tools oracle`.
+// Pure-Omega fixture tree generators for `holygrep-tools oracle`.
 // Builds the `basic`, `tree`, `power`, `w2`, `large`, `links`, and `loop`
 // test directories inside an isolated scratch directory using only safe
 // `{system}/filesystem` operations.

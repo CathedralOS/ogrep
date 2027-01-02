@@ -1,4 +1,4 @@
-// OS-native worker thread pools for ogrep's `platform/` subsystem,
+// OS-native worker thread pools for holygrep's `platform/` subsystem,
 // satisfying `parallel_directory::ParallelThreadPlatform` and
 // `parallel_file::ChunkThreadPlatform` on Windows, Linux, and macOS.
 //
