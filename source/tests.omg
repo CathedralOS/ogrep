@@ -8,6 +8,7 @@ use source/subsystems/matching/kernels/tests.omg as kernel_tests;
 use source/subsystems/matching/regex/tests.omg as regex_tests;
 use source/subsystems/traversal/walker/tests.omg as walker_tests;
 use source/subsystems/traversal/glob.omg;
+use source/subsystems/matching/jit/tests.omg as jit_tests;
 use source/subsystems/matching/teddy/tests.omg as teddy_tests;
 
 public trait Suite {
@@ -78,4 +79,12 @@ public machine test_encoding_suite()
     crashes? Trap
 {
     |encoding|::test_encoding();
+}
+
+public machine test_jit_suite()
+    satisfies Suite::run
+    terminates?
+    crashes? Trap
+{
+    |jit_tests|::test_jit();
 }

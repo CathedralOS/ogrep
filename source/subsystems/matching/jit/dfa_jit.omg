@@ -1,0 +1,2242 @@
+// General eager-DFA Chi JIT compiler (`reaches none`).
+//
+// Builds a compact equivalence-classed DFA (<= 48 states, <= 16 byte classes)
+// from any supported `RegexProgram` (<= 64 NFA instructions: literals,
+// case-insensitive bytes, byte classes, `.`, alternations, quantifiers, `^`,
+// `$`, and ASCII-mode Unicode classes) and emits a single-mode `CHI\0` v1
+// module exporting `jit_scan_entry(content: @[u8], start: u64) -> u64`.
+//
+// Key optimizations:
+// - Single-mode emission compiles only the machines reachable for the active
+//   `(is_count_only, is_line_anchored)` configuration.
+// - Hoisted newline check handles `\n` once per iteration before state dispatch
+//   with branchless EOL count increments.
+// - Per-state destination coalescing merges all equivalence classes targeting
+//   the same next state into a single register-only byte-class predicate
+//   (complementing negated ASCII classes) and folds the majority destination
+//   into the fallback branch.
+// - `^`-anchored patterns jump straight into `dfa_skip_to_nl` on the first
+//   non-matching byte of each line.
+// - Stage 06 proves every slice index and termination bound (`content.length - pos`),
+//   emitting zero bounds checks in hot loops.
+
+use source/subsystems/matching/jit/chi_encoder.omg as enc;
+use source/subsystems/matching/jit/types.omg as jtypes;
+use source/subsystems/matching/regex/types.omg as rtypes;
+use source/subsystems/matching/regex/vm.omg;
+
+// Dynamic single-mode machine layout inside the Compiled-DFA Chi module.
+// Only machines reachable for the active `(is_count_only, is_line_anchored)`
+// configuration are emitted, exporting a single public `jit_scan_entry`.
+data DfaMachineLayout [copy] {
+    need_skip_nl: bool8;
+    need_fast_skip: bool8;
+    skip_nl_id: u32;
+    fast_skip_id: u32;
+    dfa_loop_id: u32;
+    entry_id: u32;
+}
+
+// ---------------------------------------------------------------------------
+// 1. NFA validation and eager subset-construction DFA builder
+// ---------------------------------------------------------------------------
+
+machine op_supported_for_dfa_jit(
+    op: |rtypes|::Op
+) -> bool8
+    reaches none
+{
+    transition op {
+        |rtypes|::Op::Jump -> true,
+        |rtypes|::Op::Byte -> true,
+        |rtypes|::Op::ByteInsensitive -> true,
+        |rtypes|::Op::AnyByteExceptNewline -> true,
+        |rtypes|::Op::AnyByte -> true,
+        |rtypes|::Op::Class -> true,
+        |rtypes|::Op::Split -> true,
+        |rtypes|::Op::AssertLineStart -> true,
+        |rtypes|::Op::AssertLineEnd -> true,
+        |rtypes|::Op::UnicodeAnyCharExceptNewline -> true,
+        |rtypes|::Op::UnicodeAnyChar -> true,
+        |rtypes|::Op::UnicodeWord -> true,
+        |rtypes|::Op::UnicodeNonWord -> true,
+        |rtypes|::Op::UnicodeSpace -> true,
+        |rtypes|::Op::UnicodeNonSpace -> true,
+        |rtypes|::Op::UnicodeDigit -> true,
+        |rtypes|::Op::UnicodeNonDigit -> true,
+        |rtypes|::Op::Match -> true,
+        _ -> false
+    }
+}
+
+machine validate_program_ops(
+    program: @|rtypes|::RegexProgram,
+    pc_index: u64
+) -> bool8
+    requires pc_index <= program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+    terminates by program.count - pc_index
+    reaches none
+{
+    transition pc_index == program.count {
+        true -> true,
+        false -> check_one_op(program, pc_index)
+    }
+
+    machine check_one_op(
+        program: @|rtypes|::RegexProgram,
+        pc_index: u64
+    ) -> bool8
+        requires pc_index < program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by program.count - pc_index
+        reaches none
+    {
+        let inst: |rtypes|::Instruction = program.code[pc_index];
+        let op_ok: bool8 = op_supported_for_dfa_jit(inst.op);
+        let targets_ok: bool8 = match inst.op {
+            |rtypes|::Op::Match -> true,
+            |rtypes|::Op::Split -> inst.next < program.count && inst.branch < program.count,
+            _ -> inst.next < program.count
+        };
+        transition op_ok && targets_ok {
+            true -> validate_program_ops(program, pc_index + 1u64),
+            false -> false
+        }
+    }
+}
+
+machine build_match_pc_mask(
+    program: @|rtypes|::RegexProgram,
+    pc_index: u64,
+    mask: u64
+) -> u64
+    requires pc_index <= program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+    terminates by program.count - pc_index
+    reaches none
+{
+    transition pc_index == program.count {
+        true -> mask,
+        false -> step_match_pc(program, pc_index, mask)
+    }
+
+    machine step_match_pc(
+        program: @|rtypes|::RegexProgram,
+        pc_index: u64,
+        mask: u64
+    ) -> u64
+        requires pc_index < program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by program.count - pc_index
+        reaches none
+    {
+        let next_mask: u64 = match program.code[pc_index].op in |rtypes|::Op::Match {
+            true -> mask | (1u64 << pc_index),
+            false -> mask
+        };
+        build_match_pc_mask(program, pc_index + 1u64, next_mask)
+    }
+}
+
+machine build_canonical_pc_mask(
+    program: @|rtypes|::RegexProgram,
+    pc_index: u64,
+    mask: u64
+) -> u64
+    requires pc_index <= program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+    terminates by program.count - pc_index
+    reaches none
+{
+    transition pc_index == program.count {
+        true -> mask,
+        false -> step_canonical_pc(program, pc_index, mask)
+    }
+
+    machine step_canonical_pc(
+        program: @|rtypes|::RegexProgram,
+        pc_index: u64,
+        mask: u64
+    ) -> u64
+        requires pc_index < program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by program.count - pc_index
+        reaches none
+    {
+        let op: |rtypes|::Op = program.code[pc_index].op;
+        let is_transient: bool8 = match op {
+            |rtypes|::Op::Jump -> true,
+            |rtypes|::Op::Split -> true,
+            |rtypes|::Op::AssertLineStart -> true,
+            _ -> false
+        };
+        let next_mask: u64 = match is_transient {
+            true -> mask,
+            false -> mask | (1u64 << pc_index)
+        };
+        build_canonical_pc_mask(program, pc_index + 1u64, next_mask)
+    }
+}
+
+// Fixed-point epsilon closure over a 64-bit active-PC bitmask, canonicalized to
+// keep only consuming ops, `AssertLineEnd`, and `Match` so distinct `Jump`/`Split`
+// paths reaching the same active NFA state deduplicate into one DFA state.
+machine epsilon_closure(
+    program: @|rtypes|::RegexProgram,
+    seed_mask: u64,
+    at_bol: bool8,
+    at_eol: bool8
+) -> u64
+    requires program.count <= |jtypes|::JIT_MAX_NFA_OPS
+    reaches none
+{
+    let raw_closed: u64 = iterate_closure(program, seed_mask, at_bol, at_eol, 0u64);
+    raw_closed & build_canonical_pc_mask(program, 0u64, 0u64)
+
+    machine expand_once(
+        program: @|rtypes|::RegexProgram,
+        mask: u64,
+        at_bol: bool8,
+        at_eol: bool8,
+        pc_index: u64,
+        expanded: u64
+    ) -> u64
+        requires pc_index <= program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by program.count - pc_index
+        reaches none
+    {
+        transition pc_index == program.count {
+            true -> expanded,
+            false -> expand_pc(program, mask, at_bol, at_eol, pc_index, expanded)
+        }
+    }
+
+    machine expand_pc(
+        program: @|rtypes|::RegexProgram,
+        mask: u64,
+        at_bol: bool8,
+        at_eol: bool8,
+        pc_index: u64,
+        expanded: u64
+    ) -> u64
+        requires pc_index < program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by program.count - pc_index
+        reaches none
+    {
+        let active: bool8 = (mask & (1u64 << pc_index)) != 0u64;
+        let next_expanded: u64 = match active {
+            false -> expanded,
+            true -> {
+                let inst: |rtypes|::Instruction = program.code[pc_index];
+                match inst.op {
+                    |rtypes|::Op::Jump ->
+                        match inst.next < 64u64 {
+                            true -> expanded | (1u64 << inst.next),
+                            false -> expanded
+                        },
+                    |rtypes|::Op::Split -> {
+                        let e1: u64 = match inst.next < 64u64 {
+                            true -> expanded | (1u64 << inst.next),
+                            false -> expanded
+                        };
+                        match inst.branch < 64u64 {
+                            true -> e1 | (1u64 << inst.branch),
+                            false -> e1
+                        }
+                    },
+                    |rtypes|::Op::AssertLineStart ->
+                        match at_bol && inst.next < 64u64 {
+                            true -> expanded | (1u64 << inst.next),
+                            false -> expanded
+                        },
+                    |rtypes|::Op::AssertLineEnd ->
+                        match at_eol && inst.next < 64u64 {
+                            true -> expanded | (1u64 << inst.next),
+                            false -> expanded
+                        },
+                    _ -> expanded
+                }
+            }
+        };
+        expand_once(program, mask, at_bol, at_eol, pc_index + 1u64, next_expanded)
+    }
+
+    machine iterate_closure(
+        program: @|rtypes|::RegexProgram,
+        current_mask: u64,
+        at_bol: bool8,
+        at_eol: bool8,
+        iteration: u64
+    ) -> u64
+        requires iteration <= |jtypes|::JIT_MAX_NFA_OPS && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by |jtypes|::JIT_MAX_NFA_OPS - iteration
+        reaches none
+    {
+        transition iteration == |jtypes|::JIT_MAX_NFA_OPS {
+            true -> current_mask,
+            false -> step_iteration(program, current_mask, at_bol, at_eol, iteration)
+        }
+    }
+
+    machine step_iteration(
+        program: @|rtypes|::RegexProgram,
+        current_mask: u64,
+        at_bol: bool8,
+        at_eol: bool8,
+        iteration: u64
+    ) -> u64
+        requires iteration < |jtypes|::JIT_MAX_NFA_OPS && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by |jtypes|::JIT_MAX_NFA_OPS - iteration
+        reaches none
+    {
+        let next_mask: u64 = expand_once(program, current_mask, at_bol, at_eol, 0u64, current_mask);
+        transition next_mask == current_mask {
+            true -> current_mask,
+            false -> iterate_closure(program, next_mask, at_bol, at_eol, iteration + 1u64)
+        }
+    }
+}
+
+// 64-bit consumption signature for byte `byte_val`: bit `pc` is 1 iff `code[pc]` consumes `byte_val`.
+machine byte_consume_signature(
+    program: @|rtypes|::RegexProgram,
+    byte_val: u8,
+    pc_index: u64,
+    sig: u64
+) -> u64
+    requires pc_index <= program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+    terminates by program.count - pc_index
+    reaches none
+{
+    transition pc_index == program.count {
+        true -> sig,
+        false -> step_sig(program, byte_val, pc_index, sig)
+    }
+
+    machine step_sig(
+        program: @|rtypes|::RegexProgram,
+        byte_val: u8,
+        pc_index: u64,
+        sig: u64
+    ) -> u64
+        requires pc_index < program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by program.count - pc_index
+        reaches none
+    {
+        let inst: |rtypes|::Instruction = program.code[pc_index];
+        let matched: bool8 = |rtypes|::is_ascii_consumable_op(inst.op) && |vm|::consumes(program, inst, byte_val);
+        let next_sig: u64 = match matched {
+            true -> sig | (1u64 << pc_index),
+            false -> sig
+        };
+        byte_consume_signature(program, byte_val, pc_index + 1u64, next_sig)
+    }
+}
+
+// Advances all active NFA PCs in `active_mask` that consume `rep_byte` to their `next` PCs.
+machine step_nfa_mask(
+    program: @|rtypes|::RegexProgram,
+    active_mask: u64,
+    rep_byte: u8,
+    pc_index: u64,
+    out_mask: u64
+) -> u64
+    requires pc_index <= program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+    terminates by program.count - pc_index
+    reaches none
+{
+    transition pc_index == program.count {
+        true -> out_mask,
+        false -> step_one_pc(program, active_mask, rep_byte, pc_index, out_mask)
+    }
+
+    machine step_one_pc(
+        program: @|rtypes|::RegexProgram,
+        active_mask: u64,
+        rep_byte: u8,
+        pc_index: u64,
+        out_mask: u64
+    ) -> u64
+        requires pc_index < program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by program.count - pc_index
+        reaches none
+    {
+        let active: bool8 = (active_mask & (1u64 << pc_index)) != 0u64;
+        let next_out: u64 = match active {
+            false -> out_mask,
+            true -> {
+                let inst: |rtypes|::Instruction = program.code[pc_index];
+                match |rtypes|::is_ascii_consumable_op(inst.op) && |vm|::consumes(program, inst, rep_byte) && inst.next < 64u64 {
+                    true -> out_mask | (1u64 << inst.next),
+                    false -> out_mask
+                }
+            }
+        };
+        step_nfa_mask(program, active_mask, rep_byte, pc_index + 1u64, next_out)
+    }
+}
+
+// Builds the materialized DFA table for `program`. Returns false (fail closed)
+// if unsupported opcodes appear, empty lines match, CRLF ambiguity arises, or
+// byte classes (> 16) / DFA states (> 48) exceed JIT budgets.
+public machine build_jit_dfa(
+    program: @|rtypes|::RegexProgram,
+    dfa: @mutable |jtypes|::JitDfaTable
+) -> bool8
+    reaches none
+{
+    let basic_ok: bool8 = program.count > 0u64 && program.count <= |jtypes|::JIT_MAX_NFA_OPS && program.entry < program.count && program.class_count <= 32u64
+        && validate_program_ops(program, 0u64);
+
+    let built: bool8 = match basic_ok {
+        false -> false,
+        true -> {
+            dfa.state_count = 0u64;
+            dfa.class_count = 0u64;
+            dfa.bol_state = 0u64;
+            dfa.mid_state = 0u64;
+            dfa.is_line_anchored = false;
+            dfa.has_eol_anchor = false;
+            dfa.uses_cr_check = false;
+            dfa.requires_ascii = program.uses_unicode;
+            dfa.newline_class = 0u64;
+            dfa.cr_class = 0u64;
+            clear_class_bits(dfa, 0u64);
+
+            // Partition bytes 0..=255 into <= 16 equivalence classes; class 0 is reserved for '\n' (0x0A).
+            mutable class_sigs: [u64; 16];
+            mutable class_reps: [u8; 16];
+            dfa.class_count = 1u64;
+            dfa.newline_class = 0u64;
+            class_sigs[0u64] = 0u64;
+            class_reps[0u64] = 0x0Au8;
+            dfa.byte_to_class[0x0Au64] = 0u8;
+            dfa.class_bits0[0u64] = 1u64 << 0x0Au64;
+
+            let classes_ok: bool8 = partition_bytes(program, dfa, @mutable class_sigs, @mutable class_reps, 0u64);
+            match classes_ok {
+                false -> false,
+                true -> {
+                    dfa.cr_class = dfa.byte_to_class[0x0Du64] as u64;
+                    let match_pc_mask: u64 = build_match_pc_mask(program, 0u64, 0u64);
+                    let entry_bit: u64 = 1u64 << program.entry;
+                    let seed_bol: u64 = epsilon_closure(program, entry_bit, true, false);
+                    let seed_bol_eol: u64 = epsilon_closure(program, entry_bit, true, true);
+                    let seed_mid: u64 = epsilon_closure(program, entry_bit, false, false);
+
+                    // Refuse empty-matching regexes (handled by AOT line-by-line matcher).
+                    match match_pc_mask == 0u64 || (seed_bol & match_pc_mask) != 0u64 || (seed_bol_eol & match_pc_mask) != 0u64 {
+                        true -> false,
+                        false -> {
+                            // Register state 0 (bol_state) and mid_state.
+                            dfa.state_masks[0u64] = seed_bol;
+                            dfa.accept_at_eol[0u64] = false;
+                            dfa.state_count = 1u64;
+                            dfa.bol_state = 0u64;
+                            match seed_mid == seed_bol {
+                                true -> {
+                                    dfa.mid_state = 0u64;
+                                    dfa.is_line_anchored = false;
+                                },
+                                false -> {
+                                    dfa.state_masks[1u64] = seed_mid;
+                                    dfa.accept_at_eol[1u64] = false;
+                                    dfa.mid_state = 1u64;
+                                    dfa.is_line_anchored = seed_mid == 0u64;
+                                }
+                            };
+                            dfa.state_count = match seed_mid == seed_bol {
+                                true -> 1u64,
+                                false -> 2u64
+                            };
+
+                            let expand_ok: bool8 = match dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES {
+                                true -> expand_all_states(program, dfa, @class_reps, seed_mid, match_pc_mask, 0u64),
+                                false -> false
+                            };
+                            match expand_ok {
+                                false -> false,
+                                true ->
+                                    match dfa.state_count >= 1u64 && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES && dfa.mid_state < dfa.state_count
+                                            && dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES && dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES {
+                                        false -> false,
+                                        true -> {
+                                            dfa.is_line_anchored = dfa.mid_state != dfa.bol_state && !dfa.accept_at_eol[dfa.mid_state] && mid_state_self_loops(
+                                                dfa,
+                                                1u64
+                                            );
+                                            dfa.requires_ascii = compute_exact_requires_ascii(program, dfa);
+                                            true
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    built
+
+    machine clear_class_bits(
+        dfa: @mutable |jtypes|::JitDfaTable,
+        slot: u64
+    )
+        requires slot <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by |jtypes|::JIT_MAX_BYTE_CLASSES - slot
+        reaches none
+    {
+        transition slot == |jtypes|::JIT_MAX_BYTE_CLASSES {
+            true -> {},
+            false -> step_clear_class_bits(dfa, slot)
+        }
+    }
+
+    machine step_clear_class_bits(
+        dfa: @mutable |jtypes|::JitDfaTable,
+        slot: u64
+    )
+        requires slot < |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by |jtypes|::JIT_MAX_BYTE_CLASSES - slot
+        reaches none
+    {
+        dfa.class_bits0[slot] = 0u64;
+        dfa.class_bits1[slot] = 0u64;
+        dfa.class_bits2[slot] = 0u64;
+        dfa.class_bits3[slot] = 0u64;
+        clear_class_bits(dfa, slot + 1u64)
+    }
+
+    machine set_dfa_class_bit(
+        dfa: @mutable |jtypes|::JitDfaTable,
+        cls: u64,
+        byte_val: u64
+    )
+        requires cls < |jtypes|::JIT_MAX_BYTE_CLASSES && byte_val < 256u64
+        reaches none
+    {
+        let bit_mask: u64 = 1u64 << (byte_val & 0x3Fu64);
+        match byte_val >> 6u64 {
+            0u64 -> {
+                dfa.class_bits0[cls] = dfa.class_bits0[cls] | bit_mask;
+            },
+            1u64 -> {
+                dfa.class_bits1[cls] = dfa.class_bits1[cls] | bit_mask;
+            },
+            2u64 -> {
+                dfa.class_bits2[cls] = dfa.class_bits2[cls] | bit_mask;
+            },
+            _ -> {
+                dfa.class_bits3[cls] = dfa.class_bits3[cls] | bit_mask;
+            }
+        };
+    }
+
+    machine find_or_add_class(
+        dfa: @mutable |jtypes|::JitDfaTable,
+        class_sigs: @mutable [u64; 16],
+        class_reps: @mutable [u8; 16],
+        sig: u64,
+        byte_val: u8,
+        scan_cls: u64
+    ) -> u64
+        requires scan_cls >= 1u64 && scan_cls <= dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by dfa.class_count - scan_cls
+        reaches none
+    {
+        transition {
+            scan_cls == dfa.class_count -> insert_class(dfa, class_sigs, class_reps, sig, byte_val),
+            class_sigs[scan_cls] == sig -> scan_cls,
+            _ -> find_or_add_class(dfa, class_sigs, class_reps, sig, byte_val, scan_cls + 1u64)
+        }
+    }
+
+    machine insert_class(
+        dfa: @mutable |jtypes|::JitDfaTable,
+        class_sigs: @mutable [u64; 16],
+        class_reps: @mutable [u8; 16],
+        sig: u64,
+        byte_val: u8
+    ) -> u64
+        reaches none
+    {
+        let current_count: u64 = dfa.class_count;
+        let cls: u64 = match current_count < |jtypes|::JIT_MAX_BYTE_CLASSES {
+            true -> {
+                class_sigs[current_count] = sig;
+                class_reps[current_count] = byte_val;
+                dfa.class_count = current_count + 1u64;
+                current_count
+            },
+            false -> |jtypes|::JIT_MAX_BYTE_CLASSES
+        };
+        cls
+    }
+
+    machine partition_bytes(
+        program: @|rtypes|::RegexProgram,
+        dfa: @mutable |jtypes|::JitDfaTable,
+        class_sigs: @mutable [u64; 16],
+        class_reps: @mutable [u8; 16],
+        byte_val: u64
+    ) -> bool8
+        requires byte_val <= 256u64
+            && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+            && dfa.class_count >= 1u64
+            && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by 256u64 - byte_val
+        reaches none
+    {
+        transition byte_val == 256u64 {
+            true -> true,
+            false -> partition_one_byte(program, dfa, class_sigs, class_reps, byte_val)
+        }
+    }
+
+    machine partition_one_byte(
+        program: @|rtypes|::RegexProgram,
+        dfa: @mutable |jtypes|::JitDfaTable,
+        class_sigs: @mutable [u64; 16],
+        class_reps: @mutable [u8; 16],
+        byte_val: u64
+    ) -> bool8
+        requires byte_val < 256u64 && program.count <= |jtypes|::JIT_MAX_NFA_OPS && dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by 256u64 - byte_val
+        reaches none
+    {
+        let step_ok: bool8 = match byte_val == 0x0Au64 {
+            true -> true,
+            false -> {
+                let sig: u64 = byte_consume_signature(program, byte_val as u8, 0u64, 0u64);
+                let cls: u64 = find_or_add_class(dfa, class_sigs, class_reps, sig, byte_val as u8, 1u64);
+                match cls < |jtypes|::JIT_MAX_BYTE_CLASSES {
+                    true -> {
+                        dfa.byte_to_class[byte_val] = cls as u8;
+                        set_dfa_class_bit(dfa, cls, byte_val);
+                        true
+                    },
+                    false -> false
+                }
+            }
+        };
+        transition step_ok && dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES {
+            true -> partition_bytes(program, dfa, class_sigs, class_reps, byte_val + 1u64),
+            false -> false
+        }
+    }
+
+    machine find_or_add_state(
+        dfa: @mutable |jtypes|::JitDfaTable,
+        mask: u64,
+        scan_state: u64
+    ) -> u64
+        requires scan_state <= dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        terminates by dfa.state_count - scan_state
+        reaches none
+    {
+        transition {
+            scan_state == dfa.state_count -> insert_state(dfa, mask),
+            dfa.state_masks[scan_state] == mask -> scan_state,
+            _ -> find_or_add_state(dfa, mask, scan_state + 1u64)
+        }
+    }
+
+    machine insert_state(
+        dfa: @mutable |jtypes|::JitDfaTable,
+        mask: u64
+    ) -> u64
+        reaches none
+    {
+        let current_count: u64 = dfa.state_count;
+        let state_id: u64 = match current_count < |jtypes|::JIT_MAX_DFA_STATES {
+            true -> {
+                dfa.state_masks[current_count] = mask;
+                dfa.accept_at_eol[current_count] = false;
+                dfa.state_count = current_count + 1u64;
+                current_count
+            },
+            false -> |jtypes|::JIT_MAX_DFA_STATES
+        };
+        state_id
+    }
+
+    machine expand_state_classes(
+        program: @|rtypes|::RegexProgram,
+        dfa: @mutable |jtypes|::JitDfaTable,
+        class_reps: @[u8; 16],
+        seed_mid: u64,
+        match_pc_mask: u64,
+        state_id: u64,
+        cls: u64
+    ) -> bool8
+        requires state_id < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires cls <= dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        requires program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by dfa.class_count - cls
+        reaches none
+    {
+        transition cls == dfa.class_count {
+            true -> true,
+            false -> expand_one_edge(program, dfa, class_reps, seed_mid, match_pc_mask, state_id, cls)
+        }
+    }
+
+    machine expand_one_edge(
+        program: @|rtypes|::RegexProgram,
+        dfa: @mutable |jtypes|::JitDfaTable,
+        class_reps: @[u8; 16],
+        seed_mid: u64,
+        match_pc_mask: u64,
+        state_id: u64,
+        cls: u64
+    ) -> bool8
+        requires state_id < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires cls < dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        requires program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by dfa.class_count - cls
+        reaches none
+    {
+        let table_slot: u64 = state_id * 16u64 + cls;
+        let edge_ok: bool8 = match cls == 0u64 {
+            true -> {
+                // Newline class: accept if EOL accepts, else reset to bol_state (0).
+                dfa.transitions[table_slot] = match dfa.accept_at_eol[state_id] {
+                    true -> |jtypes|::JIT_DFA_ACCEPT,
+                    false -> 0u8
+                };
+                true
+            },
+            false -> {
+                let stepped: u64 = step_nfa_mask(program, dfa.state_masks[state_id], class_reps[cls], 0u64, 0u64);
+                let closed: u64 = epsilon_closure(program, stepped | seed_mid, false, false);
+                match (closed & match_pc_mask) != 0u64 {
+                    true -> {
+                        dfa.transitions[table_slot] = |jtypes|::JIT_DFA_ACCEPT;
+                        true
+                    },
+                    false -> {
+                        let next_id: u64 = find_or_add_state(dfa, closed, 0u64);
+                        match next_id < |jtypes|::JIT_MAX_DFA_STATES {
+                            true -> {
+                                dfa.transitions[table_slot] = next_id as u8;
+                                true
+                            },
+                            false -> false
+                        }
+                    }
+                }
+            }
+        };
+        transition edge_ok && state_id < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES && cls + 1u64 <= dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES {
+            true -> expand_state_classes(program, dfa, class_reps, seed_mid, match_pc_mask, state_id, cls + 1u64),
+            false -> false
+        }
+    }
+
+    machine expand_all_states(
+        program: @|rtypes|::RegexProgram,
+        dfa: @mutable |jtypes|::JitDfaTable,
+        class_reps: @[u8; 16],
+        seed_mid: u64,
+        match_pc_mask: u64,
+        state_id: u64
+    ) -> bool8
+        requires state_id <= |jtypes|::JIT_MAX_DFA_STATES && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by |jtypes|::JIT_MAX_DFA_STATES - state_id
+        reaches none
+    {
+        transition state_id >= dfa.state_count || state_id == |jtypes|::JIT_MAX_DFA_STATES {
+            true -> true,
+            false -> expand_one_state(program, dfa, class_reps, seed_mid, match_pc_mask, state_id)
+        }
+    }
+
+    machine expand_one_state(
+        program: @|rtypes|::RegexProgram,
+        dfa: @mutable |jtypes|::JitDfaTable,
+        class_reps: @[u8; 16],
+        seed_mid: u64,
+        match_pc_mask: u64,
+        state_id: u64
+    ) -> bool8
+        requires state_id < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        terminates by |jtypes|::JIT_MAX_DFA_STATES - state_id
+        reaches none
+    {
+        let eol_closed: u64 = epsilon_closure(program, dfa.state_masks[state_id], false, true);
+        let eol_hit: bool8 = (eol_closed & match_pc_mask) != 0u64;
+        dfa.accept_at_eol[state_id] = eol_hit;
+        match eol_hit {
+            true -> {
+                dfa.has_eol_anchor = true;
+            },
+            false -> {}
+        };
+        let row_ok: bool8 = expand_state_classes(program, dfa, class_reps, seed_mid, match_pc_mask, state_id, 0u64);
+        transition row_ok && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES {
+            true -> expand_all_states(program, dfa, class_reps, seed_mid, match_pc_mask, state_id + 1u64),
+            false -> false
+        }
+    }
+
+    machine compute_exact_requires_ascii(
+        program: @|rtypes|::RegexProgram,
+        dfa: @|jtypes|::JitDfaTable
+    ) -> bool8
+        requires program.count <= |jtypes|::JIT_MAX_NFA_OPS
+        requires dfa.state_count >= 1u64 && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        reaches none
+    {
+        let unicode_mode: u8 = scan_unicode_ops(program, 0u64, false);
+        let result: bool8 = match unicode_mode {
+            0u8 -> false,
+            1u8 -> {
+                let high_cls: u8 = dfa.byte_to_class[0x80u64];
+                let high_cls_u64: u64 = high_cls as u64;
+                match high_cls_u64 < dfa.class_count && all_high_bytes_same_class(dfa, 0x80u64, high_cls) {
+                    false -> true,
+                    true -> !high_class_idempotent(dfa, 0u64, high_cls_u64)
+                }
+            },
+            _ -> true
+        };
+        result
+
+        machine scan_unicode_ops(
+            program: @|rtypes|::RegexProgram,
+            pc_index: u64,
+            has_unicode_any: bool8
+        ) -> u8
+            requires pc_index <= program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+            terminates by program.count - pc_index
+            reaches none
+        {
+            let finished_mode: u8 = match has_unicode_any {
+                true -> 1u8,
+                false -> 0u8
+            };
+            transition pc_index == program.count {
+                true -> finished_mode,
+                false -> step_unicode_op(program, pc_index, has_unicode_any)
+            }
+        }
+
+        machine step_unicode_op(
+            program: @|rtypes|::RegexProgram,
+            pc_index: u64,
+            has_unicode_any: bool8
+        ) -> u8
+            requires pc_index < program.count && program.count <= |jtypes|::JIT_MAX_NFA_OPS
+            terminates by program.count - pc_index
+            reaches none
+        {
+            let op: |rtypes|::Op = program.code[pc_index].op;
+            let is_unicode_class: bool8 = match op {
+                |rtypes|::Op::UnicodeWord -> true,
+                |rtypes|::Op::UnicodeNonWord -> true,
+                |rtypes|::Op::UnicodeSpace -> true,
+                |rtypes|::Op::UnicodeNonSpace -> true,
+                |rtypes|::Op::UnicodeDigit -> true,
+                |rtypes|::Op::UnicodeNonDigit -> true,
+                _ -> false
+            };
+            let next_any: bool8 = has_unicode_any || match op {
+                |rtypes|::Op::UnicodeAnyCharExceptNewline -> true,
+                |rtypes|::Op::UnicodeAnyChar -> true,
+                _ -> false
+            };
+            transition is_unicode_class {
+                true -> 2u8,
+                false -> scan_unicode_ops(program, pc_index + 1u64, next_any)
+            }
+        }
+
+        machine all_high_bytes_same_class(
+            dfa: @|jtypes|::JitDfaTable,
+            byte_val: u64,
+            expected_cls: u8
+        ) -> bool8
+            requires byte_val >= 0x80u64 && byte_val <= 0x100u64
+            terminates by 0x100u64 - byte_val
+            reaches none
+        {
+            transition byte_val == 0x100u64 {
+                true -> true,
+                false -> step_high_byte_class(dfa, byte_val, expected_cls)
+            }
+        }
+
+        machine step_high_byte_class(
+            dfa: @|jtypes|::JitDfaTable,
+            byte_val: u64,
+            expected_cls: u8
+        ) -> bool8
+            requires byte_val >= 0x80u64 && byte_val < 0x100u64
+            terminates by 0x100u64 - byte_val
+            reaches none
+        {
+            transition dfa.byte_to_class[byte_val] == expected_cls {
+                false -> false,
+                true -> all_high_bytes_same_class(dfa, byte_val + 1u64, expected_cls)
+            }
+        }
+
+        machine high_class_idempotent(
+            dfa: @|jtypes|::JitDfaTable,
+            state_id: u64,
+            high_cls: u64
+        ) -> bool8
+            requires state_id <= dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+            requires high_cls < |jtypes|::JIT_MAX_BYTE_CLASSES
+            terminates by dfa.state_count - state_id
+            reaches none
+        {
+            transition state_id == dfa.state_count {
+                true -> true,
+                false -> step_idempotent(dfa, state_id, high_cls)
+            }
+        }
+
+        machine step_idempotent(
+            dfa: @|jtypes|::JitDfaTable,
+            state_id: u64,
+            high_cls: u64
+        ) -> bool8
+            requires state_id < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+            requires high_cls < |jtypes|::JIT_MAX_BYTE_CLASSES
+            terminates by dfa.state_count - state_id
+            reaches none
+        {
+            let dest: u8 = dfa.transitions[state_id * 16u64 + high_cls];
+            let dest_u64: u64 = dest as u64;
+            let ok: bool8 = dest != |jtypes|::JIT_DFA_ACCEPT && dest_u64 < dfa.state_count && dfa.transitions[dest_u64 * 16u64 + high_cls] == dest;
+            transition ok {
+                false -> false,
+                true -> high_class_idempotent(dfa, state_id + 1u64, high_cls)
+            }
+        }
+    }
+
+    machine mid_state_self_loops(
+        dfa: @|jtypes|::JitDfaTable,
+        cls: u64
+    ) -> bool8
+        requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires cls >= 1u64 && cls <= dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by dfa.class_count - cls
+        reaches none
+    {
+        transition cls == dfa.class_count {
+            true -> true,
+            false -> step_mid_self_loop(dfa, cls)
+        }
+    }
+
+    machine step_mid_self_loop(
+        dfa: @|jtypes|::JitDfaTable,
+        cls: u64
+    ) -> bool8
+        requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires cls >= 1u64 && cls < dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by dfa.class_count - cls
+        reaches none
+    {
+        transition dfa.transitions[dfa.mid_state * 16u64 + cls] == (dfa.mid_state as u8) {
+            false -> false,
+            true -> mid_state_self_loops(dfa, cls + 1u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Chi IR emission for the materialized DFA
+// ---------------------------------------------------------------------------
+
+machine emit_load_byte_at(
+    builder: @mutable |enc|::ChiModuleBuilder,
+    delta: u64
+) -> u32
+    reaches none
+{
+    let content_ref: u32 = |enc|::expr_param(builder, 0u32);
+    let pos_ref: u32 = |enc|::expr_param(builder, 1u32);
+    let idx_expr: u32 = match delta == 0u64 {
+        true -> pos_ref,
+        false -> |enc|::expr_binary(builder, |enc|::BIN_ADD, pos_ref, |enc|::expr_u64(builder, delta))
+    };
+    |enc|::expr_index_load(builder, content_ref, idx_expr)
+}
+
+machine emit_pos_plus(
+    builder: @mutable |enc|::ChiModuleBuilder,
+    delta: u64
+) -> u32
+    reaches none
+{
+    |enc|::expr_binary(builder, |enc|::BIN_ADD, |enc|::expr_param(builder, 1u32), |enc|::expr_u64(builder, delta))
+}
+
+// Computes the union bitmap of all bytes whose transition from `mid_state` leaves `mid_state`.
+data ExitClassBitmap [copy] {
+    bits0: u64;
+    bits1: u64;
+    bits2: u64;
+    bits3: u64;
+}
+
+machine compute_mid_exit_bitmap(
+    dfa: @|jtypes|::JitDfaTable
+) -> ExitClassBitmap
+    requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+    requires dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+    reaches none
+{
+    accumulate_classes(dfa, 0u64, 0u64, 0u64, 0u64, 0u64)
+
+    machine accumulate_classes(
+        dfa: @|jtypes|::JitDfaTable,
+        cls: u64,
+        b0: u64,
+        b1: u64,
+        b2: u64,
+        b3: u64
+    ) -> ExitClassBitmap
+        requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires cls <= dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by dfa.class_count - cls
+        reaches none
+    {
+        transition cls == dfa.class_count {
+            true -> ExitClassBitmap { bits0: b0, bits1: b1, bits2: b2, bits3: b3 },
+            false -> step_class(dfa, cls, b0, b1, b2, b3)
+        }
+    }
+
+    machine step_class(
+        dfa: @|jtypes|::JitDfaTable,
+        cls: u64,
+        b0: u64,
+        b1: u64,
+        b2: u64,
+        b3: u64
+    ) -> ExitClassBitmap
+        requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires cls < dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by dfa.class_count - cls
+        reaches none
+    {
+        let dest: u8 = dfa.transitions[dfa.mid_state * 16u64 + cls];
+        let leaves: bool8 = dest != (dfa.mid_state as u8);
+        let nb0: u64 = match leaves {
+            true -> b0 | dfa.class_bits0[cls],
+            false -> b0
+        };
+        let nb1: u64 = match leaves {
+            true -> b1 | dfa.class_bits1[cls],
+            false -> b1
+        };
+        let nb2: u64 = match leaves {
+            true -> b2 | dfa.class_bits2[cls],
+            false -> b2
+        };
+        let nb3: u64 = match leaves {
+            true -> b3 | dfa.class_bits3[cls],
+            false -> b3
+        };
+        accumulate_classes(dfa, cls + 1u64, nb0, nb1, nb2, nb3)
+    }
+}
+
+// Emits transition to start-of-next-line at `pos + delta` (with `count_expr` when counting).
+machine emit_start_next_line_stmt(
+    builder: @mutable |enc|::ChiModuleBuilder,
+    dfa: @|jtypes|::JitDfaTable,
+    layout: DfaMachineLayout,
+    is_count: bool8,
+    delta: u64,
+    count_expr: u32
+) -> u32
+    reaches none
+{
+    let next_pos: u32 = emit_pos_plus(builder, delta);
+    let stmt_id: u32 = match is_count {
+        true ->
+            match layout.need_fast_skip {
+                true -> {
+                    let args: [u32; 3] = [|enc|::expr_param(builder, 0u32), next_pos, count_expr];
+                    |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+                },
+                false -> {
+                    let args: [u32; 4] = [
+                        |enc|::expr_param(builder, 0u32),
+                        next_pos,
+                        |enc|::expr_u64(builder, dfa.bol_state),
+                        count_expr
+                    ];
+                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                }
+            },
+        false ->
+            match layout.need_fast_skip {
+                true -> {
+                    let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), next_pos];
+                    |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+                },
+                false -> {
+                    let args: [u32; 3] = [
+                        |enc|::expr_param(builder, 0u32),
+                        next_pos,
+                        |enc|::expr_u64(builder, dfa.bol_state)
+                    ];
+                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                }
+            }
+    };
+    stmt_id
+}
+
+// Emits compact 1x `dfa_skip_to_nl`: races to '\n', then restarts at
+// `fast_skip` (when unanchored) or `dfa_loop(bol_state)`.
+machine emit_dfa_skip_to_nl(
+    builder: @mutable |enc|::ChiModuleBuilder,
+    dfa: @|jtypes|::JitDfaTable,
+    layout: DfaMachineLayout,
+    is_count: bool8,
+    name_str: u32,
+    str_content: u32,
+    str_pos: u32,
+    str_count: u32,
+    req_pos_le_len: u32,
+    rank_remaining: u32
+)
+    reaches none
+{
+    let nl_u8: u32 = |enc|::expr_u8(builder, 0x0Au8);
+    let cnt_expr: u32 = match is_count {
+        true -> |enc|::expr_param(builder, 2u32),
+        false -> 0u32
+    };
+    let has1_e: u32 = |enc|::expr_binary(builder, |enc|::BIN_LT, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
+    let is_nl: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, emit_load_byte_at(builder, 0u64), nl_u8);
+    let s_res: u32 = emit_start_next_line_stmt(builder, dfa, layout, is_count, 1u64, cnt_expr);
+    let s_skip: u32 = match is_count {
+        true -> {
+            let args: [u32; 3] = [
+                |enc|::expr_param(builder, 0u32),
+                emit_pos_plus(builder, 1u64),
+                |enc|::expr_param(builder, 2u32)
+            ];
+            |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
+        },
+        false -> {
+            let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), emit_pos_plus(builder, 1u64)];
+            |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
+        }
+    };
+    let s_step: u32 = |enc|::stmt_if_bool(builder, is_nl, @[s_res][..], @[s_skip][..]);
+
+    let s_eof: u32 = match is_count {
+        true -> |enc|::stmt_return(builder, |enc|::expr_cast(builder, |enc|::expr_param(builder, 2u32), |enc|::TY_U64)),
+        false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
+    };
+    let s_body: u32 = |enc|::stmt_if_bool(builder, has1_e, @[s_step][..], @[s_eof][..]);
+
+    match is_count {
+        true -> {
+            let params: [|enc|::ChiParamSpec; 3] = [
+                |enc|::ChiParamSpec {
+                    name_str: str_content,
+                    type_id: |enc|::TY_SHARED_BYTES,
+                    borrow_mode: |enc|::BORROW_SHARED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_pos,
+                    type_id: |enc|::TY_U64,
+                    borrow_mode: |enc|::BORROW_OWNED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_count,
+                    type_id: |enc|::TY_U64_WRAP,
+                    borrow_mode: |enc|::BORROW_OWNED
+                }
+            ];
+            _ = |enc|::add_machine(
+                builder,
+                name_str,
+                false,
+                @params[..],
+                |enc|::TY_U64,
+                @[req_pos_le_len][..],
+                |enc|::RANKING_TERM,
+                rank_remaining,
+                @[s_body][..]
+            );
+        },
+        false -> {
+            let params: [|enc|::ChiParamSpec; 2] = [
+                |enc|::ChiParamSpec {
+                    name_str: str_content,
+                    type_id: |enc|::TY_SHARED_BYTES,
+                    borrow_mode: |enc|::BORROW_SHARED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_pos,
+                    type_id: |enc|::TY_U64,
+                    borrow_mode: |enc|::BORROW_OWNED
+                }
+            ];
+            _ = |enc|::add_machine(
+                builder,
+                name_str,
+                false,
+                @params[..],
+                |enc|::TY_U64,
+                @[req_pos_le_len][..],
+                |enc|::RANKING_TERM,
+                rank_remaining,
+                @[s_body][..]
+            );
+        }
+    };
+}
+
+// Emits compact 1x `dfa_fast_skip` for unanchored patterns: scans non-starter
+// bytes in a tight self-loop and executes a single copy of `mid_state`'s
+// transition tree on starter bytes (zero 4x transition-tree duplication).
+machine emit_dfa_fast_skip(
+    builder: @mutable |enc|::ChiModuleBuilder,
+    dfa: @|jtypes|::JitDfaTable,
+    layout: DfaMachineLayout,
+    exit_bits: @ExitClassBitmap,
+    is_count: bool8,
+    name_str: u32,
+    str_content: u32,
+    str_pos: u32,
+    str_count: u32,
+    str_b0: u32,
+    req_pos_le_len: u32,
+    rank_remaining: u32
+)
+    requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+    requires dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+    requires dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES
+    reaches none
+{
+    let has1_e: u32 = |enc|::expr_binary(builder, |enc|::BIN_LT, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
+    let let_b0: u32 = |enc|::stmt_let(builder, 0u32, str_b0, |enc|::TY_U8, emit_load_byte_at(builder, 0u64));
+    let b0_ref: u32 = |enc|::expr_local(builder, 0u32);
+    let hit_e: u32 = |enc|::emit_byte_class_predicate(builder, b0_ref, exit_bits.bits0, exit_bits.bits1, exit_bits.bits2, exit_bits.bits3);
+    let s_enter: u32 = emit_state_transitions_for_byte(builder, dfa, layout, dfa.mid_state, is_count, b0_ref, true);
+    let s_skip: u32 = match is_count {
+        true -> {
+            let args: [u32; 3] = [
+                |enc|::expr_param(builder, 0u32),
+                emit_pos_plus(builder, 1u64),
+                |enc|::expr_param(builder, 2u32)
+            ];
+            |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+        },
+        false -> {
+            let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), emit_pos_plus(builder, 1u64)];
+            |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+        }
+    };
+    let s_chk: u32 = |enc|::stmt_if_bool(builder, hit_e, @[s_enter][..], @[s_skip][..]);
+    let step_stmts: [u32; 2] = [let_b0, s_chk];
+
+    let s_eof: u32 = match is_count {
+        true -> |enc|::stmt_return(builder, |enc|::expr_cast(builder, |enc|::expr_param(builder, 2u32), |enc|::TY_U64)),
+        false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
+    };
+    let s_body: u32 = |enc|::stmt_if_bool(builder, has1_e, @step_stmts[..], @[s_eof][..]);
+
+    match is_count {
+        true -> {
+            let params: [|enc|::ChiParamSpec; 3] = [
+                |enc|::ChiParamSpec {
+                    name_str: str_content,
+                    type_id: |enc|::TY_SHARED_BYTES,
+                    borrow_mode: |enc|::BORROW_SHARED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_pos,
+                    type_id: |enc|::TY_U64,
+                    borrow_mode: |enc|::BORROW_OWNED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_count,
+                    type_id: |enc|::TY_U64_WRAP,
+                    borrow_mode: |enc|::BORROW_OWNED
+                }
+            ];
+            _ = |enc|::add_machine(
+                builder,
+                name_str,
+                false,
+                @params[..],
+                |enc|::TY_U64,
+                @[req_pos_le_len][..],
+                |enc|::RANKING_TERM,
+                rank_remaining,
+                @[s_body][..]
+            );
+        },
+        false -> {
+            let params: [|enc|::ChiParamSpec; 2] = [
+                |enc|::ChiParamSpec {
+                    name_str: str_content,
+                    type_id: |enc|::TY_SHARED_BYTES,
+                    borrow_mode: |enc|::BORROW_SHARED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_pos,
+                    type_id: |enc|::TY_U64,
+                    borrow_mode: |enc|::BORROW_OWNED
+                }
+            ];
+            _ = |enc|::add_machine(
+                builder,
+                name_str,
+                false,
+                @params[..],
+                |enc|::TY_U64,
+                @[req_pos_le_len][..],
+                |enc|::RANKING_TERM,
+                rank_remaining,
+                @[s_body][..]
+            );
+        }
+    };
+}
+
+// Emits the coalesced transition decision tree for a single DFA state `state_id`
+// consuming `byte_expr` at `pos` (advancing to `pos + 1`, or `pos + 2` on CRLF).
+// `from_fast_skip` selects the param index of `count` (param 2 in fast_skip vs param 3 in dfa_loop).
+machine emit_state_transitions_for_byte(
+    builder: @mutable |enc|::ChiModuleBuilder,
+    dfa: @|jtypes|::JitDfaTable,
+    layout: DfaMachineLayout,
+    state_id: u64,
+    is_count: bool8,
+    byte_expr: u32,
+    from_fast_skip: bool8
+) -> u32
+    requires state_id < dfa.state_count && dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+    requires dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+    requires dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES
+    reaches none
+{
+    let count_param_idx: u32 = match from_fast_skip {
+        true -> 2u32,
+        false -> 3u32
+    };
+
+    // Collect distinct non-newline destinations and pick the most frequent as the fallback arm.
+    mutable dests: [u8; 16];
+    mutable dest_b0: [u64; 16];
+    mutable dest_b1: [u64; 16];
+    mutable dest_b2: [u64; 16];
+    mutable dest_b3: [u64; 16];
+    mutable dest_cls_counts: [u64; 16];
+    mutable dest_count: u64 = 0u64;
+    collect_state_dests(
+        dfa,
+        state_id,
+        1u64,
+        @mutable dests,
+        @mutable dest_b0,
+        @mutable dest_b1,
+        @mutable dest_b2,
+        @mutable dest_b3,
+        @mutable dest_cls_counts,
+        @mutable dest_count
+    );
+
+    let safe_dest_count: u64 = match dest_count <= 16u64 {
+        true -> dest_count,
+        false -> 16u64
+    };
+    let majority_idx: u64 = find_majority_dest(@dest_cls_counts, safe_dest_count, 0u64, 0u64, 0u64);
+    let fallback_dest: u8 = match majority_idx < safe_dest_count {
+        true -> dests[majority_idx],
+        false -> dfa.mid_state as u8
+    };
+    let s_fallback: u32 = emit_dest_transition(builder, dfa, layout, fallback_dest, is_count, count_param_idx, false);
+    let s_non_nl: u32 = fold_other_dests(
+        builder,
+        dfa,
+        layout,
+        byte_expr,
+        is_count,
+        count_param_idx,
+        @dests,
+        @dest_b0,
+        @dest_b1,
+        @dest_b2,
+        @dest_b3,
+        safe_dest_count,
+        majority_idx,
+        0u64,
+        s_fallback
+    );
+
+    // In `dfa_step_loop` (`from_fast_skip == false`), `\n` (0x0A) is hoisted once
+    // before `match state`, eliminating N duplicate newline branches. In `fast_skip`,
+    // keep the single newline guard when needed. `\r` is an ordinary non-`\n` byte.
+    let nl_dest: u8 = dfa.transitions[state_id * 16u64];
+    let nl_needs_branch: bool8 = from_fast_skip && (nl_dest == |jtypes|::JIT_DFA_ACCEPT || nl_dest != fallback_dest || safe_dest_count > 1u64);
+    let final_stmt: u32 = match nl_needs_branch {
+        false -> s_non_nl,
+        true -> {
+            let is_nl: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, byte_expr, |enc|::expr_u8(builder, 0x0Au8));
+            let s_nl: u32 = emit_dest_transition(builder, dfa, layout, nl_dest, is_count, count_param_idx, true);
+            |enc|::stmt_if_bool(builder, is_nl, @[s_nl][..], @[s_non_nl][..])
+        }
+    };
+    final_stmt
+
+    machine insert_dest(
+        dests: @mutable [u8; 16],
+        dest_b0: @mutable [u64; 16],
+        dest_b1: @mutable [u64; 16],
+        dest_b2: @mutable [u64; 16],
+        dest_b3: @mutable [u64; 16],
+        dest_cls_counts: @mutable [u64; 16],
+        dest_count: @mutable u64,
+        target: u8
+    ) -> u64
+        reaches none
+    {
+        let slot: u64 = $dest_count;
+        let assigned: u64 = match slot < 16u64 {
+            true -> {
+                dests[slot] = target;
+                dest_b0[slot] = 0u64;
+                dest_b1[slot] = 0u64;
+                dest_b2[slot] = 0u64;
+                dest_b3[slot] = 0u64;
+                dest_cls_counts[slot] = 0u64;
+                $dest_count = slot + 1u64;
+                slot
+            },
+            false -> 0u64
+        };
+        assigned
+    }
+
+    machine find_or_add_dest(
+        dests: @mutable [u8; 16],
+        dest_b0: @mutable [u64; 16],
+        dest_b1: @mutable [u64; 16],
+        dest_b2: @mutable [u64; 16],
+        dest_b3: @mutable [u64; 16],
+        dest_cls_counts: @mutable [u64; 16],
+        dest_count: @mutable u64,
+        target: u8,
+        scan: u64
+    ) -> u64
+        requires scan <= $dest_count && $dest_count <= 16u64
+        terminates by $dest_count - scan
+        reaches none
+    {
+        transition {
+            scan == $dest_count -> insert_dest(dests, dest_b0, dest_b1, dest_b2, dest_b3, dest_cls_counts, dest_count, target),
+            dests[scan] == target -> scan,
+            _ -> find_or_add_dest(dests, dest_b0, dest_b1, dest_b2, dest_b3, dest_cls_counts, dest_count, target, scan + 1u64)
+        }
+    }
+
+    machine collect_state_dests(
+        dfa: @|jtypes|::JitDfaTable,
+        state_id: u64,
+        cls: u64,
+        dests: @mutable [u8; 16],
+        dest_b0: @mutable [u64; 16],
+        dest_b1: @mutable [u64; 16],
+        dest_b2: @mutable [u64; 16],
+        dest_b3: @mutable [u64; 16],
+        dest_cls_counts: @mutable [u64; 16],
+        dest_count: @mutable u64
+    )
+        requires state_id < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires cls >= 1u64 && cls <= dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        requires $dest_count <= 16u64
+        terminates by dfa.class_count - cls
+        reaches none
+    {
+        transition cls == dfa.class_count {
+            true -> {},
+            false -> step_collect_dest(dfa, state_id, cls, dests, dest_b0, dest_b1, dest_b2, dest_b3, dest_cls_counts, dest_count)
+        }
+    }
+
+    machine step_collect_dest(
+        dfa: @|jtypes|::JitDfaTable,
+        state_id: u64,
+        cls: u64,
+        dests: @mutable [u8; 16],
+        dest_b0: @mutable [u64; 16],
+        dest_b1: @mutable [u64; 16],
+        dest_b2: @mutable [u64; 16],
+        dest_b3: @mutable [u64; 16],
+        dest_cls_counts: @mutable [u64; 16],
+        dest_count: @mutable u64
+    )
+        requires state_id < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires cls >= 1u64 && cls < dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        requires $dest_count <= 16u64
+        terminates by dfa.class_count - cls
+        reaches none
+    {
+        let target: u8 = dfa.transitions[state_id * 16u64 + cls];
+        let slot: u64 = find_or_add_dest(dests, dest_b0, dest_b1, dest_b2, dest_b3, dest_cls_counts, dest_count, target, 0u64);
+        match slot < 16u64 {
+            true -> {
+                dest_b0[slot] = dest_b0[slot] | dfa.class_bits0[cls];
+                dest_b1[slot] = dest_b1[slot] | dfa.class_bits1[cls];
+                dest_b2[slot] = dest_b2[slot] | dfa.class_bits2[cls];
+                dest_b3[slot] = dest_b3[slot] | dfa.class_bits3[cls];
+                dest_cls_counts[slot] = dest_cls_counts[slot] +| 1u64;
+            },
+            false -> {}
+        };
+        transition $dest_count <= 16u64 {
+            true -> collect_state_dests(dfa, state_id, cls + 1u64, dests, dest_b0, dest_b1, dest_b2, dest_b3, dest_cls_counts, dest_count),
+            false -> {}
+        }
+    }
+
+    machine find_majority_dest(
+        counts: @[u64; 16],
+        total: u64,
+        idx: u64,
+        best_idx: u64,
+        best_val: u64
+    ) -> u64
+        requires total <= 16u64 && idx <= total
+        terminates by total - idx
+        reaches none
+    {
+        transition idx == total {
+            true -> best_idx,
+            false -> step_maj(counts, total, idx, best_idx, best_val)
+        }
+    }
+
+    machine step_maj(
+        counts: @[u64; 16],
+        total: u64,
+        idx: u64,
+        best_idx: u64,
+        best_val: u64
+    ) -> u64
+        requires total <= 16u64 && idx < total
+        terminates by total - idx
+        reaches none
+    {
+        let c: u64 = counts[idx];
+        let next_best_idx: u64 = match c > best_val {
+            true -> idx,
+            false -> best_idx
+        };
+        let next_best_val: u64 = match c > best_val {
+            true -> c,
+            false -> best_val
+        };
+        find_majority_dest(counts, total, idx + 1u64, next_best_idx, next_best_val)
+    }
+
+    machine fold_other_dests(
+        builder: @mutable |enc|::ChiModuleBuilder,
+        dfa: @|jtypes|::JitDfaTable,
+        layout: DfaMachineLayout,
+        byte_expr: u32,
+        is_count: bool8,
+        count_param_idx: u32,
+        dests: @[u8; 16],
+        dest_b0: @[u64; 16],
+        dest_b1: @[u64; 16],
+        dest_b2: @[u64; 16],
+        dest_b3: @[u64; 16],
+        dest_count: u64,
+        majority_idx: u64,
+        idx: u64,
+        else_stmt: u32
+    ) -> u32
+        requires dest_count <= 16u64 && idx <= dest_count
+        terminates by dest_count - idx
+        reaches none
+    {
+        transition idx == dest_count {
+            true -> else_stmt,
+            false ->
+                step_fold_dest(
+                    builder,
+                    dfa,
+                    layout,
+                    byte_expr,
+                    is_count,
+                    count_param_idx,
+                    dests,
+                    dest_b0,
+                    dest_b1,
+                    dest_b2,
+                    dest_b3,
+                    dest_count,
+                    majority_idx,
+                    idx,
+                    else_stmt
+                )
+        }
+    }
+
+    machine step_fold_dest(
+        builder: @mutable |enc|::ChiModuleBuilder,
+        dfa: @|jtypes|::JitDfaTable,
+        layout: DfaMachineLayout,
+        byte_expr: u32,
+        is_count: bool8,
+        count_param_idx: u32,
+        dests: @[u8; 16],
+        dest_b0: @[u64; 16],
+        dest_b1: @[u64; 16],
+        dest_b2: @[u64; 16],
+        dest_b3: @[u64; 16],
+        dest_count: u64,
+        majority_idx: u64,
+        idx: u64,
+        else_stmt: u32
+    ) -> u32
+        requires dest_count <= 16u64 && idx < dest_count
+        terminates by dest_count - idx
+        reaches none
+    {
+        let next_else: u32 = match idx == majority_idx {
+            true -> else_stmt,
+            false -> {
+                let pred: u32 = |enc|::emit_byte_class_predicate(builder, byte_expr, dest_b0[idx], dest_b1[idx], dest_b2[idx], dest_b3[idx]);
+                let then_stmt: u32 = emit_dest_transition(builder, dfa, layout, dests[idx], is_count, count_param_idx, false);
+                |enc|::stmt_if_bool(builder, pred, @[then_stmt][..], @[else_stmt][..])
+            }
+        };
+        fold_other_dests(
+            builder,
+            dfa,
+            layout,
+            byte_expr,
+            is_count,
+            count_param_idx,
+            dests,
+            dest_b0,
+            dest_b1,
+            dest_b2,
+            dest_b3,
+            dest_count,
+            majority_idx,
+            idx + 1u64,
+            next_else
+        )
+    }
+
+    machine emit_dest_transition(
+        builder: @mutable |enc|::ChiModuleBuilder,
+        dfa: @|jtypes|::JitDfaTable,
+        layout: DfaMachineLayout,
+        dest: u8,
+        is_count: bool8,
+        count_param_idx: u32,
+        on_newline: bool8
+    ) -> u32
+        reaches none
+    {
+        let dest_u64: u64 = dest as u64;
+        let next_pos: u32 = emit_pos_plus(builder, 1u64);
+        let stmt_id: u32 = match {
+            dest == |jtypes|::JIT_DFA_ACCEPT ->
+                match is_count {
+                    true -> {
+                        let inc_count: u32 = |enc|::expr_binary(
+                            builder,
+                            |enc|::BIN_ADD,
+                            |enc|::expr_param(builder, count_param_idx),
+                            |enc|::expr_u64_wrap(builder, 1u64)
+                        );
+                        match on_newline {
+                            true -> emit_start_next_line_stmt(builder, dfa, layout, true, 1u64, inc_count),
+                            false -> {
+                                let args: [u32; 3] = [|enc|::expr_param(builder, 0u32), next_pos, inc_count];
+                                |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
+                            }
+                        }
+                    },
+                    false ->
+                        match on_newline {
+                            true -> {
+                                // Current byte is '\n' at `pos`; return `pos - 1` (strictly inside line).
+                                let pos_gt0: u32 = |enc|::expr_binary(builder, |enc|::BIN_GT, |enc|::expr_param(builder, 1u32), |enc|::expr_u64(builder, 0u64));
+                                let prev_pos: u32 = |enc|::expr_binary(
+                                    builder,
+                                    |enc|::BIN_SUB,
+                                    |enc|::expr_param(builder, 1u32),
+                                    |enc|::expr_u64(builder, 1u64)
+                                );
+                                let s_ret_prev: u32 = |enc|::stmt_return(builder, prev_pos);
+                                let s_ret_cur: u32 = |enc|::stmt_return(builder, |enc|::expr_param(builder, 1u32));
+                                |enc|::stmt_if_bool(builder, pos_gt0, @[s_ret_prev][..], @[s_ret_cur][..])
+                            },
+                            false -> |enc|::stmt_return(builder, |enc|::expr_param(builder, 1u32))
+                        }
+                },
+            dest_u64 == dfa.mid_state && dfa.is_line_anchored ->
+                // Dead-until-newline state for '^'-anchored patterns!
+                match is_count {
+                    true -> {
+                        let args: [u32; 3] = [
+                            |enc|::expr_param(builder, 0u32),
+                            next_pos,
+                            |enc|::expr_param(builder, count_param_idx)
+                        ];
+                        |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
+                    },
+                    false -> {
+                        let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), next_pos];
+                        |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
+                    }
+                },
+            dest_u64 == dfa.mid_state && layout.need_fast_skip ->
+                // Unanchored reset state: jump straight back to fast_skip!
+                match is_count {
+                    true -> {
+                        let args: [u32; 3] = [
+                            |enc|::expr_param(builder, 0u32),
+                            next_pos,
+                            |enc|::expr_param(builder, count_param_idx)
+                        ];
+                        |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+                    },
+                    false -> {
+                        let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), next_pos];
+                        |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+                    }
+                },
+            _ ->
+                match is_count {
+                    true -> {
+                        let args: [u32; 4] = [
+                            |enc|::expr_param(builder, 0u32),
+                            next_pos,
+                            |enc|::expr_u64(builder, dest_u64),
+                            |enc|::expr_param(builder, count_param_idx)
+                        ];
+                        |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                    },
+                    false -> {
+                        let args: [u32; 3] = [
+                            |enc|::expr_param(builder, 0u32),
+                            next_pos,
+                            |enc|::expr_u64(builder, dest_u64)
+                        ];
+                        |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                    }
+                }
+        };
+        stmt_id
+    }
+}
+
+// Emits the single active `dfa_step_loop` machine (omitting unreachable `mid_state`
+// arm when `is_line_anchored` or `need_fast_skip` handles it directly).
+machine emit_dfa_step_loop(
+    builder: @mutable |enc|::ChiModuleBuilder,
+    dfa: @|jtypes|::JitDfaTable,
+    layout: DfaMachineLayout,
+    is_count: bool8,
+    name_str: u32,
+    str_content: u32,
+    str_pos: u32,
+    str_state: u32,
+    str_count: u32,
+    str_byte: u32,
+    req_pos_le_len: u32,
+    rank_remaining: u32
+)
+    requires dfa.state_count >= 1u64 && dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+    requires dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+    requires dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES
+    reaches none
+{
+    let has1_e: u32 = |enc|::expr_binary(builder, |enc|::BIN_LT, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
+    let let_b: u32 = |enc|::stmt_let(builder, 0u32, str_byte, |enc|::TY_U8, emit_load_byte_at(builder, 0u64));
+
+    let skip_mid: bool8 = dfa.state_count > 1u64 && (dfa.is_line_anchored || layout.need_fast_skip);
+    mutable arms: [|enc|::ChiMatchArmSpec; 49];
+    let emitted_arms: u64 = fill_state_arms(builder, dfa, layout, is_count, skip_mid, 0u64, 0u64, @mutable arms);
+    let s_wildcard_ret: u32 = match is_count {
+        true -> |enc|::stmt_return(builder, |enc|::expr_cast(builder, |enc|::expr_param(builder, 3u32), |enc|::TY_U64)),
+        false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
+    };
+    let safe_emitted: u64 = match emitted_arms <= |jtypes|::JIT_MAX_DFA_STATES {
+        true -> emitted_arms,
+        false -> |jtypes|::JIT_MAX_DFA_STATES
+    };
+    let arm_count: u64 = safe_emitted + 1u64;
+    arms[safe_emitted] = |enc|::ChiMatchArmSpec {
+        pattern_tag: |enc|::PAT_WILDCARD,
+        bool_value: false,
+        int_value: 0u64,
+        stmt_id: s_wildcard_ret
+    };
+
+    let s_dispatch: u32 = |enc|::stmt_match_arms(builder, |enc|::expr_param(builder, 2u32), @arms[0u64..arm_count]);
+    let is_nl_expr: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, |enc|::expr_local(builder, 0u32), |enc|::expr_u8(builder, 0x0Au8));
+    let s_on_nl: u32 = emit_nl_stmt(builder, dfa, layout, is_count);
+    let s_in_bounds: u32 = |enc|::stmt_if_bool(builder, is_nl_expr, @[s_on_nl][..], @[s_dispatch][..]);
+    let in_bounds_stmts: [u32; 2] = [let_b, s_in_bounds];
+
+    let s_eof: u32 = emit_eof_stmt(builder, dfa, is_count);
+    let s_body: u32 = |enc|::stmt_if_bool(builder, has1_e, @in_bounds_stmts[..], @[s_eof][..]);
+
+    match is_count {
+        true -> {
+            let params: [|enc|::ChiParamSpec; 4] = [
+                |enc|::ChiParamSpec {
+                    name_str: str_content,
+                    type_id: |enc|::TY_SHARED_BYTES,
+                    borrow_mode: |enc|::BORROW_SHARED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_pos,
+                    type_id: |enc|::TY_U64,
+                    borrow_mode: |enc|::BORROW_OWNED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_state,
+                    type_id: |enc|::TY_U64,
+                    borrow_mode: |enc|::BORROW_OWNED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_count,
+                    type_id: |enc|::TY_U64_WRAP,
+                    borrow_mode: |enc|::BORROW_OWNED
+                }
+            ];
+            _ = |enc|::add_machine(
+                builder,
+                name_str,
+                false,
+                @params[..],
+                |enc|::TY_U64,
+                @[req_pos_le_len][..],
+                |enc|::RANKING_TERM,
+                rank_remaining,
+                @[s_body][..]
+            );
+        },
+        false -> {
+            let params: [|enc|::ChiParamSpec; 3] = [
+                |enc|::ChiParamSpec {
+                    name_str: str_content,
+                    type_id: |enc|::TY_SHARED_BYTES,
+                    borrow_mode: |enc|::BORROW_SHARED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_pos,
+                    type_id: |enc|::TY_U64,
+                    borrow_mode: |enc|::BORROW_OWNED
+                },
+                |enc|::ChiParamSpec {
+                    name_str: str_state,
+                    type_id: |enc|::TY_U64,
+                    borrow_mode: |enc|::BORROW_OWNED
+                }
+            ];
+            _ = |enc|::add_machine(
+                builder,
+                name_str,
+                false,
+                @params[..],
+                |enc|::TY_U64,
+                @[req_pos_le_len][..],
+                |enc|::RANKING_TERM,
+                rank_remaining,
+                @[s_body][..]
+            );
+        }
+    };
+
+    machine fill_state_arms(
+        builder: @mutable |enc|::ChiModuleBuilder,
+        dfa: @|jtypes|::JitDfaTable,
+        layout: DfaMachineLayout,
+        is_count: bool8,
+        skip_mid: bool8,
+        state_id: u64,
+        out_index: u64,
+        arms: @mutable [|enc|::ChiMatchArmSpec; 49]
+    ) -> u64
+        requires state_id <= dfa.state_count && out_index <= state_id
+        requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        requires dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by dfa.state_count - state_id
+        reaches none
+    {
+        transition state_id == dfa.state_count {
+            true -> out_index,
+            false -> step_state_arm(builder, dfa, layout, is_count, skip_mid, state_id, out_index, arms)
+        }
+    }
+
+    machine step_state_arm(
+        builder: @mutable |enc|::ChiModuleBuilder,
+        dfa: @|jtypes|::JitDfaTable,
+        layout: DfaMachineLayout,
+        is_count: bool8,
+        skip_mid: bool8,
+        state_id: u64,
+        out_index: u64,
+        arms: @mutable [|enc|::ChiMatchArmSpec; 49]
+    ) -> u64
+        requires state_id < dfa.state_count && out_index <= state_id
+        requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        requires dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
+        requires dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES
+        terminates by dfa.state_count - state_id
+        reaches none
+    {
+        let next_out: u64 = match skip_mid && state_id == dfa.mid_state {
+            true -> out_index,
+            false -> {
+                let arm_stmt: u32 = emit_state_transitions_for_byte(builder, dfa, layout, state_id, is_count, |enc|::expr_local(builder, 0u32), false);
+                arms[out_index] = |enc|::ChiMatchArmSpec {
+                    pattern_tag: |enc|::PAT_INT_LITERAL,
+                    bool_value: false,
+                    int_value: state_id,
+                    stmt_id: arm_stmt
+                };
+                out_index + 1u64
+            }
+        };
+        fill_state_arms(builder, dfa, layout, is_count, skip_mid, state_id + 1u64, next_out, arms)
+    }
+
+    machine build_eol_accept_bitmap(
+        dfa: @|jtypes|::JitDfaTable,
+        state_id: u64,
+        mask: u64
+    ) -> u64
+        requires state_id <= dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        terminates by dfa.state_count - state_id
+        reaches none
+    {
+        transition state_id == dfa.state_count {
+            true -> mask,
+            false -> step_eol_bit(dfa, state_id, mask)
+        }
+    }
+
+    machine step_eol_bit(
+        dfa: @|jtypes|::JitDfaTable,
+        state_id: u64,
+        mask: u64
+    ) -> u64
+        requires state_id < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        terminates by dfa.state_count - state_id
+        reaches none
+    {
+        let next_mask: u64 = match dfa.accept_at_eol[state_id] {
+            true -> mask | (1u64 << state_id),
+            false -> mask
+        };
+        build_eol_accept_bitmap(dfa, state_id + 1u64, next_mask)
+    }
+
+    machine emit_eol_ok_expr(
+        builder: @mutable |enc|::ChiModuleBuilder,
+        eol_mask: u64
+    ) -> u32
+        reaches none
+    {
+        let st_lt64: u32 = |enc|::expr_binary(builder, |enc|::BIN_LT, |enc|::expr_param(builder, 2u32), |enc|::expr_u64(builder, 64u64));
+        let st_w: u32 = |enc|::expr_cast(builder, |enc|::expr_param(builder, 2u32), |enc|::TY_U64_WRAP);
+        let shifted: u32 = |enc|::expr_binary(builder, |enc|::BIN_SHR, |enc|::expr_u64_wrap(builder, eol_mask), st_w);
+        let bit_set: u32 = |enc|::expr_binary(
+            builder,
+            |enc|::BIN_NE,
+            |enc|::expr_binary(builder, |enc|::BIN_BIT_AND, shifted, |enc|::expr_u64_wrap(builder, 1u64)),
+            |enc|::expr_u64_wrap(builder, 0u64)
+        );
+        |enc|::expr_select(builder, st_lt64, bit_set, |enc|::expr_const_bool(builder, false))
+    }
+
+    machine emit_nl_stmt(
+        builder: @mutable |enc|::ChiModuleBuilder,
+        dfa: @|jtypes|::JitDfaTable,
+        layout: DfaMachineLayout,
+        is_count: bool8
+    ) -> u32
+        requires dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        reaches none
+    {
+        let eol_mask: u64 = build_eol_accept_bitmap(dfa, 0u64, 0u64);
+        let stmt_id: u32 = match eol_mask == 0u64 {
+            true -> {
+                let cnt_expr: u32 = match is_count {
+                    true -> |enc|::expr_param(builder, 3u32),
+                    false -> 0u32
+                };
+                emit_start_next_line_stmt(builder, dfa, layout, is_count, 1u64, cnt_expr)
+            },
+            false -> {
+                let eol_ok: u32 = emit_eol_ok_expr(builder, eol_mask);
+                match is_count {
+                    true -> {
+                        let add_delta: u32 = |enc|::expr_select(builder, eol_ok, |enc|::expr_u64_wrap(builder, 1u64), |enc|::expr_u64_wrap(builder, 0u64));
+                        let next_cnt: u32 = |enc|::expr_binary(builder, |enc|::BIN_ADD, |enc|::expr_param(builder, 3u32), add_delta);
+                        emit_start_next_line_stmt(builder, dfa, layout, true, 1u64, next_cnt)
+                    },
+                    false -> {
+                        let pos_gt0: u32 = |enc|::expr_binary(builder, |enc|::BIN_GT, |enc|::expr_param(builder, 1u32), |enc|::expr_u64(builder, 0u64));
+                        let prev_pos: u32 = |enc|::expr_binary(builder, |enc|::BIN_SUB, |enc|::expr_param(builder, 1u32), |enc|::expr_u64(builder, 1u64));
+                        let s_hit: u32 = |enc|::stmt_if_bool(
+                            builder,
+                            pos_gt0,
+                            @[|enc|::stmt_return(builder, prev_pos)][..],
+                            @[|enc|::stmt_return(builder, |enc|::expr_param(builder, 1u32))][..]
+                        );
+                        let s_miss: u32 = emit_start_next_line_stmt(builder, dfa, layout, false, 1u64, 0u32);
+                        |enc|::stmt_if_bool(builder, eol_ok, @[s_hit][..], @[s_miss][..])
+                    }
+                }
+            }
+        };
+        stmt_id
+    }
+
+    machine emit_eof_stmt(
+        builder: @mutable |enc|::ChiModuleBuilder,
+        dfa: @|jtypes|::JitDfaTable,
+        is_count: bool8
+    ) -> u32
+        requires dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
+        reaches none
+    {
+        let eol_mask: u64 = build_eol_accept_bitmap(dfa, 0u64, 0u64);
+        let stmt_id: u32 = match eol_mask == 0u64 {
+            true ->
+                match is_count {
+                    true -> |enc|::stmt_return(builder, |enc|::expr_cast(builder, |enc|::expr_param(builder, 3u32), |enc|::TY_U64)),
+                    false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
+                },
+            false -> {
+                let eol_ok: u32 = emit_eol_ok_expr(builder, eol_mask);
+                match is_count {
+                    true -> {
+                        let add_delta: u32 = |enc|::expr_select(builder, eol_ok, |enc|::expr_u64_wrap(builder, 1u64), |enc|::expr_u64_wrap(builder, 0u64));
+                        let total_cnt: u32 = |enc|::expr_cast(
+                            builder,
+                            |enc|::expr_binary(builder, |enc|::BIN_ADD, |enc|::expr_param(builder, 3u32), add_delta),
+                            |enc|::TY_U64
+                        );
+                        |enc|::stmt_return(builder, total_cnt)
+                    },
+                    false -> {
+                        let pos_gt0: u32 = |enc|::expr_binary(builder, |enc|::BIN_GT, |enc|::expr_param(builder, 1u32), |enc|::expr_u64(builder, 0u64));
+                        let prev_pos: u32 = |enc|::expr_binary(builder, |enc|::BIN_SUB, |enc|::expr_param(builder, 1u32), |enc|::expr_u64(builder, 1u64));
+                        let s_hit: u32 = |enc|::stmt_return(builder, prev_pos);
+                        let s_miss: u32 = |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32));
+                        let s_when_gt0: u32 = |enc|::stmt_if_bool(builder, eol_ok, @[s_hit][..], @[s_miss][..]);
+                        |enc|::stmt_if_bool(builder, pos_gt0, @[s_when_gt0][..], @[s_miss][..])
+                    }
+                }
+            }
+        };
+        stmt_id
+    }
+}
+
+// Emits a single-mode `CHI\0` v1 Compiled-DFA scanner module exporting `jit_scan_entry`.
+// Returns the number of wire bytes written (> 0 on success, 0 if ineligible).
+public machine emit_dfa_chi_module(
+    program: @|rtypes|::RegexProgram,
+    is_count_only: bool8,
+    require_anchored: bool8,
+    dfa: @mutable |jtypes|::JitDfaTable,
+    builder: @mutable |enc|::ChiModuleBuilder,
+    chi_output: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let written: u64 = match build_jit_dfa(program, dfa) {
+        false -> 0u64,
+        true -> {
+            let max_states: u64 = match dfa.is_line_anchored {
+                true -> 0x10u64,
+                false -> 0x0Cu64
+            };
+            let anchor_ok: bool8 = !require_anchored || dfa.is_line_anchored;
+            match anchor_ok && dfa.state_count >= 1u64 && dfa.state_count <= max_states && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES && dfa.mid_state < dfa.state_count
+                    && dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES && dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES {
+                false -> 0u64,
+                true -> {
+                    |enc|::init_builder(builder);
+
+                    let str_content: u32 = |enc|::add_string(builder, "content");
+                    let str_pos: u32 = |enc|::add_string(builder, "pos");
+                    let str_start: u32 = |enc|::add_string(builder, "start");
+                    let str_state: u32 = |enc|::add_string(builder, "state");
+                    let str_count: u32 = |enc|::add_string(builder, "count");
+                    let str_b0: u32 = |enc|::add_string(builder, "b0");
+                    let str_skip: u32 = |enc|::add_string(builder, "dfa_skip_to_nl");
+                    let str_fast: u32 = |enc|::add_string(builder, "dfa_fast_skip");
+                    let str_loop: u32 = |enc|::add_string(builder, "dfa_step_loop");
+                    let str_entry: u32 = |enc|::add_string(builder, "jit_scan_entry");
+
+                    let t_content: u32 = |enc|::term_param(builder, 0u32);
+                    let t_len: u32 = |enc|::term_slice_length(builder, t_content);
+                    let t_pos: u32 = |enc|::term_param(builder, 1u32);
+                    let req_pos_le_len: u32 = |enc|::prop_compare(builder, |enc|::CMP_LE, t_pos, t_len);
+                    let rank_remaining: u32 = |enc|::term_binary(builder, |enc|::TERM_OP_SUB, t_len, t_pos);
+
+                    let need_skip_nl: bool8 = is_count_only || dfa.is_line_anchored;
+                    let need_fast_skip: bool8 = !dfa.is_line_anchored && dfa.bol_state == dfa.mid_state;
+                    let skip_count: u32 = match need_skip_nl {
+                        true -> 1u32,
+                        false -> 0u32
+                    };
+                    let fast_count: u32 = match need_fast_skip {
+                        true -> 1u32,
+                        false -> 0u32
+                    };
+                    let layout: DfaMachineLayout = DfaMachineLayout {
+                        need_skip_nl: need_skip_nl,
+                        need_fast_skip: need_fast_skip,
+                        skip_nl_id: 0u32,
+                        fast_skip_id: skip_count,
+                        dfa_loop_id: skip_count +% fast_count,
+                        entry_id: skip_count +% fast_count +% 1u32
+                    };
+
+                    match layout.need_skip_nl {
+                        true ->
+                            emit_dfa_skip_to_nl(builder, dfa, layout, is_count_only, str_skip, str_content, str_pos, str_count, req_pos_le_len, rank_remaining),
+                        false -> {}
+                    };
+
+                    match layout.need_fast_skip {
+                        true -> {
+                            let exit_bits: ExitClassBitmap = compute_mid_exit_bitmap(dfa);
+                            emit_dfa_fast_skip(
+                                builder,
+                                dfa,
+                                layout,
+                                @exit_bits,
+                                is_count_only,
+                                str_fast,
+                                str_content,
+                                str_pos,
+                                str_count,
+                                str_b0,
+                                req_pos_le_len,
+                                rank_remaining
+                            );
+                        },
+                        false -> {}
+                    };
+
+                    emit_dfa_step_loop(
+                        builder,
+                        dfa,
+                        layout,
+                        is_count_only,
+                        str_loop,
+                        str_content,
+                        str_pos,
+                        str_state,
+                        str_count,
+                        str_b0,
+                        req_pos_le_len,
+                        rank_remaining
+                    );
+
+                    let entry_params: [|enc|::ChiParamSpec; 2] = [
+                        |enc|::ChiParamSpec {
+                            name_str: str_content,
+                            type_id: |enc|::TY_SHARED_BYTES,
+                            borrow_mode: |enc|::BORROW_SHARED
+                        },
+                        |enc|::ChiParamSpec {
+                            name_str: str_start,
+                            type_id: |enc|::TY_U64,
+                            borrow_mode: |enc|::BORROW_OWNED
+                        }
+                    ];
+                    let no_reqs: [u32; 0] = [];
+                    let start_ok: u32 = |enc|::expr_binary(
+                        builder,
+                        |enc|::BIN_LE,
+                        |enc|::expr_param(builder, 1u32),
+                        |enc|::expr_slice_length_u64(builder, 0u32)
+                    );
+                    let s_go: u32 = match is_count_only {
+                        true ->
+                            match layout.need_fast_skip {
+                                true -> {
+                                    let args: [u32; 3] = [
+                                        |enc|::expr_param(builder, 0u32),
+                                        |enc|::expr_param(builder, 1u32),
+                                        |enc|::expr_u64_wrap(builder, 0u64)
+                                    ];
+                                    |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+                                },
+                                false -> {
+                                    let args: [u32; 4] = [
+                                        |enc|::expr_param(builder, 0u32),
+                                        |enc|::expr_param(builder, 1u32),
+                                        |enc|::expr_u64(builder, dfa.bol_state),
+                                        |enc|::expr_u64_wrap(builder, 0u64)
+                                    ];
+                                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                                }
+                            },
+                        false ->
+                            match layout.need_fast_skip {
+                                true -> {
+                                    let args: [u32; 2] = [
+                                        |enc|::expr_param(builder, 0u32),
+                                        |enc|::expr_param(builder, 1u32)
+                                    ];
+                                    |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+                                },
+                                false -> {
+                                    let args: [u32; 3] = [
+                                        |enc|::expr_param(builder, 0u32),
+                                        |enc|::expr_param(builder, 1u32),
+                                        |enc|::expr_u64(builder, dfa.bol_state)
+                                    ];
+                                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                                }
+                            }
+                    };
+                    let s_oob: u32 = match is_count_only {
+                        true -> |enc|::stmt_return(builder, |enc|::expr_u64(builder, 0u64)),
+                        false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
+                    };
+                    let s_entry_body: u32 = |enc|::stmt_if_bool(builder, start_ok, @[s_go][..], @[s_oob][..]);
+                    let entry_idx: u32 = |enc|::add_machine(
+                        builder,
+                        str_entry,
+                        true,
+                        @entry_params[..],
+                        |enc|::TY_U64,
+                        @no_reqs[..],
+                        |enc|::RANKING_NONE,
+                        0u32,
+                        @[s_entry_body][..]
+                    );
+                    builder.entry_machine = entry_idx +% 1u32;
+                    |enc|::finalize_chi_wire(builder, chi_output)
+                }
+            }
+        }
+    };
+    written
+}

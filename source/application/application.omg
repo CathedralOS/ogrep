@@ -18,6 +18,9 @@ use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
 use source/subsystems/execution/parallel_file/parallel_file.omg;
 use source/subsystems/execution/parallel_file/types.omg as pftypes;
 use source/subsystems/matching/encoding.omg;
+use source/subsystems/matching/jit/runtime.omg as jit_runtime;
+use source/subsystems/matching/jit/types.omg as jtypes;
+use source/subsystems/matching/kernels/types.omg as ktypes;
 use source/subsystems/matching/literal.omg;
 use source/subsystems/matching/teddy/teddy.omg;
 use source/subsystems/matching/teddy/types.omg as ttypes;
@@ -25,6 +28,7 @@ use source/subsystems/platform/fast_io.omg;
 use source/subsystems/traversal/glob.omg;
 use source/subsystems/traversal/walker/paths.omg as wpaths;
 use source/subsystems/traversal/walker/walker.omg;
+use {omega}/compiler/compiler.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as fs_auth;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
 use {omega}/language/core/collections/byte_observation.omg as byte_obs;
@@ -142,7 +146,7 @@ machine search_one_file(
 )
     blocks?
     terminates?
-    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
 {
     match !|byte_obs|::no_nul(path) {
         true -> {
@@ -167,150 +171,83 @@ machine search_one_file(
                         true -> blocks? |fast_io|::PlatformFastIo::fast_get_file_size(fast_handle),
                         false -> 0i64
                     };
-                    match {
-                        can_stream_search && explicit_transcode -> {
-                            blocks? |stream|::stream_transcoded_file(
+                    let need_span: bool8 = writer.use_color || (config.output_mode in |types|::OutputMode::OnlyMatches) || (config.output_mode in |types|::OutputMode::CountMatches);
+                    let is_count_only: bool8 = !config.quiet && (config.output_mode in |types|::OutputMode::CountLines) && !config.has_max_matches;
+                    let require_anchored: bool8 = file_size < (|jtypes|::JIT_MIN_UNANCHORED_FILE_BYTES as i64);
+                    let jit_base_ok: bool8 = can_stream && file_size >= (|jtypes|::JIT_MIN_FILE_BYTES as i64) && |jit_runtime|::config_allows_jit(
+                        config,
+                        need_span
+                    );
+                    let try_jit: bool8 = match jit_base_ok {
+                        false -> false,
+                        true -> blocks? should_activate_jit_for_file(@mutable fast_handle, file_size, config.threads, read_buffer, matcher, require_anchored)
+                    };
+                    match try_jit {
+                        false -> {
+                            let empty_bytes: [u8; 0] = [];
+                            blocks? search_open_file_with_jit(
                                 @mutable fast_handle,
+                                file_size,
+                                can_stream_search,
+                                explicit_transcode,
+                                can_stream,
                                 path,
                                 read_buffer,
                                 config,
                                 pattern,
+                                template,
                                 matcher,
+                                |jit_runtime|::empty_compiled_image(),
+                                @empty_bytes[..],
+                                @empty_bytes[..],
                                 writer,
                                 output_buffer,
                                 run_state
                             );
-                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
                         },
-                        file_size >= (|pftypes|::CHUNK_MIN_FILE_BYTES as i64) && config.threads != 1u64 && !config.has_max_matches -> {
-                            _ = |output|::flush_buffer(@mutable writer.buffer_pos, output_buffer);
-                            let literal_length: u64 = |matcher|::min_u64(matcher.literal_len, 64u64);
-                            let chunk_outcome: |pftypes|::ChunkOutcome = blocks? |parallel_file|::run_parallel_single_file(
-                                path,
-                                fast_handle,
-                                file_size as u64,
-                                config,
-                                pattern,
-                                matcher_kind_code(matcher.kind),
-                                matcher.case_insensitive,
-                                matcher.literal_searcher,
-                                @matcher.teddy_searcher,
-                                @matcher.literal_bytes[0u64..literal_length],
-                                @matcher.program,
-                                writer.show_filename,
-                                writer.show_line_number,
-                                writer.use_color,
-                                writer,
-                                output_buffer
-                            );
-                            match chunk_outcome.handled {
-                                true -> {
-                                    match chunk_outcome.had_match {
-                                        true -> {
-                                            run_state.had_match = true;
-                                            match config.quiet {
-                                                true -> {
-                                                    run_state.stop_early = true;
-                                                },
-                                                false -> {}
-                                            };
-                                        },
-                                        false -> {}
-                                    };
-                                    match chunk_outcome.had_error {
-                                        true -> {
-                                            run_state.had_error = true;
-                                        },
-                                        false -> {}
-                                    };
-                                },
-                                false -> {
-                                    _ = blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable fast_handle, 0i64);
-                                    let needs_transcode: bool8 = blocks? search_mapped_or_stream_file(
+                        true ->
+                            match |pages|::allocate_zeroed::<|jit_runtime|::JitCompileScratch>(1u64) {
+                                |pages|::ZeroedAllocation::<|jit_runtime|::JitCompileScratch>::Failed -> {
+                                    let empty_bytes: [u8; 0] = [];
+                                    blocks? search_open_file_with_jit(
                                         @mutable fast_handle,
                                         file_size,
+                                        can_stream_search,
+                                        explicit_transcode,
+                                        can_stream,
                                         path,
                                         read_buffer,
                                         config,
                                         pattern,
+                                        template,
                                         matcher,
+                                        |jit_runtime|::empty_compiled_image(),
+                                        @empty_bytes[..],
+                                        @empty_bytes[..],
                                         writer,
                                         output_buffer,
                                         run_state
                                     );
-                                    match needs_transcode {
+                                },
+                                |pages|::ZeroedAllocation::<|jit_runtime|::JitCompileScratch>::Ready { storage as page_buf } -> {
+                                    mutable scratch_pages: |pages|::PageBuffer<|jit_runtime|::JitCompileScratch> = move page_buf;
+                                    let jit_image: |jtypes|::JitCompiledImage = compile_into_scratch_pages(
+                                        @mutable scratch_pages,
+                                        matcher,
+                                        is_count_only,
+                                        require_anchored
+                                    );
+                                    let scratch_ro: @[|jit_runtime|::JitCompileScratch] = |pages|::as_slice::<|jit_runtime|::JitCompileScratch>(@scratch_pages);
+                                    match scratch_ro.length > 0u64 {
                                         true -> {
-                                            match blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable fast_handle, 0i64) {
-                                                true ->
-                                                    blocks? |stream|::stream_transcoded_file(
-                                                        @mutable fast_handle,
-                                                        path,
-                                                        read_buffer,
-                                                        config,
-                                                        pattern,
-                                                        matcher,
-                                                        writer,
-                                                        output_buffer,
-                                                        run_state
-                                                    ),
-                                                false -> {
-                                                    let read_result: |fs|::IoResult = blocks? |wpaths|::read_file(path, read_buffer);
-                                                    blocks? search_read_buffer(
-                                                        read_result,
-                                                        path,
-                                                        read_buffer,
-                                                        config,
-                                                        pattern,
-                                                        template,
-                                                        matcher,
-                                                        writer,
-                                                        output_buffer,
-                                                        run_state
-                                                    );
-                                                }
-                                            };
-                                        },
-                                        false -> {}
-                                    };
-                                }
-                            };
-                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
-                        },
-                        can_stream -> {
-                            let needs_transcode: bool8 = blocks? search_mapped_or_stream_file(
-                                @mutable fast_handle,
-                                file_size,
-                                path,
-                                read_buffer,
-                                config,
-                                pattern,
-                                matcher,
-                                writer,
-                                output_buffer,
-                                run_state
-                            );
-                            match needs_transcode {
-                                true -> {
-                                    match blocks? |fast_io|::PlatformFastIo::fast_seek_file(@mutable fast_handle, 0i64) {
-                                        true -> {
-                                            blocks? |stream|::stream_transcoded_file(
+                                            blocks? search_open_file_from_scratch(
+                                                @scratch_ro[0u64],
+                                                jit_image,
                                                 @mutable fast_handle,
-                                                path,
-                                                read_buffer,
-                                                config,
-                                                pattern,
-                                                matcher,
-                                                writer,
-                                                output_buffer,
-                                                run_state
-                                            );
-                                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
-                                        },
-                                        false -> {
-                                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
-                                            let read_result: |fs|::IoResult = blocks? |wpaths|::read_file(path, read_buffer);
-                                            blocks? search_read_buffer(
-                                                read_result,
+                                                file_size,
+                                                can_stream_search,
+                                                explicit_transcode,
+                                                can_stream,
                                                 path,
                                                 read_buffer,
                                                 config,
@@ -321,19 +258,33 @@ machine search_one_file(
                                                 output_buffer,
                                                 run_state
                                             );
+                                        },
+                                        false -> {
+                                            let empty_bytes: [u8; 0] = [];
+                                            blocks? search_open_file_with_jit(
+                                                @mutable fast_handle,
+                                                file_size,
+                                                can_stream_search,
+                                                explicit_transcode,
+                                                can_stream,
+                                                path,
+                                                read_buffer,
+                                                config,
+                                                pattern,
+                                                template,
+                                                matcher,
+                                                |jit_runtime|::empty_compiled_image(),
+                                                @empty_bytes[..],
+                                                @empty_bytes[..],
+                                                writer,
+                                                output_buffer,
+                                                run_state
+                                            );
                                         }
                                     };
-                                },
-                                false -> {
-                                    blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
+                                    |pages|::release_plain::<|jit_runtime|::JitCompileScratch>(move scratch_pages);
                                 }
-                            };
-                        },
-                        _ -> {
-                            let read_result: |fs|::IoResult = blocks? |fast_io|::PlatformFastIo::read_open_file(@mutable fast_handle, read_buffer);
-                            blocks? |fast_io|::PlatformFastIo::fast_close_file(fast_handle);
-                            blocks? search_read_buffer(read_result, path, read_buffer, config, pattern, template, matcher, writer, output_buffer, run_state);
-                        }
+                            }
                     };
                 },
                 false -> {
@@ -344,6 +295,538 @@ machine search_one_file(
         }
     };
 
+    // Decides whether the in-process Chi JIT tier should activate for an open large file:
+    // - PureLiteral / TeddyPureMulti / exact-line prefilters: never JIT (AVX2 is exact).
+    // - Below 256 MiB (`require_anchored == true`): only `^`-anchored patterns activate,
+    //   avoiding any compile latency on unanchored patterns already fast in AOT.
+    // - Non-exact RegexPrefiltered / TeddyPrefiltered: probes the first 16 KiB; activates
+    //   only when prefilter hit density exceeds the anchored (16) or unanchored (64) threshold.
+    machine should_activate_jit_for_file(
+        handle: @mutable |fast_io|::FastFileHandle,
+        file_size: i64,
+        threads: u64,
+        read_buffer: @mutable [u8],
+        matcher: @|matcher|::CompiledMatcher,
+        require_anchored: bool8
+    ) -> bool8
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let entry_is_bol: bool8 = matcher.program.hint.starts_with_line_anchor;
+        let is_parallel_multi: bool8 = threads != 1u64 && file_size >= (|pftypes|::CHUNK_MIN_FILE_BYTES as i64);
+        let is_line_cls_prefilter: bool8 = matcher.literal_searcher.scan_kind in |ktypes|::LiteralScanKind::LineAnchoredClass;
+        let prefilter_size_ok: bool8 = !is_parallel_multi || is_line_cls_prefilter || file_size >= (|jtypes|::JIT_MIN_PARALLEL_PREFILTER_BYTES as i64);
+        let min_hits: u64 = match entry_is_bol {
+            true -> |jtypes|::JIT_ANCHORED_MIN_HITS,
+            false -> |jtypes|::JIT_PREFILTER_MIN_HITS
+        };
+        let decision: bool8 = match require_anchored && !entry_is_bol {
+            true -> false,
+            false ->
+                match matcher.kind {
+                    |matcher|::MatcherKind::PureLiteral -> false,
+                    |matcher|::MatcherKind::TeddyPureMulti -> false,
+                    |matcher|::MatcherKind::RegexDirect -> entry_is_bol || !matcher.motif_plan.ready,
+                    |matcher|::MatcherKind::RegexPrefiltered ->
+                        match !entry_is_bol || !prefilter_size_ok || matcher.range_exact_line || read_buffer.length < |jtypes|::JIT_PROBE_BYTES {
+                            true -> false,
+                            false -> blocks? probe_literal_prefilter_density(handle, @mutable read_buffer[0u64..|jtypes|::JIT_PROBE_BYTES], matcher, min_hits)
+                        },
+                    |matcher|::MatcherKind::TeddyPrefiltered ->
+                        match !entry_is_bol || !prefilter_size_ok || read_buffer.length < |jtypes|::JIT_PROBE_BYTES {
+                            true -> false,
+                            false -> blocks? probe_teddy_prefilter_density(handle, @mutable read_buffer[0u64..|jtypes|::JIT_PROBE_BYTES], matcher, min_hits)
+                        }
+                }
+        };
+        decision
+    }
+
+    machine probe_literal_prefilter_density(
+        handle: @mutable |fast_io|::FastFileHandle,
+        probe_buf: @mutable [u8],
+        matcher: @|matcher|::CompiledMatcher,
+        min_hits: u64
+    ) -> bool8
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let read_res: |fs|::IoResult = blocks? |fast_io|::PlatformFastIo::fast_read_chunk_nt(handle, probe_buf);
+        _ = blocks? |fast_io|::PlatformFastIo::fast_seek_file(handle, 0i64);
+        let dense: bool8 = match read_res {
+            |fs|::IoResult::Error { kind as _ } -> false,
+            |fs|::IoResult::Ok { count } -> {
+                let sample_len: u64 = |matcher|::min_u64(count, probe_buf.length);
+                let hint_len: u64 = |matcher|::min_u64(matcher.literal_len, 64u64);
+                let needle: @[u8] = @matcher.literal_bytes[0u64..hint_len];
+                count_literal_hits(@probe_buf[0u64..sample_len], needle, @matcher.literal_searcher, min_hits, 0u64, 0u64) >= min_hits
+            }
+        };
+        dense
+
+        machine count_literal_hits(
+            sample: @[u8],
+            needle: @[u8],
+            searcher: @|ktypes|::LiteralSearcher,
+            min_hits: u64,
+            cursor: u64,
+            hits: u64
+        ) -> u64
+            requires cursor <= sample.length
+            terminates by sample.length - cursor
+            reaches none
+        {
+            transition cursor >= sample.length || hits >= min_hits {
+                true -> hits,
+                false -> step_literal_hit(sample, needle, searcher, min_hits, cursor, hits)
+            }
+        }
+
+        machine step_literal_hit(
+            sample: @[u8],
+            needle: @[u8],
+            searcher: @|ktypes|::LiteralSearcher,
+            min_hits: u64,
+            cursor: u64,
+            hits: u64
+        ) -> u64
+            requires cursor < sample.length
+            terminates by sample.length - cursor
+            reaches none
+        {
+            let found_res: |types|::FindOffsetResult = |literal|::find_literal_precomputed_ref(sample, needle, cursor, searcher);
+            let next_cursor: u64 = match found_res {
+                |types|::FindOffsetResult::NotFound -> sample.length,
+                |types|::FindOffsetResult::Found { offset } ->
+                    match offset >= cursor && offset < sample.length {
+                        true -> offset + 1u64,
+                        false -> sample.length
+                    }
+            };
+            transition found_res in |types|::FindOffsetResult::Found && next_cursor > cursor && next_cursor <= sample.length {
+                true -> count_literal_hits(sample, needle, searcher, min_hits, next_cursor, hits +| 1u64),
+                false -> hits
+            }
+        }
+    }
+
+    machine probe_teddy_prefilter_density(
+        handle: @mutable |fast_io|::FastFileHandle,
+        probe_buf: @mutable [u8],
+        matcher: @|matcher|::CompiledMatcher,
+        min_hits: u64
+    ) -> bool8
+        blocks?
+        reaches |fs_auth|::FilesystemContentRead
+    {
+        let read_res: |fs|::IoResult = blocks? |fast_io|::PlatformFastIo::fast_read_chunk_nt(handle, probe_buf);
+        _ = blocks? |fast_io|::PlatformFastIo::fast_seek_file(handle, 0i64);
+        let dense: bool8 = match read_res {
+            |fs|::IoResult::Error { kind as _ } -> false,
+            |fs|::IoResult::Ok { count } -> {
+                let sample_len: u64 = |matcher|::min_u64(count, probe_buf.length);
+                count_teddy_hits(@probe_buf[0u64..sample_len], @matcher.teddy_searcher, min_hits, 0u64, 0u64) >= min_hits
+            }
+        };
+        dense
+
+        machine count_teddy_hits(
+            sample: @[u8],
+            searcher: @|ttypes|::TeddySearcher,
+            min_hits: u64,
+            cursor: u64,
+            hits: u64
+        ) -> u64
+            requires cursor <= sample.length
+            terminates by sample.length - cursor
+            reaches none
+        {
+            transition cursor >= sample.length || hits >= min_hits {
+                true -> hits,
+                false -> step_teddy_hit(sample, searcher, min_hits, cursor, hits)
+            }
+        }
+
+        machine step_teddy_hit(
+            sample: @[u8],
+            searcher: @|ttypes|::TeddySearcher,
+            min_hits: u64,
+            cursor: u64,
+            hits: u64
+        ) -> u64
+            requires cursor < sample.length
+            terminates by sample.length - cursor
+            reaches none
+        {
+            let hit: |ttypes|::TeddyHit = |teddy|::find_teddy(sample, cursor, searcher);
+            transition hit.found && hit.offset >= cursor && hit.offset < sample.length {
+                true -> count_teddy_hits(sample, searcher, min_hits, hit.offset + 1u64, hits +| 1u64),
+                false -> hits
+            }
+        }
+    }
+
+    machine compile_into_scratch_pages(
+        scratch_pages: @mutable |pages|::PageBuffer<|jit_runtime|::JitCompileScratch>,
+        matcher: @|matcher|::CompiledMatcher,
+        is_count_only: bool8,
+        require_anchored: bool8
+    ) -> |jtypes|::JitCompiledImage
+        reaches |compiler|::CompilerInvocation
+    {
+        let scratch_mut: @mutable [|jit_runtime|::JitCompileScratch] = |pages|::as_mut_slice::<|jit_runtime|::JitCompileScratch>(scratch_pages);
+        let allow_shift_or: bool8 = matcher.kind in |matcher|::MatcherKind::RegexDirect;
+        let result: |jtypes|::JitCompiledImage = match scratch_mut.length > 0u64 {
+            true ->
+                |jit_runtime|::compile_jit_image(
+                    @matcher.program,
+                    @matcher.scratch,
+                    matcher.dfa_ok,
+                    is_count_only,
+                    require_anchored,
+                    allow_shift_or,
+                    @mutable scratch_mut[0u64]
+                ),
+            false -> |jit_runtime|::empty_compiled_image()
+        };
+        result
+    }
+
+    machine search_open_file_from_scratch(
+        scratch: @|jit_runtime|::JitCompileScratch,
+        jit_image: |jtypes|::JitCompiledImage,
+        fast_handle: @mutable |fast_io|::FastFileHandle,
+        file_size: i64,
+        can_stream_search: bool8,
+        explicit_transcode: bool8,
+        can_stream: bool8,
+        path: @[u8],
+        read_buffer: @mutable [u8],
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        template: @[u8],
+        matcher: @mutable |matcher|::CompiledMatcher,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        run_state: @mutable |stream|::RunState
+    )
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        let img_len: u64 = |matcher|::min_u64(jit_image.native_image_len, |jtypes|::NATIVE_IMAGE_CAP);
+        let desc_len: u64 = |matcher|::min_u64(jit_image.description_len, |jtypes|::DESC_BYTES_CAP);
+        blocks? search_open_file_with_jit(
+            fast_handle,
+            file_size,
+            can_stream_search,
+            explicit_transcode,
+            can_stream,
+            path,
+            read_buffer,
+            config,
+            pattern,
+            template,
+            matcher,
+            jit_image,
+            @scratch.native_image[0u64..img_len],
+            @scratch.description[0u64..desc_len],
+            writer,
+            output_buffer,
+            run_state
+        );
+    }
+
+    machine search_open_file_with_jit(
+        fast_handle: @mutable |fast_io|::FastFileHandle,
+        file_size: i64,
+        can_stream_search: bool8,
+        explicit_transcode: bool8,
+        can_stream: bool8,
+        path: @[u8],
+        read_buffer: @mutable [u8],
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        template: @[u8],
+        matcher: @mutable |matcher|::CompiledMatcher,
+        jit_image: |jtypes|::JitCompiledImage,
+        jit_native_image: @[u8],
+        jit_description: @[u8],
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        run_state: @mutable |stream|::RunState
+    )
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    {
+        match {
+            can_stream_search && explicit_transcode -> {
+                blocks? |stream|::stream_transcoded_file(fast_handle, path, read_buffer, config, pattern, matcher, writer, output_buffer, run_state);
+                blocks? |fast_io|::PlatformFastIo::fast_close_file($fast_handle);
+            },
+            file_size >= (|pftypes|::CHUNK_MIN_FILE_BYTES as i64) && config.threads != 1u64 && !config.has_max_matches -> {
+                _ = |output|::flush_buffer(@mutable writer.buffer_pos, output_buffer);
+                let literal_length: u64 = |matcher|::min_u64(matcher.literal_len, 64u64);
+                let chunk_outcome: |pftypes|::ChunkOutcome = blocks? |parallel_file|::run_parallel_single_file(
+                    path,
+                    $fast_handle,
+                    file_size as u64,
+                    config,
+                    pattern,
+                    matcher_kind_code(matcher.kind),
+                    matcher.case_insensitive,
+                    matcher.literal_searcher,
+                    @matcher.teddy_searcher,
+                    @matcher.literal_bytes[0u64..literal_length],
+                    @matcher.program,
+                    jit_image,
+                    jit_native_image,
+                    jit_description,
+                    writer.show_filename,
+                    writer.show_line_number,
+                    writer.use_color,
+                    writer,
+                    output_buffer
+                );
+                match chunk_outcome.handled {
+                    true -> {
+                        match chunk_outcome.had_match {
+                            true -> {
+                                run_state.had_match = true;
+                                match config.quiet {
+                                    true -> {
+                                        run_state.stop_early = true;
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {}
+                        };
+                        match chunk_outcome.had_error {
+                            true -> {
+                                run_state.had_error = true;
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {
+                        _ = blocks? |fast_io|::PlatformFastIo::fast_seek_file(fast_handle, 0i64);
+                        let needs_transcode: bool8 = blocks? search_mapped_or_stream_with_jit_image(
+                            fast_handle,
+                            file_size,
+                            path,
+                            read_buffer,
+                            config,
+                            pattern,
+                            matcher,
+                            jit_image,
+                            jit_native_image,
+                            jit_description,
+                            writer,
+                            output_buffer,
+                            run_state
+                        );
+                        match needs_transcode {
+                            true -> {
+                                match blocks? |fast_io|::PlatformFastIo::fast_seek_file(fast_handle, 0i64) {
+                                    true ->
+                                        blocks? |stream|::stream_transcoded_file(
+                                            fast_handle,
+                                            path,
+                                            read_buffer,
+                                            config,
+                                            pattern,
+                                            matcher,
+                                            writer,
+                                            output_buffer,
+                                            run_state
+                                        ),
+                                    false -> {
+                                        let read_result: |fs|::IoResult = blocks? |wpaths|::read_file(path, read_buffer);
+                                        blocks? search_read_buffer(
+                                            read_result,
+                                            path,
+                                            read_buffer,
+                                            config,
+                                            pattern,
+                                            template,
+                                            matcher,
+                                            writer,
+                                            output_buffer,
+                                            run_state
+                                        );
+                                    }
+                                };
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+                blocks? |fast_io|::PlatformFastIo::fast_close_file($fast_handle);
+            },
+            can_stream -> {
+                let needs_transcode: bool8 = blocks? search_mapped_or_stream_with_jit_image(
+                    fast_handle,
+                    file_size,
+                    path,
+                    read_buffer,
+                    config,
+                    pattern,
+                    matcher,
+                    jit_image,
+                    jit_native_image,
+                    jit_description,
+                    writer,
+                    output_buffer,
+                    run_state
+                );
+                match needs_transcode {
+                    true -> {
+                        match blocks? |fast_io|::PlatformFastIo::fast_seek_file(fast_handle, 0i64) {
+                            true -> {
+                                blocks? |stream|::stream_transcoded_file(
+                                    fast_handle,
+                                    path,
+                                    read_buffer,
+                                    config,
+                                    pattern,
+                                    matcher,
+                                    writer,
+                                    output_buffer,
+                                    run_state
+                                );
+                                blocks? |fast_io|::PlatformFastIo::fast_close_file($fast_handle);
+                            },
+                            false -> {
+                                blocks? |fast_io|::PlatformFastIo::fast_close_file($fast_handle);
+                                let read_result: |fs|::IoResult = blocks? |wpaths|::read_file(path, read_buffer);
+                                blocks? search_read_buffer(read_result, path, read_buffer, config, pattern, template, matcher, writer, output_buffer, run_state);
+                            }
+                        };
+                    },
+                    false -> {
+                        blocks? |fast_io|::PlatformFastIo::fast_close_file($fast_handle);
+                    }
+                };
+            },
+            _ -> {
+                let read_result: |fs|::IoResult = blocks? |fast_io|::PlatformFastIo::read_open_file(fast_handle, read_buffer);
+                blocks? |fast_io|::PlatformFastIo::fast_close_file($fast_handle);
+                blocks? search_read_buffer(read_result, path, read_buffer, config, pattern, template, matcher, writer, output_buffer, run_state);
+            }
+        };
+    }
+
+    machine search_mapped_or_stream_with_jit_image(
+        handle: @mutable |fast_io|::FastFileHandle,
+        file_size: i64,
+        path: @[u8],
+        read_buffer: @mutable [u8],
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        matcher: @mutable |matcher|::CompiledMatcher,
+        jit_image: |jtypes|::JitCompiledImage,
+        jit_native_image: @[u8],
+        jit_description: @[u8],
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        run_state: @mutable |stream|::RunState
+    ) -> bool8
+        blocks?
+        terminates?
+        reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemMetadataQuery
+    {
+        let transcode: bool8 = match jit_image.ready {
+            false ->
+                blocks? search_mapped_or_stream_file(
+                    handle,
+                    file_size,
+                    path,
+                    read_buffer,
+                    config,
+                    pattern,
+                    matcher,
+                    |jtypes|::JitDispatch::Inactive,
+                    writer,
+                    output_buffer,
+                    run_state
+                ),
+            true ->
+                match |pages|::allocate_zeroed::<u8>(|jtypes|::NATIVE_IMAGE_CAP) {
+                    |pages|::ZeroedAllocation::<u8>::Failed ->
+                        blocks? search_mapped_or_stream_file(
+                            handle,
+                            file_size,
+                            path,
+                            read_buffer,
+                            config,
+                            pattern,
+                            matcher,
+                            |jtypes|::JitDispatch::Inactive,
+                            writer,
+                            output_buffer,
+                            run_state
+                        ),
+                    |pages|::ZeroedAllocation::<u8>::Ready { storage as flat_pages } -> {
+                        mutable flat_buf: |pages|::PageBuffer<u8> = move flat_pages;
+                        let flat_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable flat_buf);
+                        let result: bool8 = match flat_slice.length >= |jtypes|::NATIVE_IMAGE_CAP {
+                            false ->
+                                blocks? search_mapped_or_stream_file(
+                                    handle,
+                                    file_size,
+                                    path,
+                                    read_buffer,
+                                    config,
+                                    pattern,
+                                    matcher,
+                                    |jtypes|::JitDispatch::Inactive,
+                                    writer,
+                                    output_buffer,
+                                    run_state
+                                ),
+                            true -> {
+                                mutable entry_offset: u64 = 0u64;
+                                let jit_owner: |jtypes|::JitPlacementOwner = |jit_runtime|::install_jit_image(
+                                    jit_image,
+                                    jit_native_image,
+                                    jit_description,
+                                    flat_slice,
+                                    @mutable entry_offset
+                                );
+                                let jit_dispatch: |jtypes|::JitDispatch = |jit_runtime|::resolve_jit_dispatch(
+                                    @jit_owner,
+                                    entry_offset,
+                                    jit_image.kind,
+                                    jit_image.is_count_only,
+                                    jit_image.requires_ascii
+                                );
+                                let scan_res: bool8 = blocks? search_mapped_or_stream_file(
+                                    handle,
+                                    file_size,
+                                    path,
+                                    read_buffer,
+                                    config,
+                                    pattern,
+                                    matcher,
+                                    jit_dispatch,
+                                    writer,
+                                    output_buffer,
+                                    run_state
+                                );
+                                |jit_runtime|::retire_jit_kernel(move jit_owner);
+                                scan_res
+                            }
+                        };
+                        |pages|::release_plain::<u8>(move flat_buf);
+                        result
+                    }
+                }
+        };
+        transcode
+    }
+
     machine search_mapped_or_stream_file(
         handle: @mutable |fast_io|::FastFileHandle,
         file_size: i64,
@@ -352,6 +835,7 @@ machine search_one_file(
         config: @|types|::SearchConfig,
         pattern: @[u8],
         matcher: @mutable |matcher|::CompiledMatcher,
+        jit_dispatch: |jtypes|::JitDispatch,
         writer: @mutable |output|::OutputWriter,
         output_buffer: @mutable [u8],
         run_state: @mutable |stream|::RunState
@@ -369,7 +853,17 @@ machine search_one_file(
                 match blocks? |file_map|::map_read_slice(|fs|::File { handle: handle.raw as u64 }) {
                     |file_map|::MapReadResult::Ok { mapped } -> {
                         let mapped_slice: @[u8] = |file_map|::as_read_slice(@mapped);
-                        let transcode: bool8 = |stream|::search_mapped_file(mapped_slice, path, config, pattern, matcher, writer, output_buffer, run_state);
+                        let transcode: bool8 = |stream|::search_mapped_file(
+                            mapped_slice,
+                            path,
+                            config,
+                            pattern,
+                            matcher,
+                            jit_dispatch,
+                            writer,
+                            output_buffer,
+                            run_state
+                        );
                         _ = blocks? |file_map|::unmap_read_slice(move mapped);
                         transcode
                     },
@@ -553,7 +1047,7 @@ machine process_file_list(
 )
     blocks?
     terminates?
-    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::FilesystemMetadataQuery
 {
     let done_before_step: bool8 = file_index >= file_count || file_index >= file_spans.length || run_state.stop_early;
     match done_before_step {
@@ -627,7 +1121,7 @@ machine process_target_path(
 )
     blocks?
     terminates?
-    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     match !|byte_obs|::no_nul(target_path) {
         true -> {
@@ -798,7 +1292,7 @@ machine run_with_buffers(
 ) -> i32
     blocks?
     terminates?
-    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     mutable table: |matcher|::ArgvTable;
     table.count = 0u64;
@@ -917,7 +1411,7 @@ machine run_patterns(
 ) -> i32
     blocks?
     terminates?
-    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     mutable config: |types|::SearchConfig = parsed.config;
     mutable matcher: |matcher|::CompiledMatcher;
@@ -1003,7 +1497,7 @@ machine run_search(
 ) -> i32
     blocks?
     terminates?
-    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     let exit_code: i32 = match compile_result {
         |types|::SearchError::CapacityExceeded -> {
@@ -1168,7 +1662,7 @@ machine run_search(
     )
         blocks?
         terminates?
-        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+        reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
     {
         let done_before_step: bool8 = index >= parsed.path_count || index >= 64u64 || run_state.stop_early;
         match done_before_step {
@@ -1230,7 +1724,7 @@ machine run_with_app_buffers(
 ) -> i32
     blocks?
     terminates?
-    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     blocks? run_with_buffers(
         @mutable buffers.argv_bytes[..],
@@ -1245,7 +1739,7 @@ public machine main()
     blocks?
     terminates?
     crashes? Trap
-    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_exit|::ProcessExit + |core_wait|::WaitWake + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
+    reaches |proc_auth|::ProcessArguments + |proc_auth|::StandardInput + |proc_auth|::StandardOutput + |proc_auth|::StandardError + |proc_exit|::ProcessExit + |core_wait|::WaitWake + |vm|::OsPageMemory + |compiler|::CompilerInvocation + |fs_auth|::FilesystemContentRead + |fs_auth|::FilesystemContentWrite + |fs_auth|::FilesystemMetadataMutation + |fs_auth|::FilesystemNamespaceMutation + |fs_auth|::DirectoryEnumeration + |fs_auth|::FilesystemMetadataQuery
 {
     match |pages|::allocate_zeroed::<AppBuffers>(1u64) {
         |pages|::ZeroedAllocation::<AppBuffers>::Failed -> {

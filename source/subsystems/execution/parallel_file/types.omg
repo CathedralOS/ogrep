@@ -3,6 +3,7 @@
 
 use source/application/output.omg;
 use source/foundation/types.omg;
+use source/subsystems/matching/jit/types.omg as jtypes;
 use source/subsystems/matching/kernels/types.omg as ktypes;
 use source/subsystems/matching/regex/types.omg as rtypes;
 use source/subsystems/matching/teddy/types.omg as ttypes;
@@ -293,6 +294,9 @@ public data ChunkShared {
     literal_bytes: [u8; 256];
     literal_len: u64; // Active prefix length in literal_bytes (0..=256).
     program: |rtypes|::RegexProgram;
+    jit_image: |jtypes|::JitCompiledImage; // Compiled once on launcher; installed per-worker into W^X pages.
+    jit_native_image: @[u8];
+    jit_description: @[u8];
 
     // --- Immutable target path & delimiter-aligned slice ranges ---
     path_len: u64; // Byte length in path_bytes (1..=4096).

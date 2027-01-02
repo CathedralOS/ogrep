@@ -1,0 +1,94 @@
+// Shared types, capacities, and linear/copy handle definitions for the
+// in-process Chi JIT regex tier (`source/subsystems/matching/jit/`).
+//
+// Separation of ownership vs. execution:
+// - `JitPlacementOwner` is a linear handle owning the W^X `CodePlacement`
+//   allocation; the caller keeps it alive until all worker threads have joined
+//   and then retires & releases it via `runtime::retire_jit_kernel`.
+// - `JitDispatch` is a `[copy]` dispatch descriptor carrying the verified
+//   single-mode `InstalledEntry` handle (`jit_scan_entry`), safe to share
+//   read-only across single-file and multi-thread chunk workers.
+
+use {system}/executable_installation/executable_installation.omg as exec;
+
+public const CHI_WIRE_CAP: u64 = 0x0002_0000u64; // 128 KiB Chi wire buffer.
+public const NATIVE_IMAGE_CAP: u64 = 0x0008_0000u64; // 512 KiB ELF64 provider image buffer.
+public const DESC_BYTES_CAP: u64 = 0x0001_0000u64; // 64 KiB schema-4 OMGCMPD\0 description buffer.
+public const DIAG_TEXT_CAP: u64 = 0x0400u64; // 1 KiB compiler diagnostic text buffer.
+
+// Automatic single-file size thresholds for activating the in-process Chi JIT
+// tier so small files incur zero JIT compilation latency:
+// - Line-anchored (`^`) dense regexes activate at >= 16 MiB (4x-8x faster than baseline).
+// - Multi-threaded literal prefilters wait until >= 128 MiB.
+// - Unanchored RegexDirect (without AVX2 prefilter or motif plan) activates at >= 64 MiB.
+public const JIT_MIN_FILE_BYTES: u64 = 0x0100_0000u64; // 16 MiB.
+public const JIT_MIN_PARALLEL_PREFILTER_BYTES: u64 = 0x0800_0000u64; // 128 MiB for multi-thread literal prefilters.
+public const JIT_MIN_UNANCHORED_FILE_BYTES: u64 = 0x0400_0000u64; // 64 MiB for unanchored RegexDirect without AVX2 prefilter.
+
+// Adaptive prefilter density probe over the first 16 KiB:
+// - Line-anchored (`^`) prefilters activate at >= 16 hits in 16 KiB (<= 1 KiB/hit).
+// - Unanchored prefilters activate at >= 64 hits in 16 KiB (<= 256 B/hit).
+public const JIT_PROBE_BYTES: u64 = 0x4000u64; // 16 KiB probe window.
+public const JIT_ANCHORED_MIN_HITS: u64 = 0x10u64; // 16 hits in 16 KiB.
+public const JIT_PREFILTER_MIN_HITS: u64 = 0x40u64; // 64 hits in 16 KiB.
+
+// Maximum NFA instructions and DFA states compiled into a specialized Chi JIT kernel.
+public const JIT_MAX_NFA_OPS: u64 = 0x40u64; // 64 NFA instructions (u64 bitmask closure).
+public const JIT_MAX_DFA_STATES: u64 = 0x30u64; // 48 DFA states.
+public const JIT_MAX_BYTE_CLASSES: u64 = 0x10u64; // 16 byte equivalence classes.
+public const JIT_MAX_SHIFT_OR_CLASSES: u64 = 0x08u64; // 8 distinct Shift-Or mask classes.
+public const JIT_DFA_ACCEPT: u8 = 0xFFu8;
+
+public data JitKind [copy] {
+    case Inactive;
+    case ShiftOr;
+    case CompiledDfa;
+}
+
+public data JitDispatch [copy] {
+    case Inactive;
+    case Active(kind: JitKind, entry: |exec|::InstalledEntry in |exec|::InstalledEntry::Verified, is_count_only: bool8, requires_ascii: bool8);
+}
+
+public data JitPlacementOwner {
+    case None;
+    case Live(placement: |exec|::CodePlacement);
+}
+
+// Plain ungoverned metadata describing a compiled ELF64 provider image living
+// in the launcher's `JitCompileScratch` buffer, safe to pass across OS thread
+// spawn boundaries without any domain-qualified fields.
+public data JitCompiledImage [copy] {
+    ready: bool8;
+    kind: JitKind;
+    is_count_only: bool8;
+    requires_ascii: bool8;
+    elf_machine: u16;
+    native_image_len: u64;
+    description_len: u64;
+}
+
+// Materialized equivalence-classed DFA table built from `RegexProgram` before
+// emitting specialized register-only Chi IR.
+public data JitDfaTable {
+    state_count: u64;
+    class_count: u64;
+    bol_state: u64; // State at start of line (pos == 0 or right after '\n').
+    mid_state: u64; // Reset state inside a line (equals bol_state when unanchored).
+    is_line_anchored: bool8; // True when pattern starts with '^' (mid_state is dead until '\n').
+    has_eol_anchor: bool8; // True when any state accepts only at end of line ('$').
+    uses_cr_check: bool8; // True when '\r' can affect a match and needs CRLF handling.
+    requires_ascii: bool8; // True when program uses Unicode ops (valid on pure-ASCII chunks only).
+    newline_class: u64; // Equivalence class index for '\n' (0x0A).
+    cr_class: u64; // Equivalence class index for '\r' (0x0D).
+    byte_to_class: [u8; 256];
+    class_bits0: [u64; 16];
+    class_bits1: [u64; 16];
+    class_bits2: [u64; 16];
+    class_bits3: [u64; 16];
+    // Flat state_count * 16 transition matrix: next state id (0..47) or JIT_DFA_ACCEPT (0xFF).
+    transitions: [u8; 768];
+    accept_at_eol: [bool8; 48];
+    // Per-state NFA active-PC bitmasks used during subset construction.
+    state_masks: [u64; 48];
+}

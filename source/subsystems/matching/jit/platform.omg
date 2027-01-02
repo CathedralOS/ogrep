@@ -1,0 +1,106 @@
+// Target-selected host platform descriptor for in-process Chi JIT compilation
+// and verified W^X native image installation across all six hosted targets.
+//
+// `linux_x86_64` and `linux_arm64` select ELF64 W^X installation via
+// `{system}/provider/native_image.omg`. Other targets cleanly report
+// unsupported and fall back to AOT SIMD/DFA with zero errors.
+
+use {omega}/compiler/compiler.omg;
+use {system}/executable_installation/executable_installation.omg as exec;
+use {system}/executable_installation/native_call.omg;
+use {system}/provider/native_image.omg as native_img;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+
+public data JitTargetInfo [copy] {
+    supported: bool8;
+    architecture: |compiler|::TargetArchitecture;
+    operating_system: |compiler|::TargetOperatingSystem;
+    elf_machine: u16;
+}
+
+public boundary trait JitTargetPlatform {
+    machine target_info(
+    ) -> JitTargetInfo
+        reaches none;
+
+    machine invoke_bytes_u64(
+        entry: @|exec|::InstalledEntry in |exec|::InstalledEntry::Verified,
+        content: @[u8],
+        start: u64
+    ) -> u64
+        reaches |vm|::OsPageMemory;
+}
+
+public LinuxX86_64JitTarget satisfies JitTargetPlatform {
+    machine target_info(
+    ) -> JitTargetInfo
+        reaches none
+    {
+        JitTargetInfo {
+            supported: true,
+            architecture: |compiler|::TargetArchitecture::X86_64,
+            operating_system: |compiler|::TargetOperatingSystem::Linux,
+            elf_machine: |native_img|::ELF_MACHINE_X86_64
+        }
+    }
+
+    machine invoke_bytes_u64(
+        entry: @|exec|::InstalledEntry in |exec|::InstalledEntry::Verified,
+        content: @[u8],
+        start: u64
+    ) -> u64
+        reaches |vm|::OsPageMemory
+    {
+        |native_call|::invoke_bytes_u64(entry, content, start)
+    }
+}
+
+public LinuxArm64JitTarget satisfies JitTargetPlatform {
+    machine target_info(
+    ) -> JitTargetInfo
+        reaches none
+    {
+        JitTargetInfo {
+            supported: true,
+            architecture: |compiler|::TargetArchitecture::Arm64,
+            operating_system: |compiler|::TargetOperatingSystem::Linux,
+            elf_machine: |native_img|::ELF_MACHINE_AARCH64
+        }
+    }
+
+    machine invoke_bytes_u64(
+        entry: @|exec|::InstalledEntry in |exec|::InstalledEntry::Verified,
+        content: @[u8],
+        start: u64
+    ) -> u64
+        reaches |vm|::OsPageMemory
+    {
+        |native_call|::invoke_bytes_u64(entry, content, start)
+    }
+}
+
+public UnsupportedJitTarget satisfies JitTargetPlatform {
+    machine target_info(
+    ) -> JitTargetInfo
+        reaches none
+    {
+        JitTargetInfo {
+            supported: false,
+            architecture: |compiler|::TargetArchitecture::X86_64,
+            operating_system: |compiler|::TargetOperatingSystem::Linux,
+            elf_machine: 0u16
+        }
+    }
+
+    machine invoke_bytes_u64(
+        entry: @|exec|::InstalledEntry in |exec|::InstalledEntry::Verified,
+        content: @[u8],
+        start: u64
+    ) -> u64
+        reaches |vm|::OsPageMemory
+    {
+        let _unused_entry: @|exec|::InstalledEntry in |exec|::InstalledEntry::Verified = entry;
+        let _unused_start: u64 = start;
+        content.length
+    }
+}
