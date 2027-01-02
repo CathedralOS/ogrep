@@ -35,16 +35,11 @@ data ShiftOrClassTable {
 }
 
 // Machine indices emitted inside the single-mode Shift-Or Chi module:
-// When `is_count_only == true`:
-//   0: private skip_to_nl(content, pos, count) -> u64
-//   1: private shift_or_loop(content, pos, state, count) -> u64
-//   2: public  jit_scan_entry(content, start) -> u64
-// When `is_count_only == false`:
-//   0: private shift_or_loop(content, pos, state) -> u64
+//   0: private shift_or_loop(content, pos, state[, count]) -> u64 (self-recursive only)
 //   1: public  jit_scan_entry(content, start) -> u64
-const MACH_SKIP_TO_NL: u32 = 0u32;
-const MACH_COUNT_LOOP: u32 = 1u32;
-const MACH_FIND_LOOP: u32 = 0u32;
+// In count mode, `state == 0u64` (impossible for any non-accepting Shift-Or
+// bitmask because `(state & accept_mask) != 0`) encodes skip-to-newline mode.
+const MACH_LOOP: u32 = 0u32;
 
 // Attempts to extract <= 8 distinct non-default byte mask classes from `bits`.
 // Returns false if ineligible (text-start anchor, CRLF-accept ambiguity, or > 8 classes).
@@ -358,62 +353,9 @@ machine emit_pos_plus(
 }
 
 // Emits compact 1x `skip_to_nl(content: @[u8], pos: u64, count: u64_wrap) -> u64` (Machine 0).
-machine emit_skip_to_nl_machine(
-    builder: @mutable |enc|::ChiModuleBuilder,
-    table: @ShiftOrClassTable,
-    str_skip: u32,
-    str_content: u32,
-    str_pos: u32,
-    str_count: u32,
-    req_pos_le_len: u32,
-    rank_remaining: u32
-)
-    reaches none
-{
-    let params: [|enc|::ChiParamSpec; 3] = [
-        |enc|::ChiParamSpec {
-            name_str: str_content,
-            type_id: |enc|::TY_SHARED_BYTES,
-            borrow_mode: |enc|::BORROW_SHARED
-        },
-        |enc|::ChiParamSpec {
-            name_str: str_pos,
-            type_id: |enc|::TY_U64,
-            borrow_mode: |enc|::BORROW_OWNED
-        },
-        |enc|::ChiParamSpec {
-            name_str: str_count,
-            type_id: |enc|::TY_U64_WRAP,
-            borrow_mode: |enc|::BORROW_OWNED
-        }
-    ];
-
-    let has1_e: u32 = |enc|::expr_binary(builder, |enc|::BIN_LT, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
-    let nl_u8: u32 = |enc|::expr_u8(builder, 0x0Au8);
-    let is_nl: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, emit_load_byte_at(builder, 0u64), nl_u8);
-
-    let res_args: [u32; 4] = [
-        |enc|::expr_param(builder, 0u32),
-        emit_pos_plus(builder, 1u64),
-        |enc|::expr_u64_wrap(builder, table.initial_state),
-        |enc|::expr_param(builder, 2u32)
-    ];
-    let s_res: u32 = |enc|::stmt_transition(builder, MACH_COUNT_LOOP, @res_args[..]);
-    let skip_args: [u32; 3] = [
-        |enc|::expr_param(builder, 0u32),
-        emit_pos_plus(builder, 1u64),
-        |enc|::expr_param(builder, 2u32)
-    ];
-    let s_skip: u32 = |enc|::stmt_transition(builder, MACH_SKIP_TO_NL, @skip_args[..]);
-    let s_step: u32 = |enc|::stmt_if_bool(builder, is_nl, @[s_res][..], @[s_skip][..]);
-
-    let count_exact: u32 = |enc|::expr_cast(builder, |enc|::expr_param(builder, 2u32), |enc|::TY_U64);
-    let s_eof: u32 = |enc|::stmt_return(builder, count_exact);
-    let s_body: u32 = |enc|::stmt_if_bool(builder, has1_e, @[s_step][..], @[s_eof][..]);
-    _ = |enc|::add_machine(builder, str_skip, false, @params[..], |enc|::TY_U64, @[req_pos_le_len][..], |enc|::RANKING_TERM, rank_remaining, @[s_body][..]);
-}
-
 // Compact 1x single-mode Shift-Or scanner loop (`is_count_only` selects count vs find).
+// Self-recursive only (zero mutual recursion): in count mode, `state == 0u64`
+// encodes skip-to-newline after a match hit until '\n' resets to `initial_state`.
 machine emit_shift_or_loop_machine(
     builder: @mutable |enc|::ChiModuleBuilder,
     table: @ShiftOrClassTable,
@@ -447,8 +389,13 @@ machine emit_shift_or_loop_machine(
             let cur_count: u32 = |enc|::expr_param(builder, 3u32);
             let one_w: u32 = |enc|::expr_u64_wrap(builder, 1u64);
             let inc_count: u32 = |enc|::expr_binary(builder, |enc|::BIN_ADD, cur_count, one_w);
-            let args: [u32; 3] = [|enc|::expr_param(builder, 0u32), next_pos, inc_count];
-            |enc|::stmt_transition(builder, MACH_SKIP_TO_NL, @args[..])
+            let args: [u32; 4] = [
+                |enc|::expr_param(builder, 0u32),
+                next_pos,
+                |enc|::expr_u64_wrap(builder, 0u64),
+                inc_count
+            ];
+            |enc|::stmt_transition(builder, self_machine_id, @args[..])
         },
         false -> |enc|::stmt_return(builder, |enc|::expr_param(builder, 1u32))
     };
@@ -474,7 +421,30 @@ machine emit_shift_or_loop_machine(
     };
 
     let s_chk: u32 = |enc|::stmt_if_bool(builder, hit_cond, @[s_hit][..], @[s_miss][..]);
-    let step_stmts: [u32; 3] = [let_b0, let_s1, s_chk];
+    let s_in_bounds: u32 = match is_count_only {
+        true -> {
+            let is_skip_mode: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, |enc|::expr_param(builder, 2u32), |enc|::expr_u64_wrap(builder, 0u64));
+            let is_nl: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, |enc|::expr_local(builder, 0u32), |enc|::expr_u8(builder, 0x0Au8));
+            let res_args: [u32; 4] = [
+                |enc|::expr_param(builder, 0u32),
+                emit_pos_plus(builder, 1u64),
+                |enc|::expr_u64_wrap(builder, table.initial_state),
+                |enc|::expr_param(builder, 3u32)
+            ];
+            let s_res: u32 = |enc|::stmt_transition(builder, self_machine_id, @res_args[..]);
+            let stay_args: [u32; 4] = [
+                |enc|::expr_param(builder, 0u32),
+                emit_pos_plus(builder, 1u64),
+                |enc|::expr_u64_wrap(builder, 0u64),
+                |enc|::expr_param(builder, 3u32)
+            ];
+            let s_stay: u32 = |enc|::stmt_transition(builder, self_machine_id, @stay_args[..]);
+            let s_skip_step: u32 = |enc|::stmt_if_bool(builder, is_nl, @[s_res][..], @[s_stay][..]);
+            let normal_stmts: [u32; 2] = [let_s1, s_chk];
+            |enc|::stmt_if_bool(builder, is_skip_mode, @[s_skip_step][..], @normal_stmts[..])
+        },
+        false -> s_chk
+    };
 
     let s_eof: u32 = match is_count_only {
         true -> {
@@ -484,7 +454,16 @@ machine emit_shift_or_loop_machine(
         false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
     };
 
-    let s_body: u32 = |enc|::stmt_if_bool(builder, has1_e, @step_stmts[..], @[s_eof][..]);
+    let s_body: u32 = match is_count_only {
+        true -> {
+            let step_stmts: [u32; 2] = [let_b0, s_in_bounds];
+            |enc|::stmt_if_bool(builder, has1_e, @step_stmts[..], @[s_eof][..])
+        },
+        false -> {
+            let step_stmts: [u32; 3] = [let_b0, let_s1, s_in_bounds];
+            |enc|::stmt_if_bool(builder, has1_e, @step_stmts[..], @[s_eof][..])
+        }
+    };
 
     match is_count_only {
         true -> {
@@ -579,7 +558,6 @@ public machine emit_shift_or_chi_module(
             let str_count: u32 = |enc|::add_string(builder, "count");
             let str_b0: u32 = |enc|::add_string(builder, "b0");
             let str_s1: u32 = |enc|::add_string(builder, "s1");
-            let str_skip: u32 = |enc|::add_string(builder, "skip_to_nl");
             let str_loop: u32 = |enc|::add_string(builder, "shift_or_loop");
             let str_entry: u32 = |enc|::add_string(builder, "jit_scan_entry");
 
@@ -603,86 +581,59 @@ public machine emit_shift_or_chi_module(
             ];
             let no_reqs: [u32; 0] = [];
 
-            match is_count_only {
+            emit_shift_or_loop_machine(
+                builder,
+                @table,
+                is_count_only,
+                str_loop,
+                MACH_LOOP,
+                str_content,
+                str_pos,
+                str_state,
+                str_count,
+                str_b0,
+                str_s1,
+                req_pos_le_len,
+                rank_remaining
+            );
+
+            let c_ok: u32 = |enc|::expr_binary(builder, |enc|::BIN_LE, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
+            let s_go: u32 = match is_count_only {
                 true -> {
-                    emit_skip_to_nl_machine(builder, @table, str_skip, str_content, str_pos, str_count, req_pos_le_len, rank_remaining);
-                    emit_shift_or_loop_machine(
-                        builder,
-                        @table,
-                        true,
-                        str_loop,
-                        MACH_COUNT_LOOP,
-                        str_content,
-                        str_pos,
-                        str_state,
-                        str_count,
-                        str_b0,
-                        str_s1,
-                        req_pos_le_len,
-                        rank_remaining
-                    );
-                    let c_ok: u32 = |enc|::expr_binary(builder, |enc|::BIN_LE, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
                     let c_go_args: [u32; 4] = [
                         |enc|::expr_param(builder, 0u32),
                         |enc|::expr_param(builder, 1u32),
                         |enc|::expr_u64_wrap(builder, table.initial_state),
                         |enc|::expr_u64_wrap(builder, 0u64)
                     ];
-                    let s_go: u32 = |enc|::stmt_transition(builder, MACH_COUNT_LOOP, @c_go_args[..]);
-                    let s_oob: u32 = |enc|::stmt_return(builder, |enc|::expr_u64(builder, 0u64));
-                    let s_body: u32 = |enc|::stmt_if_bool(builder, c_ok, @[s_go][..], @[s_oob][..]);
-                    let entry_idx: u32 = |enc|::add_machine(
-                        builder,
-                        str_entry,
-                        true,
-                        @entry_params[..],
-                        |enc|::TY_U64,
-                        @no_reqs[..],
-                        |enc|::RANKING_NONE,
-                        0u32,
-                        @[s_body][..]
-                    );
-                    builder.entry_machine = entry_idx +% 1u32;
+                    |enc|::stmt_transition(builder, MACH_LOOP, @c_go_args[..])
                 },
                 false -> {
-                    emit_shift_or_loop_machine(
-                        builder,
-                        @table,
-                        false,
-                        str_loop,
-                        MACH_FIND_LOOP,
-                        str_content,
-                        str_pos,
-                        str_state,
-                        str_count,
-                        str_b0,
-                        str_s1,
-                        req_pos_le_len,
-                        rank_remaining
-                    );
-                    let f_ok: u32 = |enc|::expr_binary(builder, |enc|::BIN_LE, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
                     let f_go_args: [u32; 3] = [
                         |enc|::expr_param(builder, 0u32),
                         |enc|::expr_param(builder, 1u32),
                         |enc|::expr_u64_wrap(builder, table.initial_state)
                     ];
-                    let s_go: u32 = |enc|::stmt_transition(builder, MACH_FIND_LOOP, @f_go_args[..]);
-                    let s_oob: u32 = |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32));
-                    let s_body: u32 = |enc|::stmt_if_bool(builder, f_ok, @[s_go][..], @[s_oob][..]);
-                    let entry_idx: u32 = |enc|::add_machine(
-                        builder,
-                        str_entry,
-                        true,
-                        @entry_params[..],
-                        |enc|::TY_U64,
-                        @no_reqs[..],
-                        |enc|::RANKING_NONE,
-                        0u32,
-                        @[s_body][..]
-                    );
-                    builder.entry_machine = entry_idx +% 1u32;
+                    |enc|::stmt_transition(builder, MACH_LOOP, @f_go_args[..])
                 }
             };
+            let s_oob: u32 = match is_count_only {
+                true -> |enc|::stmt_return(builder, |enc|::expr_u64(builder, 0u64)),
+                false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
+            };
+            let s_body: u32 = |enc|::stmt_if_bool(builder, c_ok, @[s_go][..], @[s_oob][..]);
+            let entry_idx: u32 = |enc|::add_machine(
+                builder,
+                str_entry,
+                true,
+                @entry_params[..],
+                |enc|::TY_U64,
+                @no_reqs[..],
+                |enc|::RANKING_NONE,
+                0u32,
+                @[s_body][..]
+            );
+            builder.entry_machine = entry_idx +% 1u32;
 
             |enc|::finalize_chi_wire(builder, chi_output)
         }

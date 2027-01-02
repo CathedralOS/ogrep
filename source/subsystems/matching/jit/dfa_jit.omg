@@ -15,8 +15,8 @@
 //   the same next state into a single register-only byte-class predicate
 //   (complementing negated ASCII classes) and folds the majority destination
 //   into the fallback branch.
-// - `^`-anchored patterns jump straight into `dfa_skip_to_nl` on the first
-//   non-matching byte of each line.
+// - `^`-anchored patterns and count-mode matches jump into sentinel skip state
+//   `dfa.state_count` inside `dfa_step_loop`, avoiding mutual recursion.
 // - Stage 06 proves every slice index and termination bound (`content.length - pos`),
 //   emitting zero bounds checks in hot loops.
 
@@ -25,14 +25,10 @@ use source/subsystems/matching/jit/types.omg as jtypes;
 use source/subsystems/matching/regex/types.omg as rtypes;
 use source/subsystems/matching/regex/vm.omg;
 
-// Dynamic single-mode machine layout inside the Compiled-DFA Chi module.
-// Only machines reachable for the active `(is_count_only, is_line_anchored)`
-// configuration are emitted, exporting a single public `jit_scan_entry`.
+// Self-recursive 2-machine layout (`0: dfa_step_loop`, `1: jit_scan_entry`)
+// inside the Compiled-DFA Chi module.
 data DfaMachineLayout [copy] {
     need_skip_nl: bool8;
-    need_fast_skip: bool8;
-    skip_nl_id: u32;
-    fast_skip_id: u32;
     dfa_loop_id: u32;
     entry_id: u32;
 }
@@ -974,77 +970,6 @@ machine emit_pos_plus(
     |enc|::expr_binary(builder, |enc|::BIN_ADD, |enc|::expr_param(builder, 1u32), |enc|::expr_u64(builder, delta))
 }
 
-// Computes the union bitmap of all bytes whose transition from `mid_state` leaves `mid_state`.
-data ExitClassBitmap [copy] {
-    bits0: u64;
-    bits1: u64;
-    bits2: u64;
-    bits3: u64;
-}
-
-machine compute_mid_exit_bitmap(
-    dfa: @|jtypes|::JitDfaTable
-) -> ExitClassBitmap
-    requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
-    requires dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
-    reaches none
-{
-    accumulate_classes(dfa, 0u64, 0u64, 0u64, 0u64, 0u64)
-
-    machine accumulate_classes(
-        dfa: @|jtypes|::JitDfaTable,
-        cls: u64,
-        b0: u64,
-        b1: u64,
-        b2: u64,
-        b3: u64
-    ) -> ExitClassBitmap
-        requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
-        requires cls <= dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
-        terminates by dfa.class_count - cls
-        reaches none
-    {
-        transition cls == dfa.class_count {
-            true -> ExitClassBitmap { bits0: b0, bits1: b1, bits2: b2, bits3: b3 },
-            false -> step_class(dfa, cls, b0, b1, b2, b3)
-        }
-    }
-
-    machine step_class(
-        dfa: @|jtypes|::JitDfaTable,
-        cls: u64,
-        b0: u64,
-        b1: u64,
-        b2: u64,
-        b3: u64
-    ) -> ExitClassBitmap
-        requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
-        requires cls < dfa.class_count && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
-        terminates by dfa.class_count - cls
-        reaches none
-    {
-        let dest: u8 = dfa.transitions[dfa.mid_state * 16u64 + cls];
-        let leaves: bool8 = dest != (dfa.mid_state as u8);
-        let nb0: u64 = match leaves {
-            true -> b0 | dfa.class_bits0[cls],
-            false -> b0
-        };
-        let nb1: u64 = match leaves {
-            true -> b1 | dfa.class_bits1[cls],
-            false -> b1
-        };
-        let nb2: u64 = match leaves {
-            true -> b2 | dfa.class_bits2[cls],
-            false -> b2
-        };
-        let nb3: u64 = match leaves {
-            true -> b3 | dfa.class_bits3[cls],
-            false -> b3
-        };
-        accumulate_classes(dfa, cls + 1u64, nb0, nb1, nb2, nb3)
-    }
-}
-
 // Emits transition to start-of-next-line at `pos + delta` (with `count_expr` when counting).
 machine emit_start_next_line_stmt(
     builder: @mutable |enc|::ChiModuleBuilder,
@@ -1058,276 +983,43 @@ machine emit_start_next_line_stmt(
 {
     let next_pos: u32 = emit_pos_plus(builder, delta);
     let stmt_id: u32 = match is_count {
-        true ->
-            match layout.need_fast_skip {
-                true -> {
-                    let args: [u32; 3] = [|enc|::expr_param(builder, 0u32), next_pos, count_expr];
-                    |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
-                },
-                false -> {
-                    let args: [u32; 4] = [
-                        |enc|::expr_param(builder, 0u32),
-                        next_pos,
-                        |enc|::expr_u64(builder, dfa.bol_state),
-                        count_expr
-                    ];
-                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
-                }
-            },
-        false ->
-            match layout.need_fast_skip {
-                true -> {
-                    let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), next_pos];
-                    |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
-                },
-                false -> {
-                    let args: [u32; 3] = [
-                        |enc|::expr_param(builder, 0u32),
-                        next_pos,
-                        |enc|::expr_u64(builder, dfa.bol_state)
-                    ];
-                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
-                }
-            }
+        true -> {
+            let args: [u32; 4] = [
+                |enc|::expr_param(builder, 0u32),
+                next_pos,
+                |enc|::expr_u64(builder, dfa.bol_state),
+                count_expr
+            ];
+            |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+        },
+        false -> {
+            let args: [u32; 3] = [
+                |enc|::expr_param(builder, 0u32),
+                next_pos,
+                |enc|::expr_u64(builder, dfa.bol_state)
+            ];
+            |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+        }
     };
     stmt_id
 }
 
-// Emits compact 1x `dfa_skip_to_nl`: races to '\n', then restarts at
-// `fast_skip` (when unanchored) or `dfa_loop(bol_state)`.
-machine emit_dfa_skip_to_nl(
-    builder: @mutable |enc|::ChiModuleBuilder,
-    dfa: @|jtypes|::JitDfaTable,
-    layout: DfaMachineLayout,
-    is_count: bool8,
-    name_str: u32,
-    str_content: u32,
-    str_pos: u32,
-    str_count: u32,
-    req_pos_le_len: u32,
-    rank_remaining: u32
-)
-    reaches none
-{
-    let nl_u8: u32 = |enc|::expr_u8(builder, 0x0Au8);
-    let cnt_expr: u32 = match is_count {
-        true -> |enc|::expr_param(builder, 2u32),
-        false -> 0u32
-    };
-    let has1_e: u32 = |enc|::expr_binary(builder, |enc|::BIN_LT, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
-    let is_nl: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, emit_load_byte_at(builder, 0u64), nl_u8);
-    let s_res: u32 = emit_start_next_line_stmt(builder, dfa, layout, is_count, 1u64, cnt_expr);
-    let s_skip: u32 = match is_count {
-        true -> {
-            let args: [u32; 3] = [
-                |enc|::expr_param(builder, 0u32),
-                emit_pos_plus(builder, 1u64),
-                |enc|::expr_param(builder, 2u32)
-            ];
-            |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
-        },
-        false -> {
-            let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), emit_pos_plus(builder, 1u64)];
-            |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
-        }
-    };
-    let s_step: u32 = |enc|::stmt_if_bool(builder, is_nl, @[s_res][..], @[s_skip][..]);
-
-    let s_eof: u32 = match is_count {
-        true -> |enc|::stmt_return(builder, |enc|::expr_cast(builder, |enc|::expr_param(builder, 2u32), |enc|::TY_U64)),
-        false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
-    };
-    let s_body: u32 = |enc|::stmt_if_bool(builder, has1_e, @[s_step][..], @[s_eof][..]);
-
-    match is_count {
-        true -> {
-            let params: [|enc|::ChiParamSpec; 3] = [
-                |enc|::ChiParamSpec {
-                    name_str: str_content,
-                    type_id: |enc|::TY_SHARED_BYTES,
-                    borrow_mode: |enc|::BORROW_SHARED
-                },
-                |enc|::ChiParamSpec {
-                    name_str: str_pos,
-                    type_id: |enc|::TY_U64,
-                    borrow_mode: |enc|::BORROW_OWNED
-                },
-                |enc|::ChiParamSpec {
-                    name_str: str_count,
-                    type_id: |enc|::TY_U64_WRAP,
-                    borrow_mode: |enc|::BORROW_OWNED
-                }
-            ];
-            _ = |enc|::add_machine(
-                builder,
-                name_str,
-                false,
-                @params[..],
-                |enc|::TY_U64,
-                @[req_pos_le_len][..],
-                |enc|::RANKING_TERM,
-                rank_remaining,
-                @[s_body][..]
-            );
-        },
-        false -> {
-            let params: [|enc|::ChiParamSpec; 2] = [
-                |enc|::ChiParamSpec {
-                    name_str: str_content,
-                    type_id: |enc|::TY_SHARED_BYTES,
-                    borrow_mode: |enc|::BORROW_SHARED
-                },
-                |enc|::ChiParamSpec {
-                    name_str: str_pos,
-                    type_id: |enc|::TY_U64,
-                    borrow_mode: |enc|::BORROW_OWNED
-                }
-            ];
-            _ = |enc|::add_machine(
-                builder,
-                name_str,
-                false,
-                @params[..],
-                |enc|::TY_U64,
-                @[req_pos_le_len][..],
-                |enc|::RANKING_TERM,
-                rank_remaining,
-                @[s_body][..]
-            );
-        }
-    };
-}
-
-// Emits compact 1x `dfa_fast_skip` for unanchored patterns: scans non-starter
-// bytes in a tight self-loop and executes a single copy of `mid_state`'s
-// transition tree on starter bytes (zero 4x transition-tree duplication).
-machine emit_dfa_fast_skip(
-    builder: @mutable |enc|::ChiModuleBuilder,
-    dfa: @|jtypes|::JitDfaTable,
-    layout: DfaMachineLayout,
-    exit_bits: @ExitClassBitmap,
-    is_count: bool8,
-    name_str: u32,
-    str_content: u32,
-    str_pos: u32,
-    str_count: u32,
-    str_b0: u32,
-    req_pos_le_len: u32,
-    rank_remaining: u32
-)
-    requires dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
-    requires dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
-    requires dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES
-    reaches none
-{
-    let has1_e: u32 = |enc|::expr_binary(builder, |enc|::BIN_LT, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
-    let let_b0: u32 = |enc|::stmt_let(builder, 0u32, str_b0, |enc|::TY_U8, emit_load_byte_at(builder, 0u64));
-    let b0_ref: u32 = |enc|::expr_local(builder, 0u32);
-    let hit_e: u32 = |enc|::emit_byte_class_predicate(builder, b0_ref, exit_bits.bits0, exit_bits.bits1, exit_bits.bits2, exit_bits.bits3);
-    let s_enter: u32 = emit_state_transitions_for_byte(builder, dfa, layout, dfa.mid_state, is_count, b0_ref, true);
-    let s_skip: u32 = match is_count {
-        true -> {
-            let args: [u32; 3] = [
-                |enc|::expr_param(builder, 0u32),
-                emit_pos_plus(builder, 1u64),
-                |enc|::expr_param(builder, 2u32)
-            ];
-            |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
-        },
-        false -> {
-            let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), emit_pos_plus(builder, 1u64)];
-            |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
-        }
-    };
-    let s_chk: u32 = |enc|::stmt_if_bool(builder, hit_e, @[s_enter][..], @[s_skip][..]);
-    let step_stmts: [u32; 2] = [let_b0, s_chk];
-
-    let s_eof: u32 = match is_count {
-        true -> |enc|::stmt_return(builder, |enc|::expr_cast(builder, |enc|::expr_param(builder, 2u32), |enc|::TY_U64)),
-        false -> |enc|::stmt_return(builder, |enc|::expr_slice_length_u64(builder, 0u32))
-    };
-    let s_body: u32 = |enc|::stmt_if_bool(builder, has1_e, @step_stmts[..], @[s_eof][..]);
-
-    match is_count {
-        true -> {
-            let params: [|enc|::ChiParamSpec; 3] = [
-                |enc|::ChiParamSpec {
-                    name_str: str_content,
-                    type_id: |enc|::TY_SHARED_BYTES,
-                    borrow_mode: |enc|::BORROW_SHARED
-                },
-                |enc|::ChiParamSpec {
-                    name_str: str_pos,
-                    type_id: |enc|::TY_U64,
-                    borrow_mode: |enc|::BORROW_OWNED
-                },
-                |enc|::ChiParamSpec {
-                    name_str: str_count,
-                    type_id: |enc|::TY_U64_WRAP,
-                    borrow_mode: |enc|::BORROW_OWNED
-                }
-            ];
-            _ = |enc|::add_machine(
-                builder,
-                name_str,
-                false,
-                @params[..],
-                |enc|::TY_U64,
-                @[req_pos_le_len][..],
-                |enc|::RANKING_TERM,
-                rank_remaining,
-                @[s_body][..]
-            );
-        },
-        false -> {
-            let params: [|enc|::ChiParamSpec; 2] = [
-                |enc|::ChiParamSpec {
-                    name_str: str_content,
-                    type_id: |enc|::TY_SHARED_BYTES,
-                    borrow_mode: |enc|::BORROW_SHARED
-                },
-                |enc|::ChiParamSpec {
-                    name_str: str_pos,
-                    type_id: |enc|::TY_U64,
-                    borrow_mode: |enc|::BORROW_OWNED
-                }
-            ];
-            _ = |enc|::add_machine(
-                builder,
-                name_str,
-                false,
-                @params[..],
-                |enc|::TY_U64,
-                @[req_pos_le_len][..],
-                |enc|::RANKING_TERM,
-                rank_remaining,
-                @[s_body][..]
-            );
-        }
-    };
-}
-
 // Emits the coalesced transition decision tree for a single DFA state `state_id`
-// consuming `byte_expr` at `pos` (advancing to `pos + 1`, or `pos + 2` on CRLF).
-// `from_fast_skip` selects the param index of `count` (param 2 in fast_skip vs param 3 in dfa_loop).
+// consuming `byte_expr` at `pos` (advancing to `pos + 1`).
 machine emit_state_transitions_for_byte(
     builder: @mutable |enc|::ChiModuleBuilder,
     dfa: @|jtypes|::JitDfaTable,
     layout: DfaMachineLayout,
     state_id: u64,
     is_count: bool8,
-    byte_expr: u32,
-    from_fast_skip: bool8
+    byte_expr: u32
 ) -> u32
     requires state_id < dfa.state_count && dfa.mid_state < dfa.state_count && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES
     requires dfa.class_count >= 1u64 && dfa.class_count <= |jtypes|::JIT_MAX_BYTE_CLASSES
     requires dfa.cr_class < |jtypes|::JIT_MAX_BYTE_CLASSES
     reaches none
 {
-    let count_param_idx: u32 = match from_fast_skip {
-        true -> 2u32,
-        false -> 3u32
-    };
+    let count_param_idx: u32 = 3u32;
 
     // Collect distinct non-newline destinations and pick the most frequent as the fallback arm.
     mutable dests: [u8; 16];
@@ -1377,21 +1069,7 @@ machine emit_state_transitions_for_byte(
         0u64,
         s_fallback
     );
-
-    // In `dfa_step_loop` (`from_fast_skip == false`), `\n` (0x0A) is hoisted once
-    // before `match state`, eliminating N duplicate newline branches. In `fast_skip`,
-    // keep the single newline guard when needed. `\r` is an ordinary non-`\n` byte.
-    let nl_dest: u8 = dfa.transitions[state_id * 16u64];
-    let nl_needs_branch: bool8 = from_fast_skip && (nl_dest == |jtypes|::JIT_DFA_ACCEPT || nl_dest != fallback_dest || safe_dest_count > 1u64);
-    let final_stmt: u32 = match nl_needs_branch {
-        false -> s_non_nl,
-        true -> {
-            let is_nl: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, byte_expr, |enc|::expr_u8(builder, 0x0Au8));
-            let s_nl: u32 = emit_dest_transition(builder, dfa, layout, nl_dest, is_count, count_param_idx, true);
-            |enc|::stmt_if_bool(builder, is_nl, @[s_nl][..], @[s_non_nl][..])
-        }
-    };
-    final_stmt
+    s_non_nl
 
     machine insert_dest(
         dests: @mutable [u8; 16],
@@ -1662,8 +1340,13 @@ machine emit_state_transitions_for_byte(
                         match on_newline {
                             true -> emit_start_next_line_stmt(builder, dfa, layout, true, 1u64, inc_count),
                             false -> {
-                                let args: [u32; 3] = [|enc|::expr_param(builder, 0u32), next_pos, inc_count];
-                                |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
+                                let args: [u32; 4] = [
+                                    |enc|::expr_param(builder, 0u32),
+                                    next_pos,
+                                    |enc|::expr_u64(builder, dfa.state_count),
+                                    inc_count
+                                ];
+                                |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
                             }
                         }
                     },
@@ -1686,35 +1369,24 @@ machine emit_state_transitions_for_byte(
                         }
                 },
             dest_u64 == dfa.mid_state && dfa.is_line_anchored ->
-                // Dead-until-newline state for '^'-anchored patterns!
+                // Dead-until-newline sentinel state (`dfa.state_count`) for '^'-anchored patterns.
                 match is_count {
                     true -> {
+                        let args: [u32; 4] = [
+                            |enc|::expr_param(builder, 0u32),
+                            next_pos,
+                            |enc|::expr_u64(builder, dfa.state_count),
+                            |enc|::expr_param(builder, count_param_idx)
+                        ];
+                        |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                    },
+                    false -> {
                         let args: [u32; 3] = [
                             |enc|::expr_param(builder, 0u32),
                             next_pos,
-                            |enc|::expr_param(builder, count_param_idx)
+                            |enc|::expr_u64(builder, dfa.state_count)
                         ];
-                        |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
-                    },
-                    false -> {
-                        let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), next_pos];
-                        |enc|::stmt_transition(builder, layout.skip_nl_id, @args[..])
-                    }
-                },
-            dest_u64 == dfa.mid_state && layout.need_fast_skip ->
-                // Unanchored reset state: jump straight back to fast_skip!
-                match is_count {
-                    true -> {
-                        let args: [u32; 3] = [
-                            |enc|::expr_param(builder, 0u32),
-                            next_pos,
-                            |enc|::expr_param(builder, count_param_idx)
-                        ];
-                        |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
-                    },
-                    false -> {
-                        let args: [u32; 2] = [|enc|::expr_param(builder, 0u32), next_pos];
-                        |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
+                        |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
                     }
                 },
             _ ->
@@ -1742,8 +1414,9 @@ machine emit_state_transitions_for_byte(
     }
 }
 
-// Emits the single active `dfa_step_loop` machine (omitting unreachable `mid_state`
-// arm when `is_line_anchored` or `need_fast_skip` handles it directly).
+// Emits the single self-recursive `dfa_step_loop` machine (omitting unreachable
+// `mid_state` arm when `is_line_anchored` redirects it to the skip-to-newline
+// sentinel state `dfa.state_count`).
 machine emit_dfa_step_loop(
     builder: @mutable |enc|::ChiModuleBuilder,
     dfa: @|jtypes|::JitDfaTable,
@@ -1766,7 +1439,7 @@ machine emit_dfa_step_loop(
     let has1_e: u32 = |enc|::expr_binary(builder, |enc|::BIN_LT, |enc|::expr_param(builder, 1u32), |enc|::expr_slice_length_u64(builder, 0u32));
     let let_b: u32 = |enc|::stmt_let(builder, 0u32, str_byte, |enc|::TY_U8, emit_load_byte_at(builder, 0u64));
 
-    let skip_mid: bool8 = dfa.state_count > 1u64 && (dfa.is_line_anchored || layout.need_fast_skip);
+    let skip_mid: bool8 = dfa.state_count > 1u64 && dfa.is_line_anchored;
     mutable arms: [|enc|::ChiMatchArmSpec; 49];
     let emitted_arms: u64 = fill_state_arms(builder, dfa, layout, is_count, skip_mid, 0u64, 0u64, @mutable arms);
     let s_wildcard_ret: u32 = match is_count {
@@ -1786,9 +1459,36 @@ machine emit_dfa_step_loop(
     };
 
     let s_dispatch: u32 = |enc|::stmt_match_arms(builder, |enc|::expr_param(builder, 2u32), @arms[0u64..arm_count]);
+    let s_non_nl_step: u32 = match layout.need_skip_nl {
+        false -> s_dispatch,
+        true -> {
+            let is_skip_state: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, |enc|::expr_param(builder, 2u32), |enc|::expr_u64(builder, dfa.state_count));
+            let next_pos: u32 = emit_pos_plus(builder, 1u64);
+            let s_skip_advance: u32 = match is_count {
+                true -> {
+                    let args: [u32; 4] = [
+                        |enc|::expr_param(builder, 0u32),
+                        next_pos,
+                        |enc|::expr_u64(builder, dfa.state_count),
+                        |enc|::expr_param(builder, 3u32)
+                    ];
+                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                },
+                false -> {
+                    let args: [u32; 3] = [
+                        |enc|::expr_param(builder, 0u32),
+                        next_pos,
+                        |enc|::expr_u64(builder, dfa.state_count)
+                    ];
+                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                }
+            };
+            |enc|::stmt_if_bool(builder, is_skip_state, @[s_skip_advance][..], @[s_dispatch][..])
+        }
+    };
     let is_nl_expr: u32 = |enc|::expr_binary(builder, |enc|::BIN_EQ, |enc|::expr_local(builder, 0u32), |enc|::expr_u8(builder, 0x0Au8));
     let s_on_nl: u32 = emit_nl_stmt(builder, dfa, layout, is_count);
-    let s_in_bounds: u32 = |enc|::stmt_if_bool(builder, is_nl_expr, @[s_on_nl][..], @[s_dispatch][..]);
+    let s_in_bounds: u32 = |enc|::stmt_if_bool(builder, is_nl_expr, @[s_on_nl][..], @[s_non_nl_step][..]);
     let in_bounds_stmts: [u32; 2] = [let_b, s_in_bounds];
 
     let s_eof: u32 = emit_eof_stmt(builder, dfa, is_count);
@@ -1905,7 +1605,7 @@ machine emit_dfa_step_loop(
         let next_out: u64 = match skip_mid && state_id == dfa.mid_state {
             true -> out_index,
             false -> {
-                let arm_stmt: u32 = emit_state_transitions_for_byte(builder, dfa, layout, state_id, is_count, |enc|::expr_local(builder, 0u32), false);
+                let arm_stmt: u32 = emit_state_transitions_for_byte(builder, dfa, layout, state_id, is_count, |enc|::expr_local(builder, 0u32));
                 arms[out_index] = |enc|::ChiMatchArmSpec {
                     pattern_tag: |enc|::PAT_INT_LITERAL,
                     bool_value: false,
@@ -2085,8 +1785,6 @@ public machine emit_dfa_chi_module(
                     let str_state: u32 = |enc|::add_string(builder, "state");
                     let str_count: u32 = |enc|::add_string(builder, "count");
                     let str_b0: u32 = |enc|::add_string(builder, "b0");
-                    let str_skip: u32 = |enc|::add_string(builder, "dfa_skip_to_nl");
-                    let str_fast: u32 = |enc|::add_string(builder, "dfa_fast_skip");
                     let str_loop: u32 = |enc|::add_string(builder, "dfa_step_loop");
                     let str_entry: u32 = |enc|::add_string(builder, "jit_scan_entry");
 
@@ -2097,49 +1795,10 @@ public machine emit_dfa_chi_module(
                     let rank_remaining: u32 = |enc|::term_binary(builder, |enc|::TERM_OP_SUB, t_len, t_pos);
 
                     let need_skip_nl: bool8 = is_count_only || dfa.is_line_anchored;
-                    let need_fast_skip: bool8 = !dfa.is_line_anchored && dfa.bol_state == dfa.mid_state;
-                    let skip_count: u32 = match need_skip_nl {
-                        true -> 1u32,
-                        false -> 0u32
-                    };
-                    let fast_count: u32 = match need_fast_skip {
-                        true -> 1u32,
-                        false -> 0u32
-                    };
                     let layout: DfaMachineLayout = DfaMachineLayout {
                         need_skip_nl: need_skip_nl,
-                        need_fast_skip: need_fast_skip,
-                        skip_nl_id: 0u32,
-                        fast_skip_id: skip_count,
-                        dfa_loop_id: skip_count +% fast_count,
-                        entry_id: skip_count +% fast_count +% 1u32
-                    };
-
-                    match layout.need_skip_nl {
-                        true ->
-                            emit_dfa_skip_to_nl(builder, dfa, layout, is_count_only, str_skip, str_content, str_pos, str_count, req_pos_le_len, rank_remaining),
-                        false -> {}
-                    };
-
-                    match layout.need_fast_skip {
-                        true -> {
-                            let exit_bits: ExitClassBitmap = compute_mid_exit_bitmap(dfa);
-                            emit_dfa_fast_skip(
-                                builder,
-                                dfa,
-                                layout,
-                                @exit_bits,
-                                is_count_only,
-                                str_fast,
-                                str_content,
-                                str_pos,
-                                str_count,
-                                str_b0,
-                                req_pos_le_len,
-                                rank_remaining
-                            );
-                        },
-                        false -> {}
+                        dfa_loop_id: 0u32,
+                        entry_id: 1u32
                     };
 
                     emit_dfa_step_loop(
@@ -2177,44 +1836,23 @@ public machine emit_dfa_chi_module(
                         |enc|::expr_slice_length_u64(builder, 0u32)
                     );
                     let s_go: u32 = match is_count_only {
-                        true ->
-                            match layout.need_fast_skip {
-                                true -> {
-                                    let args: [u32; 3] = [
-                                        |enc|::expr_param(builder, 0u32),
-                                        |enc|::expr_param(builder, 1u32),
-                                        |enc|::expr_u64_wrap(builder, 0u64)
-                                    ];
-                                    |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
-                                },
-                                false -> {
-                                    let args: [u32; 4] = [
-                                        |enc|::expr_param(builder, 0u32),
-                                        |enc|::expr_param(builder, 1u32),
-                                        |enc|::expr_u64(builder, dfa.bol_state),
-                                        |enc|::expr_u64_wrap(builder, 0u64)
-                                    ];
-                                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
-                                }
-                            },
-                        false ->
-                            match layout.need_fast_skip {
-                                true -> {
-                                    let args: [u32; 2] = [
-                                        |enc|::expr_param(builder, 0u32),
-                                        |enc|::expr_param(builder, 1u32)
-                                    ];
-                                    |enc|::stmt_transition(builder, layout.fast_skip_id, @args[..])
-                                },
-                                false -> {
-                                    let args: [u32; 3] = [
-                                        |enc|::expr_param(builder, 0u32),
-                                        |enc|::expr_param(builder, 1u32),
-                                        |enc|::expr_u64(builder, dfa.bol_state)
-                                    ];
-                                    |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
-                                }
-                            }
+                        true -> {
+                            let args: [u32; 4] = [
+                                |enc|::expr_param(builder, 0u32),
+                                |enc|::expr_param(builder, 1u32),
+                                |enc|::expr_u64(builder, dfa.bol_state),
+                                |enc|::expr_u64_wrap(builder, 0u64)
+                            ];
+                            |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                        },
+                        false -> {
+                            let args: [u32; 3] = [
+                                |enc|::expr_param(builder, 0u32),
+                                |enc|::expr_param(builder, 1u32),
+                                |enc|::expr_u64(builder, dfa.bol_state)
+                            ];
+                            |enc|::stmt_transition(builder, layout.dfa_loop_id, @args[..])
+                        }
                     };
                     let s_oob: u32 = match is_count_only {
                         true -> |enc|::stmt_return(builder, |enc|::expr_u64(builder, 0u64)),
