@@ -7,6 +7,8 @@ use source/application/records.omg;
 use source/foundation/types.omg;
 use source/subsystems/execution/scan_dispatcher.omg;
 use source/subsystems/matching/encoding.omg;
+use source/subsystems/matching/jit/runtime.omg as jit_runtime;
+use source/subsystems/matching/jit/types.omg as jtypes;
 use source/subsystems/matching/kernels/motif_filter.omg as motif;
 use source/subsystems/matching/kernels/types.omg as ktypes;
 use source/subsystems/matching/literal.omg;
@@ -25,6 +27,7 @@ use {omega}/language/core/hardware/x86_64.omg as x86;
 use {omega}/language/core/numeric/integer.omg;
 use {strings}/encodings/domains.omg as strings_domains;
 use {strings}/encodings/stream.omg as strings_stream;
+use {system}/executable_installation/executable_installation.omg as exec;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use source/subsystems/execution/parallel_file/types.omg as pftypes;
@@ -3544,12 +3547,13 @@ public machine search_mapped_file(
     config: @|types|::SearchConfig,
     pattern: @[u8],
     matcher: @mutable |matcher|::CompiledMatcher,
+    jit_dispatch: |jtypes|::JitDispatch,
     writer: @mutable |output|::OutputWriter,
     output_buffer: @mutable [u8],
     run_state: @mutable RunState
 ) -> bool8
     terminates?
-    reaches |proc_auth|::StandardOutput
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
 {
     let sample_len: u64 = |matcher|::min_u64(content.length, 65536u64);
     let detected_utf16_bom: bool8 = (config.input_encoding in |types|::InputEncoding::Auto) && sample_len > 0u64 && |encoding|::has_transcodable_bom(@content[0u64..sample_len]);
@@ -3577,21 +3581,63 @@ public machine search_mapped_file(
                         true -> {},
                         false -> {
                             let delimiter_vec: |simd|::Lanes<u8, 32> = |u8x32|::splat(delimiter);
-                            _ = search_chunk_avx2(
-                                content,
-                                path,
-                                config,
-                                pattern,
-                                matcher,
-                                needle,
-                                delimiter,
-                                @delimiter_vec,
-                                writer,
-                                output_buffer,
-                                @mutable state,
-                                true,
-                                1u64
-                            );
+                            let jit_active: bool8 = !config.null_delimited && (jit_dispatch in |jtypes|::JitDispatch::Active);
+                            let jit_needs_ascii: bool8 = match jit_dispatch {
+                                |jtypes|::JitDispatch::Inactive -> false,
+                                |jtypes|::JitDispatch::Active { kind as _, entry as _, is_count_only as _, requires_ascii } -> requires_ascii
+                            };
+                            match jit_active {
+                                false -> {
+                                    _ = search_chunk_avx2(
+                                        content,
+                                        path,
+                                        config,
+                                        pattern,
+                                        matcher,
+                                        needle,
+                                        delimiter,
+                                        @delimiter_vec,
+                                        writer,
+                                        output_buffer,
+                                        @mutable state,
+                                        true,
+                                        1u64
+                                    );
+                                },
+                                true ->
+                                    match !jit_needs_ascii || |unicode|::is_pure_ascii_avx2(content) {
+                                        true -> {
+                                            _ = search_mapped_jit_avx2(
+                                                content,
+                                                path,
+                                                config,
+                                                jit_dispatch,
+                                                @delimiter_vec,
+                                                1u64,
+                                                writer,
+                                                output_buffer,
+                                                @mutable state
+                                            );
+                                        },
+                                        false ->
+                                            search_mapped_jit_mixed_utf8_avx2(
+                                                content,
+                                                path,
+                                                config,
+                                                pattern,
+                                                matcher,
+                                                needle,
+                                                delimiter,
+                                                @delimiter_vec,
+                                                jit_dispatch,
+                                                0u64,
+                                                1u64,
+                                                writer,
+                                                output_buffer,
+                                                @mutable state
+                                            )
+                                    }
+                            };
                         }
                     };
                 },
@@ -3621,6 +3667,393 @@ public machine search_mapped_file(
         }
     };
     detected_utf16_bom
+}
+
+// AVX2 Non-ASCII line-splitting scan for mixed UTF-8 files when the JIT kernel
+// requires ASCII: jumps at ~25 GB/s directly to each non-ASCII line, executing
+// every pure-ASCII prefix run in JIT and only the individual non-ASCII line in AOT.
+machine search_mapped_jit_mixed_utf8_avx2(
+    content: @[u8],
+    path: @[u8],
+    config: @|types|::SearchConfig,
+    pattern: @[u8],
+    matcher: @mutable |matcher|::CompiledMatcher,
+    needle: @[u8],
+    delimiter: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>,
+    jit_dispatch: |jtypes|::JitDispatch,
+    cursor: u64,
+    line_num: u64,
+    writer: @mutable |output|::OutputWriter,
+    output_buffer: @mutable [u8],
+    state: @mutable FileContextState
+)
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    requires cursor <= content.length
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+{
+    let non_ascii_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_non_ascii_searcher();
+    let dummy_needle: [u8; 1] = [0x80u8];
+    step_mixed_utf8(
+        content,
+        path,
+        config,
+        pattern,
+        matcher,
+        needle,
+        delimiter,
+        delimiter_vec,
+        @non_ascii_searcher,
+        @dummy_needle[..],
+        jit_dispatch,
+        cursor,
+        line_num,
+        writer,
+        output_buffer,
+        state
+    );
+
+    machine step_mixed_utf8(
+        content: @[u8],
+        path: @[u8],
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        matcher: @mutable |matcher|::CompiledMatcher,
+        needle: @[u8],
+        delimiter: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        non_ascii_searcher: @|ktypes|::LiteralSearcher,
+        dummy_needle: @[u8],
+        jit_dispatch: |jtypes|::JitDispatch,
+        cursor: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        state: @mutable FileContextState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires cursor <= content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+    {
+        let stop_early: bool8 = (config.has_max_matches && state.lines_matched >= config.max_matches) || (state.matched_any && (config.quiet || (config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+        transition stop_early || cursor >= content.length {
+            true -> {},
+            false ->
+                scan_to_next_non_ascii(
+                    content,
+                    path,
+                    config,
+                    pattern,
+                    matcher,
+                    needle,
+                    delimiter,
+                    delimiter_vec,
+                    non_ascii_searcher,
+                    dummy_needle,
+                    jit_dispatch,
+                    cursor,
+                    line_num,
+                    writer,
+                    output_buffer,
+                    state
+                )
+        }
+    }
+
+    machine scan_to_next_non_ascii(
+        content: @[u8],
+        path: @[u8],
+        config: @|types|::SearchConfig,
+        pattern: @[u8],
+        matcher: @mutable |matcher|::CompiledMatcher,
+        needle: @[u8],
+        delimiter: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        non_ascii_searcher: @|ktypes|::LiteralSearcher,
+        dummy_needle: @[u8],
+        jit_dispatch: |jtypes|::JitDispatch,
+        cursor: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        state: @mutable FileContextState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires cursor < content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+    {
+        let found_na: |types|::FindOffsetResult = |literal|::find_literal_precomputed_ref(content, dummy_needle, cursor, non_ascii_searcher);
+        mutable next_cursor: u64 = content.length;
+        mutable next_line: u64 = line_num;
+        match found_na {
+            |types|::FindOffsetResult::NotFound -> {
+                _ = search_mapped_jit_avx2(@content[cursor..content.length], path, config, jit_dispatch, delimiter_vec, line_num, writer, output_buffer, state);
+            },
+            |types|::FindOffsetResult::Found { offset } -> {
+                match offset >= cursor && offset < content.length {
+                    false -> {
+                        _ = search_mapped_jit_avx2(
+                            @content[cursor..content.length],
+                            path,
+                            config,
+                            jit_dispatch,
+                            delimiter_vec,
+                            line_num,
+                            writer,
+                            output_buffer,
+                            state
+                        );
+                    },
+                    true -> {
+                        let bound: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, offset, 0u64, 10u8, delimiter_vec);
+                        let line_start: u64 = match bound.start >= cursor && bound.start <= content.length {
+                            true -> bound.start,
+                            false -> cursor
+                        };
+                        let line_end_incl: u64 = match bound.end < content.length {
+                            true -> bound.end + 1u64,
+                            false -> content.length
+                        };
+                        let safe_end: u64 = match line_end_incl > line_start && line_end_incl <= content.length {
+                            true -> line_end_incl,
+                            false -> content.length
+                        };
+                        let after_prefix_line: u64 = match line_start > cursor {
+                            true ->
+                                search_mapped_jit_avx2(
+                                    @content[cursor..line_start],
+                                    path,
+                                    config,
+                                    jit_dispatch,
+                                    delimiter_vec,
+                                    line_num,
+                                    writer,
+                                    output_buffer,
+                                    state
+                                ),
+                            false -> line_num
+                        };
+                        let after_line: u64 = match safe_end > line_start {
+                            true ->
+                                search_chunk_avx2(
+                                    @content[line_start..safe_end],
+                                    path,
+                                    config,
+                                    pattern,
+                                    matcher,
+                                    needle,
+                                    delimiter,
+                                    delimiter_vec,
+                                    writer,
+                                    output_buffer,
+                                    state,
+                                    safe_end == content.length,
+                                    after_prefix_line
+                                ),
+                            false -> after_prefix_line
+                        };
+                        next_cursor = safe_end;
+                        next_line = after_line;
+                    }
+                };
+            }
+        };
+        let nc: u64 = next_cursor;
+        let nl: u64 = next_line;
+        transition nc <= content.length {
+            true ->
+                step_mixed_utf8(
+                    content,
+                    path,
+                    config,
+                    pattern,
+                    matcher,
+                    needle,
+                    delimiter,
+                    delimiter_vec,
+                    non_ascii_searcher,
+                    dummy_needle,
+                    jit_dispatch,
+                    nc,
+                    nl,
+                    writer,
+                    output_buffer,
+                    state
+                ),
+            false -> {}
+        }
+    }
+}
+
+machine search_mapped_jit_avx2(
+    content: @[u8],
+    path: @[u8],
+    config: @|types|::SearchConfig,
+    jit_dispatch: |jtypes|::JitDispatch,
+    delimiter_vec: @|simd|::Lanes<u8, 32>,
+    initial_line_num: u64,
+    writer: @mutable |output|::OutputWriter,
+    output_buffer: @mutable [u8],
+    state: @mutable FileContextState
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+{
+    let next_line_num: u64 = match jit_dispatch {
+        |jtypes|::JitDispatch::Inactive -> initial_line_num,
+        |jtypes|::JitDispatch::Active { kind as _, entry, is_count_only, requires_ascii as _ } ->
+            match {
+                is_count_only -> {
+                    let matched_lines: u64 = |jit_runtime|::invoke_jit_scan(@entry, content, 0u64);
+                    match matched_lines > 0u64 {
+                        true -> {
+                            state.matched_any = true;
+                            state.lines_matched = state.lines_matched +| matched_lines;
+                        },
+                        false -> {}
+                    };
+                    initial_line_num
+                },
+                config.quiet || (config.output_mode in |types|::OutputMode::ListMatchingFiles) -> {
+                    let hit_pos: u64 = |jit_runtime|::invoke_jit_scan(@entry, content, 0u64);
+                    match hit_pos < content.length {
+                        true -> {
+                            state.matched_any = true;
+                        },
+                        false -> {}
+                    };
+                    initial_line_num
+                },
+                _ -> {
+                    let direct_lines: bool8 = !writer.use_color && !writer.show_filename && !writer.show_line_number && !config.null_delimited
+                        && !config.has_max_matches && !config.quiet && (config.output_mode in |types|::OutputMode::Lines);
+                    scan_mapped_jit_lines(
+                        content,
+                        path,
+                        config,
+                        @entry,
+                        delimiter_vec,
+                        direct_lines,
+                        writer.show_line_number,
+                        0u64,
+                        0u64,
+                        initial_line_num,
+                        writer,
+                        output_buffer,
+                        state
+                    );
+                    match writer.show_line_number {
+                        true -> initial_line_num +| |literal|::count_byte_avx2_vec(content, 10u8, delimiter_vec, 0u64, content.length),
+                        false -> initial_line_num
+                    }
+                }
+            }
+    };
+    next_line_num
+
+    machine scan_mapped_jit_lines(
+        content: @[u8],
+        path: @[u8],
+        config: @|types|::SearchConfig,
+        find_entry: @|exec|::InstalledEntry in |exec|::InstalledEntry::Verified,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        direct_lines: bool8,
+        need_line_numbers: bool8,
+        cursor: u64,
+        counted_up_to: u64,
+        current_line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        output_buffer: @mutable [u8],
+        state: @mutable FileContextState
+    )
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires cursor <= content.length && counted_up_to <= content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+    {
+        let stop_early: bool8 = (config.has_max_matches && state.lines_matched >= config.max_matches) || (state.matched_any && (config.quiet || (config.output_mode in |types|::OutputMode::ListMatchingFiles)));
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = cursor;
+        mutable next_counted: u64 = counted_up_to;
+        mutable next_line: u64 = current_line_num;
+        match stop_early || cursor >= content.length {
+            true -> {},
+            false -> {
+                let hit_pos: u64 = |jit_runtime|::invoke_jit_scan(find_entry, content, cursor);
+                match hit_pos >= content.length {
+                    true -> {},
+                    false -> {
+                        let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, hit_pos, 0u64, 10u8, delimiter_vec);
+                        let line_start: u64 = span.start;
+                        let line_end: u64 = span.end;
+                        let line_num: u64 = match need_line_numbers && line_start > counted_up_to {
+                            true -> current_line_num +| |literal|::count_byte_avx2_vec(content, 10u8, delimiter_vec, counted_up_to, line_start),
+                            false -> current_line_num
+                        };
+                        state.matched_any = true;
+                        state.lines_matched = state.lines_matched +| 1u64;
+                        match direct_lines {
+                            true -> {
+                                match line_start <= line_end && line_end <= content.length {
+                                    true -> {
+                                        _ = |output|::append_bytes(writer, output_buffer, @content[line_start..line_end]);
+                                        _ = |output|::append_byte(writer, output_buffer, 10u8);
+                                    },
+                                    false -> {}
+                                };
+                            },
+                            false -> {
+                                match !config.quiet && (config.output_mode in |types|::OutputMode::Lines) && line_start <= line_end && line_end <= content.length {
+                                    true -> {
+                                        let no_highlight: |types|::MatchSpan = |types|::MatchSpan { start: 0u64, end: 0u64 };
+                                        _ = |output|::format_match_line(writer, output_buffer, path, line_num, @content[line_start..line_end], no_highlight);
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                        let advanced: u64 = match line_end < content.length {
+                            true -> line_end + 1u64,
+                            false -> content.length
+                        };
+                        let done_now: bool8 = config.has_max_matches && state.lines_matched >= config.max_matches;
+                        match !done_now && advanced > cursor && advanced < content.length {
+                            true -> {
+                                next_cursor = advanced;
+                                next_counted = line_start;
+                                next_line = line_num;
+                                should_continue = true;
+                            },
+                            false -> {}
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue && next_cursor <= content.length && next_counted <= content.length {
+            true ->
+                scan_mapped_jit_lines(
+                    content,
+                    path,
+                    config,
+                    find_entry,
+                    delimiter_vec,
+                    direct_lines,
+                    need_line_numbers,
+                    next_cursor,
+                    next_counted,
+                    next_line,
+                    writer,
+                    output_buffer,
+                    state
+                ),
+            false -> {}
+        }
+    }
 }
 
 public machine stream_file(

@@ -6,7 +6,10 @@ use source/foundation/types.omg;
 use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
 use source/subsystems/execution/parallel_file/types.omg as pftypes;
 use source/subsystems/execution/scan_dispatcher.omg;
+use source/subsystems/matching/jit/runtime.omg as jit_runtime;
+use source/subsystems/matching/jit/types.omg as jtypes;
 use source/subsystems/matching/kernels/motif_filter.omg as motif;
+use source/subsystems/matching/kernels/types.omg as ktypes;
 use source/subsystems/matching/literal.omg;
 use source/subsystems/matching/regex.omg;
 use source/subsystems/matching/regex/types.omg as rtypes;
@@ -18,6 +21,8 @@ use {hardware}/simd/u8x32.omg;
 use {omega}/language/core/authority/process_authority.omg as proc_auth;
 use {omega}/language/core/hardware/x86_64.omg as x86;
 use {omega}/language/core/numeric/integer.omg;
+use {system}/executable_installation/executable_installation.omg as exec;
+use {system}/virtual_memory/virtual_memory.omg as vm;
 
 ChunkNumberedSink satisfies |scan_dispatcher|::NumberedLineSink {
     machine emit_numbered_line(
@@ -72,6 +77,7 @@ public machine search_chunk(
     scratch: @mutable [|rtypes|::RegexScratch],
     motif_plan: @|motif|::MotifFilterPlan,
     motif_candidates: @mutable [|motif|::CandidateSpan],
+    jit_dispatch: |jtypes|::JitDispatch,
     writer: @mutable |output|::OutputWriter,
     out_buf: @mutable [u8],
     state: @mutable |pftypes|::ChunkFileState,
@@ -79,7 +85,7 @@ public machine search_chunk(
 ) -> u64
     requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
     terminates?
-    reaches |proc_auth|::StandardOutput
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
 {
     // A direct regex uses the empty needle, which finds the cursor itself.
     // scan_hits_chunk_avx2 verifies the entire line and advances past its
@@ -349,113 +355,144 @@ public machine search_chunk(
             }
         },
         _ -> {
-            let is_regex_prefiltered: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_PREFILTERED;
-            let has_scratch: bool8 = scratch.length > 0u64;
-            match has_scratch {
-                false -> base_line_num,
-                true -> {
-                    let quick_ok: bool8 = is_regex_prefiltered && |literal|::allows_quick_prefix_check(shared.literal_searcher.scan_kind) && |regex|::can_quick_check_prefix_hit(
-                        @scratch[0u64],
-                        delim
-                    );
-                    let prefix_step: u64 = |regex|::anchored_prefix_step(@scratch[0u64]);
-                    match {
-                        is_regex_prefiltered && !shared.config.quiet && (shared.config.output_mode in |types|::OutputMode::CountLines) -> {
-                            let counted: |scan_dispatcher|::CountScanResult = |scan_dispatcher|::dispatch_count_regex_lines(
+            let need_span_top: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
+            let jit_active: bool8 = match !need_span_top && !shared.config.null_delimited {
+                false -> false,
+                true -> jit_dispatch in |jtypes|::JitDispatch::Active
+            };
+            let jit_needs_ascii: bool8 = match jit_dispatch {
+                |jtypes|::JitDispatch::Inactive -> false,
+                |jtypes|::JitDispatch::Active { kind as _, entry as _, is_count_only as _, requires_ascii } -> requires_ascii
+            };
+            match jit_active {
+                true ->
+                    match !jit_needs_ascii {
+                        true -> scan_jit_chunk(shared, content, delimiter_vec, jit_dispatch, base_line_num, writer, out_buf, state),
+                        false ->
+                            scan_jit_mixed_utf8_chunk(
+                                shared,
                                 content,
                                 needle,
                                 delim,
                                 delimiter_vec,
-                                @shared.literal_searcher,
-                                @shared.program,
                                 dfa_ok,
-                                @mutable scratch[0u64],
-                                false,
-                                false,
-                                0u64,
-                                state.lines_matched
-                            );
-                            match counted.matched_any {
-                                true -> {
-                                    state.matched_any = true;
-                                    state.lines_matched = counted.count;
-                                },
-                                false -> {}
-                            };
-                            base_line_num
-                        },
-                        is_regex_prefiltered && shared.plain_lines && (needle.length > 0u64 || |literal|::is_special_prefilter(shared.literal_searcher.scan_kind)) -> {
-                            mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
-                                matched_any: state.matched_any,
-                                streaming: state.streaming,
-                                deferred: state.deferred,
-                                resume_offset: state.resume_offset,
-                                chunk_start: state.chunk_start
-                            };
-                            |scan_dispatcher|::dispatch_scan_plain_regex::<|scan_dispatcher|::ChunkOutputSink>(
-                                content,
-                                needle,
-                                @shared.literal_searcher,
-                                @shared.program,
-                                dfa_ok,
-                                @mutable scratch[0u64],
-                                delim,
-                                delimiter_vec,
-                                quick_ok,
-                                prefix_step,
+                                scratch,
+                                motif_plan,
+                                motif_candidates,
+                                jit_dispatch,
+                                base_line_num,
                                 writer,
                                 out_buf,
-                                @mutable sink_state
-                            );
-                            state.matched_any = sink_state.matched_any;
-                            state.deferred = sink_state.deferred;
-                            state.resume_offset = sink_state.resume_offset;
-                            base_line_num
-                        },
-                        _ -> {
-                            let need_span: bool8 = shared.use_color || (shared.config.output_mode in |types|::OutputMode::OnlyMatches) || (shared.config.output_mode in |types|::OutputMode::CountMatches);
-                            let is_regex_direct: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT;
-                            let chunk_is_ascii: bool8 = match is_regex_direct && dfa_ok && !need_span && motif_plan.ready && shared.program.uses_unicode {
-                                true -> |unicode|::is_pure_ascii_avx2(content),
-                                false -> false
-                            };
-                            let use_motif_filter: bool8 = is_regex_direct && dfa_ok && !need_span && motif_plan.ready && (!shared.program.uses_unicode
-                                || chunk_is_ascii);
-                            match use_motif_filter {
-                                true ->
-                                    scan_motif_batches_chunk(
-                                        shared,
-                                        content,
-                                        motif_plan,
-                                        motif_candidates,
-                                        @mutable scratch[0u64],
-                                        dfa_ok,
-                                        chunk_is_ascii,
-                                        0u64,
-                                        base_line_num,
-                                        writer,
-                                        out_buf,
-                                        state
-                                    ),
-                                false ->
-                                    scan_hits_chunk_avx2(
-                                        shared,
+                                state
+                            )
+                    },
+                false -> {
+                    let is_regex_prefiltered: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_PREFILTERED;
+                    let has_scratch: bool8 = scratch.length > 0u64;
+                    match has_scratch {
+                        false -> base_line_num,
+                        true -> {
+                            let quick_ok: bool8 = is_regex_prefiltered && |literal|::allows_quick_prefix_check(shared.literal_searcher.scan_kind)
+                                && |regex|::can_quick_check_prefix_hit(@scratch[0u64], delim);
+                            let prefix_step: u64 = |regex|::anchored_prefix_step(@scratch[0u64]);
+                            match {
+                                is_regex_prefiltered && !shared.config.quiet && (shared.config.output_mode in |types|::OutputMode::CountLines) -> {
+                                    let counted: |scan_dispatcher|::CountScanResult = |scan_dispatcher|::dispatch_count_regex_lines(
                                         content,
                                         needle,
                                         delim,
                                         delimiter_vec,
+                                        @shared.literal_searcher,
+                                        @shared.program,
                                         dfa_ok,
-                                        scratch,
+                                        @mutable scratch[0u64],
+                                        false,
+                                        false,
+                                        0u64,
+                                        state.lines_matched
+                                    );
+                                    match counted.matched_any {
+                                        true -> {
+                                            state.matched_any = true;
+                                            state.lines_matched = counted.count;
+                                        },
+                                        false -> {}
+                                    };
+                                    base_line_num
+                                },
+                                is_regex_prefiltered && shared.plain_lines && (needle.length > 0u64 || |literal|::is_special_prefilter(shared.literal_searcher.scan_kind)) -> {
+                                    mutable sink_state: |scan_dispatcher|::PlainScanSinkState = |scan_dispatcher|::PlainScanSinkState {
+                                        matched_any: state.matched_any,
+                                        streaming: state.streaming,
+                                        deferred: state.deferred,
+                                        resume_offset: state.resume_offset,
+                                        chunk_start: state.chunk_start
+                                    };
+                                    |scan_dispatcher|::dispatch_scan_plain_regex::<|scan_dispatcher|::ChunkOutputSink>(
+                                        content,
+                                        needle,
+                                        @shared.literal_searcher,
+                                        @shared.program,
+                                        dfa_ok,
+                                        @mutable scratch[0u64],
+                                        delim,
+                                        delimiter_vec,
                                         quick_ok,
                                         prefix_step,
-                                        need_span,
-                                        0u64,
-                                        0u64,
-                                        base_line_num,
                                         writer,
                                         out_buf,
-                                        state
-                                    )
+                                        @mutable sink_state
+                                    );
+                                    state.matched_any = sink_state.matched_any;
+                                    state.deferred = sink_state.deferred;
+                                    state.resume_offset = sink_state.resume_offset;
+                                    base_line_num
+                                },
+                                _ -> {
+                                    let is_regex_direct: bool8 = shared.matcher_kind == |pdtypes|::MATCHER_REGEX_DIRECT;
+                                    let chunk_is_ascii: bool8 = match is_regex_direct && dfa_ok && !need_span_top && motif_plan.ready && shared.program.uses_unicode {
+                                        true -> |unicode|::is_pure_ascii_avx2(content),
+                                        false -> false
+                                    };
+                                    let use_motif_filter: bool8 = is_regex_direct && dfa_ok && !need_span_top && motif_plan.ready && (!shared.program.uses_unicode
+                                        || chunk_is_ascii);
+                                    match use_motif_filter {
+                                        true ->
+                                            scan_motif_batches_chunk(
+                                                shared,
+                                                content,
+                                                motif_plan,
+                                                motif_candidates,
+                                                @mutable scratch[0u64],
+                                                dfa_ok,
+                                                chunk_is_ascii,
+                                                0u64,
+                                                base_line_num,
+                                                writer,
+                                                out_buf,
+                                                state
+                                            ),
+                                        false ->
+                                            scan_hits_chunk_avx2(
+                                                shared,
+                                                content,
+                                                needle,
+                                                delim,
+                                                delimiter_vec,
+                                                dfa_ok,
+                                                scratch,
+                                                quick_ok,
+                                                prefix_step,
+                                                need_span_top,
+                                                0u64,
+                                                0u64,
+                                                base_line_num,
+                                                writer,
+                                                out_buf,
+                                                state
+                                            )
+                                    }
+                                }
                             }
                         }
                     }
@@ -464,6 +501,360 @@ public machine search_chunk(
         }
     };
     updated_line_num
+}
+
+// AVX2 Non-ASCII line-splitting scan for parallel workers when `requires_ascii`
+// is set: jumps directly to each non-ASCII line, running pure-ASCII prefix runs
+// in JIT and only the individual non-ASCII line in AOT `search_chunk`.
+machine scan_jit_mixed_utf8_chunk(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    needle: @[u8],
+    delim: u8,
+    delimiter_vec: @|simd|::Lanes<u8, 32>,
+    dfa_ok: bool8,
+    scratch: @mutable [|rtypes|::RegexScratch],
+    motif_plan: @|motif|::MotifFilterPlan,
+    motif_candidates: @mutable [|motif|::CandidateSpan],
+    jit_dispatch: |jtypes|::JitDispatch,
+    base_line_num: u64,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+{
+    let non_ascii_searcher: |ktypes|::LiteralSearcher = |literal|::prepare_non_ascii_searcher();
+    let dummy_needle: [u8; 1] = [0x80u8];
+    step_chunk_utf8(
+        shared,
+        content,
+        needle,
+        delim,
+        delimiter_vec,
+        dfa_ok,
+        scratch,
+        @non_ascii_searcher,
+        @dummy_needle[..],
+        jit_dispatch,
+        0u64,
+        base_line_num,
+        writer,
+        out_buf,
+        state
+    )
+
+    machine step_chunk_utf8(
+        shared: @|pftypes|::ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        dfa_ok: bool8,
+        scratch: @mutable [|rtypes|::RegexScratch],
+        non_ascii_searcher: @|ktypes|::LiteralSearcher,
+        dummy_needle: @[u8],
+        jit_dispatch: |jtypes|::JitDispatch,
+        cursor: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pftypes|::ChunkFileState
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires cursor <= content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+    {
+        let stop_early: bool8 = state.matched_any && (shared.config.quiet || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles));
+        transition stop_early || cursor >= content.length {
+            true -> line_num,
+            false ->
+                scan_next_non_ascii(
+                    shared,
+                    content,
+                    needle,
+                    delim,
+                    delimiter_vec,
+                    dfa_ok,
+                    scratch,
+                    non_ascii_searcher,
+                    dummy_needle,
+                    jit_dispatch,
+                    cursor,
+                    line_num,
+                    writer,
+                    out_buf,
+                    state
+                )
+        }
+    }
+
+    machine scan_next_non_ascii(
+        shared: @|pftypes|::ChunkShared,
+        content: @[u8],
+        needle: @[u8],
+        delim: u8,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        dfa_ok: bool8,
+        scratch: @mutable [|rtypes|::RegexScratch],
+        non_ascii_searcher: @|ktypes|::LiteralSearcher,
+        dummy_needle: @[u8],
+        jit_dispatch: |jtypes|::JitDispatch,
+        cursor: u64,
+        line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pftypes|::ChunkFileState
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires cursor < content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+    {
+        let found_na: |types|::FindOffsetResult = |literal|::find_literal_precomputed_ref(content, dummy_needle, cursor, non_ascii_searcher);
+        mutable next_cursor: u64 = content.length;
+        mutable next_line: u64 = line_num;
+        match found_na {
+            |types|::FindOffsetResult::NotFound -> {
+                next_line = scan_jit_chunk(shared, @content[cursor..content.length], delimiter_vec, jit_dispatch, line_num, writer, out_buf, state);
+            },
+            |types|::FindOffsetResult::Found { offset } -> {
+                match offset >= cursor && offset < content.length {
+                    false -> {
+                        next_line = scan_jit_chunk(shared, @content[cursor..content.length], delimiter_vec, jit_dispatch, line_num, writer, out_buf, state);
+                    },
+                    true -> {
+                        let bound: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, offset, 0u64, 10u8, delimiter_vec);
+                        let line_start: u64 = match bound.start >= cursor && bound.start <= content.length {
+                            true -> bound.start,
+                            false -> cursor
+                        };
+                        let line_end_incl: u64 = match bound.end < content.length {
+                            true -> bound.end + 1u64,
+                            false -> content.length
+                        };
+                        let safe_end: u64 = match line_end_incl > line_start && line_end_incl <= content.length {
+                            true -> line_end_incl,
+                            false -> content.length
+                        };
+                        let after_prefix_line: u64 = match line_start > cursor {
+                            true -> scan_jit_chunk(shared, @content[cursor..line_start], delimiter_vec, jit_dispatch, line_num, writer, out_buf, state),
+                            false -> line_num
+                        };
+                        let after_line: u64 = match safe_end > line_start && scratch.length > 0u64 {
+                            true ->
+                                scan_hits_chunk_avx2(
+                                    shared,
+                                    @content[line_start..safe_end],
+                                    needle,
+                                    delim,
+                                    delimiter_vec,
+                                    dfa_ok,
+                                    scratch,
+                                    false,
+                                    0u64,
+                                    false,
+                                    0u64,
+                                    0u64,
+                                    after_prefix_line,
+                                    writer,
+                                    out_buf,
+                                    state
+                                ),
+                            false -> after_prefix_line
+                        };
+                        next_cursor = safe_end;
+                        next_line = after_line;
+                    }
+                };
+            }
+        };
+        let nc: u64 = next_cursor;
+        let nl: u64 = next_line;
+        transition nc <= content.length {
+            true ->
+                step_chunk_utf8(
+                    shared,
+                    content,
+                    needle,
+                    delim,
+                    delimiter_vec,
+                    dfa_ok,
+                    scratch,
+                    non_ascii_searcher,
+                    dummy_needle,
+                    jit_dispatch,
+                    nc,
+                    nl,
+                    writer,
+                    out_buf,
+                    state
+                ),
+            false -> nl
+        }
+    }
+}
+
+machine scan_jit_chunk(
+    shared: @|pftypes|::ChunkShared,
+    content: @[u8],
+    delimiter_vec: @|simd|::Lanes<u8, 32>,
+    jit_dispatch: |jtypes|::JitDispatch,
+    base_line_num: u64,
+    writer: @mutable |output|::OutputWriter,
+    out_buf: @mutable [u8],
+    state: @mutable |pftypes|::ChunkFileState
+) -> u64
+    requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+    terminates?
+    reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+{
+    let next_line_num: u64 = match jit_dispatch {
+        |jtypes|::JitDispatch::Inactive -> base_line_num,
+        |jtypes|::JitDispatch::Active { kind as _, entry, is_count_only, requires_ascii as _ } ->
+            match {
+                is_count_only -> {
+                    let matched_lines: u64 = |jit_runtime|::invoke_jit_scan(@entry, content, 0u64);
+                    match matched_lines > 0u64 {
+                        true -> {
+                            state.matched_any = true;
+                            state.lines_matched = state.lines_matched +| matched_lines;
+                        },
+                        false -> {}
+                    };
+                    base_line_num
+                },
+                shared.config.quiet || (shared.config.output_mode in |types|::OutputMode::ListMatchingFiles) -> {
+                    let hit_pos: u64 = |jit_runtime|::invoke_jit_scan(@entry, content, 0u64);
+                    match hit_pos < content.length {
+                        true -> {
+                            state.matched_any = true;
+                            shared.stop_early.store(1u64, Publish);
+                        },
+                        false -> {}
+                    };
+                    base_line_num
+                },
+                _ -> scan_jit_lines_chunk(shared, content, @entry, delimiter_vec, 0u64, 0u64, base_line_num, writer, out_buf, state)
+            }
+    };
+    next_line_num
+
+    machine scan_jit_lines_chunk(
+        shared: @|pftypes|::ChunkShared,
+        content: @[u8],
+        find_entry: @|exec|::InstalledEntry in |exec|::InstalledEntry::Verified,
+        delimiter_vec: @|simd|::Lanes<u8, 32>,
+        cursor: u64,
+        counted_up_to: u64,
+        current_line_num: u64,
+        writer: @mutable |output|::OutputWriter,
+        out_buf: @mutable [u8],
+        state: @mutable |pftypes|::ChunkFileState
+    ) -> u64
+        requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
+        requires cursor <= content.length && counted_up_to <= content.length
+        terminates?
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
+    {
+        let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
+        mutable should_continue: bool8 = false;
+        mutable next_cursor: u64 = cursor;
+        mutable next_counted: u64 = counted_up_to;
+        mutable next_line: u64 = current_line_num;
+        mutable result_line: u64 = current_line_num;
+        match stop || state.deferred || cursor >= content.length {
+            true -> {
+                match shared.show_line_number && !state.deferred && counted_up_to < content.length {
+                    true -> {
+                        result_line = current_line_num +| |literal|::count_byte_avx2_vec(content, 10u8, delimiter_vec, counted_up_to, content.length);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {
+                let hit_pos: u64 = |jit_runtime|::invoke_jit_scan(find_entry, content, cursor);
+                match hit_pos >= content.length {
+                    true -> {
+                        match shared.show_line_number && counted_up_to < content.length {
+                            true -> {
+                                result_line = current_line_num +| |literal|::count_byte_avx2_vec(content, 10u8, delimiter_vec, counted_up_to, content.length);
+                            },
+                            false -> {}
+                        };
+                    },
+                    false -> {
+                        let span: |types|::MatchSpan = |literal|::find_line_bounds_from_avx2_vec(content, cursor, hit_pos, 0u64, 10u8, delimiter_vec);
+                        let line_start: u64 = span.start;
+                        let line_end: u64 = span.end;
+                        let line_num: u64 = match shared.show_line_number && line_start > counted_up_to {
+                            true -> current_line_num +| |literal|::count_byte_avx2_vec(content, 10u8, delimiter_vec, counted_up_to, line_start),
+                            false -> current_line_num
+                        };
+                        state.matched_any = true;
+                        state.lines_matched = state.lines_matched +| 1u64;
+                        match shared.plain_lines {
+                            true -> {
+                                match |pftypes|::buffer_plain_line(content, line_start, line_end, writer, out_buf) {
+                                    true -> {},
+                                    false -> {
+                                        match state.streaming || out_buf.length -| writer.buffer_pos > line_end -| line_start {
+                                            true -> |pftypes|::append_plain_line_slow(content, line_start, line_end, writer, out_buf),
+                                            false -> {
+                                                state.deferred = true;
+                                            }
+                                        };
+                                    }
+                                };
+                            },
+                            false -> {
+                                match line_start <= line_end && line_end <= content.length {
+                                    true -> {
+                                        let no_highlight: |types|::MatchSpan = |types|::MatchSpan { start: 0u64, end: 0u64 };
+                                        emit_record(shared, @content[line_start..line_end], line_num, no_highlight, writer, out_buf, state, false);
+                                    },
+                                    false -> {}
+                                };
+                            }
+                        };
+                        match state.deferred {
+                            true -> {
+                                state.resume_offset = state.chunk_start +| line_start;
+                                result_line = line_num;
+                            },
+                            false -> {
+                                let advanced: u64 = match line_end < content.length {
+                                    true -> line_end + 1u64,
+                                    false -> content.length
+                                };
+                                next_cursor = advanced;
+                                next_counted = line_start;
+                                next_line = line_num;
+                                match advanced > cursor && advanced < content.length {
+                                    true -> {
+                                        should_continue = true;
+                                    },
+                                    false -> {
+                                        result_line = match shared.show_line_number && line_start < content.length {
+                                            true -> line_num +| |literal|::count_byte_avx2_vec(content, 10u8, delimiter_vec, line_start, content.length),
+                                            false -> line_num
+                                        };
+                                    }
+                                };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        transition should_continue && next_cursor <= content.length && next_counted <= content.length {
+            true -> scan_jit_lines_chunk(shared, content, find_entry, delimiter_vec, next_cursor, next_counted, next_line, writer, out_buf, state),
+            false -> result_line
+        }
+    }
 }
 
 machine scan_motif_batches_chunk(

@@ -9,7 +9,6 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/filesystem/mapping.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
-use {system}/worker_pool/worker_pool_state.omg as workers;
 
 public machine is_dot_or_dotdot(
     entry_name: @[u8]
@@ -147,7 +146,7 @@ public machine choose_read_mode(
     }
 }
 
-// Reuse the pool's half-open range and remainder distribution exactly.
+// Compute the half-open work slice for one worker with remainder distributed across early workers.
 public machine partition_work(
     total_files: u64,
     worker_index: u64,
@@ -155,8 +154,34 @@ public machine partition_work(
 ) -> |types|::MatchSpan
     reaches none
 {
-    let span: |workers|::WorkerRange = |workers|::partition_for_worker(total_files, worker_count, worker_index);
-    |types|::MatchSpan { start: span.start, end: span.end }
+    transition worker_count == 0u64 || worker_index >= worker_count {
+        true -> |types|::MatchSpan { start: total_files, end: total_files },
+        false -> partition_work_active(total_files, worker_index, worker_count)
+    }
+}
+
+machine partition_work_active(
+    total_files: u64,
+    worker_index: u64,
+    worker_count: u64
+) -> |types|::MatchSpan
+    requires worker_count > 0u64
+    requires worker_index < worker_count
+    reaches none
+{
+    let base_share: u64 = total_files / worker_count;
+    let remainder: u64 = total_files % worker_count;
+    let extra_before: u64 = match worker_index < remainder {
+        true -> worker_index,
+        false -> remainder
+    };
+    let own_extra: u64 = match worker_index < remainder {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let start_offset: u64 = (worker_index *| base_share) +| extra_before;
+    let end_offset: u64 = (start_offset +| base_share) +| own_extra;
+    |types|::MatchSpan { start: start_offset, end: end_offset }
 }
 
 // A successful class match returns the pattern cursor just past ']'.

@@ -1,0 +1,98 @@
+// Deterministic pure-Omega unit tests for the Chi JIT wire encoder,
+// Shift-Or Chi emitter, and eager-DFA Chi builder/emitter (`reaches none`).
+
+use source/subsystems/matching/jit/chi_encoder.omg as enc;
+use source/subsystems/matching/jit/dfa_jit.omg;
+use source/subsystems/matching/jit/shift_or_jit.omg;
+use source/subsystems/matching/jit/types.omg as jtypes;
+use source/subsystems/matching/regex.omg;
+use source/subsystems/matching/regex/types.omg as rtypes;
+
+machine assert_true(
+    condition: bool8
+)
+    crashes? Trap
+    reaches none
+{
+    transition condition {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    }
+}
+
+machine verify_chi_header(
+    wire: @[u8],
+    length: u64
+)
+    crashes? Trap
+    reaches none
+{
+    assert_true(length >= 16u64 && length <= wire.length);
+    match wire.length >= 16u64 {
+        true -> {
+            // "CHI\0" magic
+            assert_true(wire[0u64] == 0x43u8 && wire[1u64] == 0x48u8 && wire[2u64] == 0x49u8 && wire[3u64] == 0x00u8);
+            // Version 1 little-endian
+            assert_true(wire[4u64] == 0x01u8 && wire[5u64] == 0x00u8 && wire[6u64] == 0x00u8 && wire[7u64] == 0x00u8);
+            // Flags 0 little-endian
+            assert_true(wire[8u64] == 0x00u8 && wire[9u64] == 0x00u8 && wire[10u64] == 0x00u8 && wire[11u64] == 0x00u8);
+        },
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+public machine test_jit()
+    terminates?
+    crashes? Trap
+    reaches none
+{
+    mutable builder: |enc|::ChiModuleBuilder;
+    mutable dfa: |jtypes|::JitDfaTable;
+    mutable chi_out: [u8; 32768];
+    mutable program: |rtypes|::RegexProgram;
+    mutable scratch: |rtypes|::RegexScratch;
+
+    // 1. Shift-Or Chi emitter on `\w{5}\s+\w{5}` (count mode + find mode).
+    let comp_w5: |rtypes|::CompileResult = |regex|::compile_regex_with_unicode("\\w{5}\\s+\\w{5}", false, false, false, false, @mutable program);
+    assert_true(comp_w5 in |rtypes|::CompileResult::Ok);
+    let dfa_ok_w5: bool8 = |regex|::prepare_dfa(@program, @mutable scratch);
+    assert_true(dfa_ok_w5 && scratch.dfa.bits.accept != 0u64);
+    let w5_count_len: u64 = |shift_or_jit|::emit_shift_or_chi_module(@program, @scratch.dfa.bits, true, @mutable builder, @mutable chi_out[..]);
+    verify_chi_header(@chi_out[..], w5_count_len);
+    assert_true(builder.machines_count == 3u32);
+    assert_true(!builder.overflowed);
+    let w5_find_len: u64 = |shift_or_jit|::emit_shift_or_chi_module(@program, @scratch.dfa.bits, false, @mutable builder, @mutable chi_out[..]);
+    verify_chi_header(@chi_out[..], w5_find_len);
+    assert_true(builder.machines_count == 2u32);
+    assert_true(!builder.overflowed);
+
+    // 2. Compiled-DFA Chi emitter on alternation `(foo|bar).*(baz|qux)`.
+    let comp_alt: |rtypes|::CompileResult = |regex|::compile_regex_with_unicode("(foo|bar).*(baz|qux)", false, false, false, false, @mutable program);
+    assert_true(comp_alt in |rtypes|::CompileResult::Ok);
+    let alt_len: u64 = |dfa_jit|::emit_dfa_chi_module(@program, true, false, @mutable dfa, @mutable builder, @mutable chi_out[..]);
+    verify_chi_header(@chi_out[..], alt_len);
+    assert_true(dfa.state_count >= 4u64 && dfa.state_count <= |jtypes|::JIT_MAX_DFA_STATES);
+    assert_true(!dfa.is_line_anchored);
+    assert_true(builder.machines_count == 4u32);
+    assert_true(!builder.overflowed);
+
+    // 3. Compiled-DFA Chi emitter on line-anchored pattern `^[A-Z]+[0-9]{2}$`.
+    let comp_anc: |rtypes|::CompileResult = |regex|::compile_regex_with_unicode("^[A-Z]+[0-9]{2}$", false, false, false, false, @mutable program);
+    assert_true(comp_anc in |rtypes|::CompileResult::Ok);
+    let anc_len: u64 = |dfa_jit|::emit_dfa_chi_module(@program, false, true, @mutable dfa, @mutable builder, @mutable chi_out[..]);
+    verify_chi_header(@chi_out[..], anc_len);
+    assert_true(dfa.is_line_anchored);
+    assert_true(dfa.has_eol_anchor);
+    assert_true(builder.machines_count == 3u32);
+    assert_true(!builder.overflowed);
+
+    // 4. Fail-closed refusal on empty-matching pattern `a*`.
+    let comp_empty: |rtypes|::CompileResult = |regex|::compile_regex_with_unicode("a*", false, false, false, false, @mutable program);
+    assert_true(comp_empty in |rtypes|::CompileResult::Ok);
+    let empty_len: u64 = |dfa_jit|::emit_dfa_chi_module(@program, true, false, @mutable dfa, @mutable builder, @mutable chi_out[..]);
+    assert_true(empty_len == 0u64);
+}

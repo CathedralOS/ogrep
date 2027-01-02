@@ -1,0 +1,1212 @@
+// Pure-Omega, zero-allocation `CHI\0` Version 1 wire encoder and compact
+// register-only byte-class predicate emitter (`reaches none`).
+//
+// Wire format matches `source-rust/subsystems/compiler/chi/wire/encoding.md`:
+// - 12-byte header: `"CHI\0"`, version `1u32`, flags `0u32`
+// - 10 flat little-endian tables in canonical order (strictly postorder IDs)
+// - Every builder helper appends wire bytes directly to its table buffer and
+//   returns the exact 1-based table handle, guaranteeing postorder by construction.
+
+use {omega}/language/core/collections/slice.omg as slices;
+
+// ChiScalarType tags
+public const SCALAR_BOOL8: u8 = 0x01u8;
+public const SCALAR_U8: u8 = 0x02u8;
+public const SCALAR_U64: u8 = 0x05u8;
+
+// ChiSecrecy / ChiOverflowPolicy / ChiBorrowMode tags
+public const SECRECY_PUBLIC: u8 = 0x00u8;
+public const POLICY_EXACT: u8 = 0x00u8;
+public const POLICY_WRAPPING: u8 = 0x01u8;
+public const BORROW_OWNED: u8 = 0x00u8;
+public const BORROW_SHARED: u8 = 0x01u8;
+
+// ChiTerm tags & binary ops
+const TERM_INT_CONST: u8 = 0x01u8;
+const TERM_PARAM: u8 = 0x02u8;
+const TERM_SLICE_LENGTH: u8 = 0x04u8;
+const TERM_BINARY: u8 = 0x06u8;
+public const TERM_OP_ADD: u8 = 0x01u8;
+public const TERM_OP_SUB: u8 = 0x02u8;
+
+// ChiProp tags & compare ops
+const PROP_COMPARE: u8 = 0x02u8;
+public const CMP_EQ: u8 = 0x01u8;
+public const CMP_LE: u8 = 0x04u8;
+
+// ChiExpr tags
+const EXPR_CONST_BOOL: u8 = 0x01u8;
+const EXPR_CONST_INT: u8 = 0x02u8;
+const EXPR_PARAM: u8 = 0x04u8;
+const EXPR_LOCAL: u8 = 0x05u8;
+const EXPR_BINARY: u8 = 0x06u8;
+const EXPR_UNARY: u8 = 0x07u8;
+const EXPR_CAST: u8 = 0x08u8;
+const EXPR_SELECT: u8 = 0x0Bu8;
+const EXPR_SLICE_LENGTH: u8 = 0x0Cu8;
+const EXPR_INDEX_LOAD: u8 = 0x0Du8;
+
+// ChiBinaryOp tags
+public const BIN_ADD: u8 = 0x01u8;
+public const BIN_SUB: u8 = 0x02u8;
+public const BIN_MUL: u8 = 0x03u8;
+public const BIN_BIT_AND: u8 = 0x06u8;
+public const BIN_BIT_OR: u8 = 0x07u8;
+public const BIN_BIT_XOR: u8 = 0x08u8;
+public const BIN_SHL: u8 = 0x09u8;
+public const BIN_SHR: u8 = 0x0Au8;
+public const BIN_EQ: u8 = 0x0Bu8;
+public const BIN_NE: u8 = 0x0Cu8;
+public const BIN_LT: u8 = 0x0Du8;
+public const BIN_LE: u8 = 0x0Eu8;
+public const BIN_GT: u8 = 0x0Fu8;
+public const BIN_GE: u8 = 0x10u8;
+public const BIN_LOG_AND: u8 = 0x11u8;
+public const BIN_LOG_OR: u8 = 0x12u8;
+
+// ChiUnaryOp tags
+public const UNARY_NOT: u8 = 0x02u8;
+
+// ChiStmt tags
+const STMT_LET: u8 = 0x01u8;
+const STMT_LOCAL_MATCH: u8 = 0x06u8;
+const STMT_RETURN: u8 = 0x07u8;
+const STMT_TRANSITION: u8 = 0x08u8;
+
+// ChiPattern / ChiCallTarget / ChiRanking / ChiOrigin tags
+public const PAT_WILDCARD: u8 = 0x01u8;
+public const PAT_BOOL_LITERAL: u8 = 0x02u8;
+public const PAT_INT_LITERAL: u8 = 0x03u8;
+const TARGET_LOCAL_MACHINE: u8 = 0x01u8;
+public const RANKING_NONE: u8 = 0x00u8;
+public const RANKING_TERM: u8 = 0x01u8;
+const ORIGIN_NONE: u8 = 0x00u8;
+
+// Table buffer capacities (total ~84 KiB, allocated via PageBuffer).
+const STRINGS_CAP: u64 = 0x0800u64; // 2 KiB
+const TYPES_CAP: u64 = 0x0100u64; // 256 B
+const TERMS_CAP: u64 = 0x0400u64; // 1 KiB
+const PROPS_CAP: u64 = 0x0200u64; // 512 B
+const EXPRS_CAP: u64 = 0x8000u64; // 32 KiB
+const STMTS_CAP: u64 = 0x8000u64; // 32 KiB
+const MACHINES_CAP: u64 = 0x2000u64; // 8 KiB
+
+// Canonical type IDs pre-interned by `init_builder`.
+public const TY_BOOL8: u32 = 1u32;
+public const TY_U8: u32 = 2u32;
+public const TY_U8_WRAP: u32 = 3u32;
+public const TY_U64: u32 = 4u32;
+public const TY_U64_WRAP: u32 = 5u32;
+public const TY_SHARED_BYTES: u32 = 6u32;
+
+public data ChiParamSpec [copy] {
+    name_str: u32;
+    type_id: u32;
+    borrow_mode: u8;
+}
+
+public data ChiMatchArmSpec [copy] {
+    pattern_tag: u8;
+    bool_value: bool8;
+    int_value: u64;
+    stmt_id: u32;
+}
+
+public data ChiModuleBuilder {
+    overflowed: bool8;
+    entry_machine: u32; // 0 = None, else 1-based machine index.
+
+    strings_count: u32;
+    strings_len: u64;
+    strings_buf: [u8; 2048];
+
+    types_count: u32;
+    types_len: u64;
+    types_buf: [u8; 256];
+
+    terms_count: u32;
+    terms_len: u64;
+    terms_buf: [u8; 1024];
+
+    props_count: u32;
+    props_len: u64;
+    props_buf: [u8; 512];
+
+    exprs_count: u32;
+    exprs_len: u64;
+    exprs_buf: [u8; 32768];
+
+    stmts_count: u32;
+    stmts_len: u64;
+    stmts_buf: [u8; 32768];
+
+    machines_count: u32;
+    machines_len: u64;
+    machines_buf: [u8; 8192];
+}
+
+// ---------------------------------------------------------------------------
+// Low-level little-endian append helpers
+// ---------------------------------------------------------------------------
+
+machine push_u8(
+    buf: @mutable [u8],
+    len: @mutable u64,
+    overflowed: @mutable bool8,
+    value: u8
+)
+    reaches none
+{
+    let pos: u64 = $len;
+    match pos < buf.length {
+        true -> {
+            buf[pos] = value;
+            $len = pos + 1u64;
+        },
+        false -> {
+            $overflowed = true;
+        }
+    };
+}
+
+machine push_u32(
+    buf: @mutable [u8],
+    len: @mutable u64,
+    overflowed: @mutable bool8,
+    value: u32
+)
+    reaches none
+{
+    let pos: u64 = $len;
+    match pos <= buf.length && 4u64 <= buf.length - pos {
+        true -> {
+            buf[pos] = (value & 0xFFu32) as u8;
+            buf[pos + 1u64] = ((value >> 8u32) & 0xFFu32) as u8;
+            buf[pos + 2u64] = ((value >> 16u32) & 0xFFu32) as u8;
+            buf[pos + 3u64] = ((value >> 24u32) & 0xFFu32) as u8;
+            $len = pos + 4u64;
+        },
+        false -> {
+            $overflowed = true;
+        }
+    };
+}
+
+machine push_len_u32(
+    buf: @mutable [u8],
+    len: @mutable u64,
+    overflowed: @mutable bool8,
+    count: u64
+)
+    reaches none
+{
+    match count <= 0xFFFF_FFFFu64 {
+        true -> push_u32(buf, len, overflowed, count as u32),
+        false -> {
+            $overflowed = true;
+        }
+    };
+}
+
+machine push_u64(
+    buf: @mutable [u8],
+    len: @mutable u64,
+    overflowed: @mutable bool8,
+    value: u64
+)
+    reaches none
+{
+    push_u32(buf, len, overflowed, (value & 0xFFFF_FFFFu64) as u32);
+    push_u32(buf, len, overflowed, ((value >> 32u64) & 0xFFFF_FFFFu64) as u32);
+}
+
+// Encodes an unsigned u64 value as a non-negative 16-byte little-endian i128.
+machine push_u64_as_i128(
+    buf: @mutable [u8],
+    len: @mutable u64,
+    overflowed: @mutable bool8,
+    value: u64
+)
+    reaches none
+{
+    push_u64(buf, len, overflowed, value);
+    push_u64(buf, len, overflowed, 0u64);
+}
+
+machine push_slice(
+    buf: @mutable [u8],
+    len: @mutable u64,
+    overflowed: @mutable bool8,
+    src: @[u8]
+)
+    reaches none
+{
+    let pos: u64 = $len;
+    match pos <= buf.length && src.length <= buf.length - pos {
+        true -> {
+            _ = |slices|::copy_bytes_range(src, buf, 0u64, pos, src.length);
+            $len = pos + src.length;
+        },
+        false -> {
+            $overflowed = true;
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Initialization and canonical type table setup
+// ---------------------------------------------------------------------------
+
+public machine init_builder(
+    builder: @mutable ChiModuleBuilder
+)
+    reaches none
+{
+    builder.overflowed = false;
+    builder.entry_machine = 0u32;
+    builder.strings_count = 0u32;
+    builder.strings_len = 0u64;
+    builder.types_count = 0u32;
+    builder.types_len = 0u64;
+    builder.terms_count = 0u32;
+    builder.terms_len = 0u64;
+    builder.props_count = 0u32;
+    builder.props_len = 0u64;
+    builder.exprs_count = 0u32;
+    builder.exprs_len = 0u64;
+    builder.stmts_count = 0u32;
+    builder.stmts_len = 0u64;
+    builder.machines_count = 0u32;
+    builder.machines_len = 0u64;
+
+    // Pre-intern the 6 canonical scalar/slice types in fixed 1..=6 slots.
+    _ = add_scalar_type(builder, SCALAR_BOOL8, SECRECY_PUBLIC, POLICY_EXACT); // TY_BOOL8 (1)
+    _ = add_scalar_type(builder, SCALAR_U8, SECRECY_PUBLIC, POLICY_EXACT); // TY_U8 (2)
+    _ = add_scalar_type(builder, SCALAR_U8, SECRECY_PUBLIC, POLICY_WRAPPING); // TY_U8_WRAP (3)
+    _ = add_scalar_type(builder, SCALAR_U64, SECRECY_PUBLIC, POLICY_EXACT); // TY_U64 (4)
+    _ = add_scalar_type(builder, SCALAR_U64, SECRECY_PUBLIC, POLICY_WRAPPING); // TY_U64_WRAP (5)
+    _ = add_shared_slice_type(builder, TY_U8); // TY_SHARED_BYTES (6)
+}
+
+machine add_scalar_type(
+    builder: @mutable ChiModuleBuilder,
+    scalar: u8,
+    secrecy: u8,
+    policy: u8
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.types_buf[..], @mutable builder.types_len, @mutable builder.overflowed, 0x02u8);
+    push_u8(@mutable builder.types_buf[..], @mutable builder.types_len, @mutable builder.overflowed, scalar);
+    push_u8(@mutable builder.types_buf[..], @mutable builder.types_len, @mutable builder.overflowed, secrecy);
+    push_u8(@mutable builder.types_buf[..], @mutable builder.types_len, @mutable builder.overflowed, policy);
+    builder.types_count = builder.types_count +% 1u32;
+    builder.types_count
+}
+
+machine add_shared_slice_type(
+    builder: @mutable ChiModuleBuilder,
+    element_type: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.types_buf[..], @mutable builder.types_len, @mutable builder.overflowed, 0x04u8);
+    push_u32(@mutable builder.types_buf[..], @mutable builder.types_len, @mutable builder.overflowed, element_type);
+    builder.types_count = builder.types_count +% 1u32;
+    builder.types_count
+}
+
+// ---------------------------------------------------------------------------
+// Table 1: string_pool
+// ---------------------------------------------------------------------------
+
+public machine add_string(
+    builder: @mutable ChiModuleBuilder,
+    text: @[u8]
+) -> u32
+    reaches none
+{
+    push_len_u32(@mutable builder.strings_buf[..], @mutable builder.strings_len, @mutable builder.overflowed, text.length);
+    push_slice(@mutable builder.strings_buf[..], @mutable builder.strings_len, @mutable builder.overflowed, text);
+    builder.strings_count = builder.strings_count +% 1u32;
+    builder.strings_count
+}
+
+// ---------------------------------------------------------------------------
+// Table 6: terms (postorder)
+// ---------------------------------------------------------------------------
+
+public machine term_int_const(
+    builder: @mutable ChiModuleBuilder,
+    value: u64
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, TERM_INT_CONST);
+    push_u64_as_i128(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, value);
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.terms_count = builder.terms_count +% 1u32;
+    builder.terms_count
+}
+
+public machine term_param(
+    builder: @mutable ChiModuleBuilder,
+    param_index: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, TERM_PARAM);
+    push_u32(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, param_index);
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.terms_count = builder.terms_count +% 1u32;
+    builder.terms_count
+}
+
+public machine term_slice_length(
+    builder: @mutable ChiModuleBuilder,
+    inner_term: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, TERM_SLICE_LENGTH);
+    push_u32(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, inner_term);
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.terms_count = builder.terms_count +% 1u32;
+    builder.terms_count
+}
+
+public machine term_binary(
+    builder: @mutable ChiModuleBuilder,
+    op: u8,
+    left_term: u32,
+    right_term: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, TERM_BINARY);
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, op);
+    push_u32(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, left_term);
+    push_u32(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, right_term);
+    push_u8(@mutable builder.terms_buf[..], @mutable builder.terms_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.terms_count = builder.terms_count +% 1u32;
+    builder.terms_count
+}
+
+// ---------------------------------------------------------------------------
+// Table 7: props (postorder)
+// ---------------------------------------------------------------------------
+
+public machine prop_compare(
+    builder: @mutable ChiModuleBuilder,
+    cmp_op: u8,
+    left_term: u32,
+    right_term: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.props_buf[..], @mutable builder.props_len, @mutable builder.overflowed, PROP_COMPARE);
+    push_u8(@mutable builder.props_buf[..], @mutable builder.props_len, @mutable builder.overflowed, cmp_op);
+    push_u32(@mutable builder.props_buf[..], @mutable builder.props_len, @mutable builder.overflowed, left_term);
+    push_u32(@mutable builder.props_buf[..], @mutable builder.props_len, @mutable builder.overflowed, right_term);
+    push_u8(@mutable builder.props_buf[..], @mutable builder.props_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.props_count = builder.props_count +% 1u32;
+    builder.props_count
+}
+
+// ---------------------------------------------------------------------------
+// Table 8: exprs (postorder)
+// ---------------------------------------------------------------------------
+
+public machine expr_const_bool(
+    builder: @mutable ChiModuleBuilder,
+    value: bool8
+) -> u32
+    reaches none
+{
+    let raw: u8 = match value {
+        true -> 1u8,
+        false -> 0u8
+    };
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_CONST_BOOL);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, raw);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+public machine expr_const_int(
+    builder: @mutable ChiModuleBuilder,
+    value: u64,
+    scalar: u8,
+    policy: u8
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_CONST_INT);
+    push_u64_as_i128(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, value);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, scalar);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, SECRECY_PUBLIC);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, policy);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+public machine expr_u8(
+    builder: @mutable ChiModuleBuilder,
+    value: u8
+) -> u32
+    reaches none
+{
+    expr_const_int(builder, value as u64, SCALAR_U8, POLICY_EXACT)
+}
+
+public machine expr_u8_wrap(
+    builder: @mutable ChiModuleBuilder,
+    value: u8
+) -> u32
+    reaches none
+{
+    expr_const_int(builder, value as u64, SCALAR_U8, POLICY_WRAPPING)
+}
+
+public machine expr_u64(
+    builder: @mutable ChiModuleBuilder,
+    value: u64
+) -> u32
+    reaches none
+{
+    expr_const_int(builder, value, SCALAR_U64, POLICY_EXACT)
+}
+
+public machine expr_u64_wrap(
+    builder: @mutable ChiModuleBuilder,
+    value: u64
+) -> u32
+    reaches none
+{
+    expr_const_int(builder, value, SCALAR_U64, POLICY_WRAPPING)
+}
+
+public machine expr_param(
+    builder: @mutable ChiModuleBuilder,
+    param_index: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_PARAM);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, param_index);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+public machine expr_local(
+    builder: @mutable ChiModuleBuilder,
+    local_index: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_LOCAL);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, local_index);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+public machine expr_binary(
+    builder: @mutable ChiModuleBuilder,
+    op: u8,
+    left_expr: u32,
+    right_expr: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_BINARY);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, op);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, left_expr);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, right_expr);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+public machine expr_unary(
+    builder: @mutable ChiModuleBuilder,
+    op: u8,
+    operand_expr: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_UNARY);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, op);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, operand_expr);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+public machine expr_cast(
+    builder: @mutable ChiModuleBuilder,
+    operand_expr: u32,
+    target_type: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_CAST);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, operand_expr);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, target_type);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+public machine expr_select(
+    builder: @mutable ChiModuleBuilder,
+    condition_expr: u32,
+    when_true_expr: u32,
+    when_false_expr: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_SELECT);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, condition_expr);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, when_true_expr);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, when_false_expr);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+public machine expr_slice_length_u64(
+    builder: @mutable ChiModuleBuilder,
+    slice_param_index: u32
+) -> u32
+    reaches none
+{
+    let slice_expr: u32 = expr_param(builder, slice_param_index);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_SLICE_LENGTH);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, slice_expr);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    let len_usize: u32 = builder.exprs_count;
+    expr_cast(builder, len_usize, TY_U64)
+}
+
+public machine expr_index_load(
+    builder: @mutable ChiModuleBuilder,
+    base_expr: u32,
+    index_expr: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, EXPR_INDEX_LOAD);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, base_expr);
+    push_u32(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, index_expr);
+    push_u8(@mutable builder.exprs_buf[..], @mutable builder.exprs_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.exprs_count = builder.exprs_count +% 1u32;
+    builder.exprs_count
+}
+
+// ---------------------------------------------------------------------------
+// Table 9: stmts (postorder)
+// ---------------------------------------------------------------------------
+
+public machine stmt_let(
+    builder: @mutable ChiModuleBuilder,
+    local_index: u32,
+    name_str: u32,
+    value_type: u32,
+    init_expr: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, STMT_LET);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, local_index);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, name_str);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, value_type);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, 0u8);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, init_expr);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.stmts_count = builder.stmts_count +% 1u32;
+    builder.stmts_count
+}
+
+public machine stmt_return(
+    builder: @mutable ChiModuleBuilder,
+    value_expr: u32
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, STMT_RETURN);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, value_expr);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.stmts_count = builder.stmts_count +% 1u32;
+    builder.stmts_count
+}
+
+public machine stmt_transition(
+    builder: @mutable ChiModuleBuilder,
+    target_machine_index: u32,
+    args: @[u32]
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, STMT_TRANSITION);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, TARGET_LOCAL_MACHINE);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, target_machine_index);
+    push_len_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, args.length);
+    push_u32_array(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, args, 0u64);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.stmts_count = builder.stmts_count +% 1u32;
+    builder.stmts_count
+}
+
+public machine stmt_if_bool(
+    builder: @mutable ChiModuleBuilder,
+    condition_expr: u32,
+    true_stmts: @[u32],
+    false_stmts: @[u32]
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, STMT_LOCAL_MATCH);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, condition_expr);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, 2u32);
+
+    // Arm 0: true -> true_stmts
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, PAT_BOOL_LITERAL);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, 1u8);
+    push_len_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, true_stmts.length);
+    push_u32_array(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, true_stmts, 0u64);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, 0u32);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, ORIGIN_NONE);
+
+    // Arm 1: false -> false_stmts
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, PAT_BOOL_LITERAL);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, 0u8);
+    push_len_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, false_stmts.length);
+    push_u32_array(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, false_stmts, 0u64);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, 0u32);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, ORIGIN_NONE);
+
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.stmts_count = builder.stmts_count +% 1u32;
+    builder.stmts_count
+}
+
+public machine stmt_match_arms(
+    builder: @mutable ChiModuleBuilder,
+    scrutinee_expr: u32,
+    arms: @[ChiMatchArmSpec]
+) -> u32
+    reaches none
+{
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, STMT_LOCAL_MATCH);
+    push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, scrutinee_expr);
+    push_len_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, arms.length);
+    push_arms(builder, arms, 0u64);
+    push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, ORIGIN_NONE);
+    builder.stmts_count = builder.stmts_count +% 1u32;
+    builder.stmts_count
+
+    machine push_arms(
+        builder: @mutable ChiModuleBuilder,
+        arms: @[ChiMatchArmSpec],
+        arm_index: u64
+    )
+        requires arm_index <= arms.length
+        terminates by arms.length - arm_index
+        reaches none
+    {
+        transition arm_index == arms.length {
+            true -> {},
+            false -> step_arm(builder, arms, arm_index)
+        }
+    }
+
+    machine step_arm(
+        builder: @mutable ChiModuleBuilder,
+        arms: @[ChiMatchArmSpec],
+        arm_index: u64
+    )
+        requires arm_index < arms.length
+        terminates by arms.length - arm_index
+        reaches none
+    {
+        let arm: ChiMatchArmSpec = arms[arm_index];
+        push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, arm.pattern_tag);
+        match {
+            arm.pattern_tag == PAT_BOOL_LITERAL -> {
+                let raw_bool: u8 = match arm.bool_value {
+                    true -> 1u8,
+                    false -> 0u8
+                };
+                push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, raw_bool);
+            },
+            arm.pattern_tag == PAT_INT_LITERAL -> {
+                push_u64_as_i128(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, arm.int_value);
+            },
+            _ -> {}
+        };
+        push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, 1u32);
+        push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, arm.stmt_id);
+        push_u32(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, 0u32);
+        push_u8(@mutable builder.stmts_buf[..], @mutable builder.stmts_len, @mutable builder.overflowed, ORIGIN_NONE);
+        push_arms(builder, arms, arm_index + 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table 10: machines
+// ---------------------------------------------------------------------------
+
+public machine add_machine(
+    builder: @mutable ChiModuleBuilder,
+    name_str: u32,
+    is_public: bool8,
+    params: @[ChiParamSpec],
+    return_type: u32,
+    requires_props: @[u32],
+    ranking_tag: u8,
+    ranking_term: u32,
+    body_stmts: @[u32]
+) -> u32
+    reaches none
+{
+    let machine_index: u32 = builder.machines_count;
+    push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, name_str);
+    let raw_public: u8 = match is_public {
+        true -> 1u8,
+        false -> 0u8
+    };
+    push_u8(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, raw_public);
+    // parent_machine = None (0)
+    push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, 0u32);
+    // parameters
+    push_len_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, params.length);
+    push_params(builder, params, 0u64);
+    // return_type
+    push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, return_type);
+    // requires
+    push_len_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, requires_props.length);
+    push_u32_array(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, requires_props, 0u64);
+    // ensures = 0, reaches = 0, crashes = 0
+    push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, 0u32);
+    push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, 0u32);
+    push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, 0u32);
+    // ranking
+    push_u8(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, ranking_tag);
+    match ranking_tag == RANKING_TERM {
+        true -> push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, ranking_term),
+        false -> {}
+    };
+    // body_stmts
+    push_len_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, body_stmts.length);
+    push_u32_array(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, body_stmts, 0u64);
+    // origin = None
+    push_u8(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, ORIGIN_NONE);
+
+    builder.machines_count = machine_index +% 1u32;
+    machine_index
+
+    machine push_params(
+        builder: @mutable ChiModuleBuilder,
+        params: @[ChiParamSpec],
+        param_index: u64
+    )
+        requires param_index <= params.length
+        terminates by params.length - param_index
+        reaches none
+    {
+        transition param_index == params.length {
+            true -> {},
+            false -> step_param(builder, params, param_index)
+        }
+    }
+
+    machine step_param(
+        builder: @mutable ChiModuleBuilder,
+        params: @[ChiParamSpec],
+        param_index: u64
+    )
+        requires param_index < params.length
+        terminates by params.length - param_index
+        reaches none
+    {
+        let spec: ChiParamSpec = params[param_index];
+        push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, spec.name_str);
+        push_u32(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, spec.type_id);
+        push_u8(@mutable builder.machines_buf[..], @mutable builder.machines_len, @mutable builder.overflowed, spec.borrow_mode);
+        push_params(builder, params, param_index + 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finalization into contiguous `CHI\0` v1 wire bytes
+// ---------------------------------------------------------------------------
+
+public machine finalize_chi_wire(
+    builder: @ChiModuleBuilder,
+    output: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let written: u64 = match builder.overflowed || builder.machines_count == 0u32 {
+        true -> 0u64,
+        false -> {
+            mutable out_len: u64 = 0u64;
+            mutable out_overflow: bool8 = false;
+
+            // 12-byte header: "CHI\0", version 1, flags 0
+            push_u8(output, @mutable out_len, @mutable out_overflow, 0x43u8);
+            push_u8(output, @mutable out_len, @mutable out_overflow, 0x48u8);
+            push_u8(output, @mutable out_len, @mutable out_overflow, 0x49u8);
+            push_u8(output, @mutable out_len, @mutable out_overflow, 0x00u8);
+            push_u32(output, @mutable out_len, @mutable out_overflow, 1u32);
+            push_u32(output, @mutable out_len, @mutable out_overflow, 0u32);
+
+            // Table 1: string_pool
+            push_u32(output, @mutable out_len, @mutable out_overflow, builder.strings_count);
+            push_slice(output, @mutable out_len, @mutable out_overflow, @builder.strings_buf[0u64..min_cap(builder.strings_len, STRINGS_CAP)]);
+
+            // Table 2: types
+            push_u32(output, @mutable out_len, @mutable out_overflow, builder.types_count);
+            push_slice(output, @mutable out_len, @mutable out_overflow, @builder.types_buf[0u64..min_cap(builder.types_len, TYPES_CAP)]);
+
+            // Tables 3, 4, 5: local_nominals, imported_nominals, imported_machines (all 0)
+            push_u32(output, @mutable out_len, @mutable out_overflow, 0u32);
+            push_u32(output, @mutable out_len, @mutable out_overflow, 0u32);
+            push_u32(output, @mutable out_len, @mutable out_overflow, 0u32);
+
+            // Table 6: terms
+            push_u32(output, @mutable out_len, @mutable out_overflow, builder.terms_count);
+            push_slice(output, @mutable out_len, @mutable out_overflow, @builder.terms_buf[0u64..min_cap(builder.terms_len, TERMS_CAP)]);
+
+            // Table 7: props
+            push_u32(output, @mutable out_len, @mutable out_overflow, builder.props_count);
+            push_slice(output, @mutable out_len, @mutable out_overflow, @builder.props_buf[0u64..min_cap(builder.props_len, PROPS_CAP)]);
+
+            // Table 8: exprs
+            push_u32(output, @mutable out_len, @mutable out_overflow, builder.exprs_count);
+            push_slice(output, @mutable out_len, @mutable out_overflow, @builder.exprs_buf[0u64..min_cap(builder.exprs_len, EXPRS_CAP)]);
+
+            // Table 9: stmts
+            push_u32(output, @mutable out_len, @mutable out_overflow, builder.stmts_count);
+            push_slice(output, @mutable out_len, @mutable out_overflow, @builder.stmts_buf[0u64..min_cap(builder.stmts_len, STMTS_CAP)]);
+
+            // Table 10: machines + entry_machine
+            push_u32(output, @mutable out_len, @mutable out_overflow, builder.machines_count);
+            push_u32(output, @mutable out_len, @mutable out_overflow, builder.entry_machine);
+            push_slice(output, @mutable out_len, @mutable out_overflow, @builder.machines_buf[0u64..min_cap(builder.machines_len, MACHINES_CAP)]);
+
+            match out_overflow {
+                true -> 0u64,
+                false -> out_len
+            }
+        }
+    };
+    written
+}
+
+// ---------------------------------------------------------------------------
+// Register-only byte-class predicate synthesizer (zero memory tables)
+// ---------------------------------------------------------------------------
+
+data ClassShape [copy] {
+    count: u64;
+    first_byte: u8;
+    last_byte: u8;
+    second_byte: u8;
+    is_contiguous: bool8;
+}
+
+machine analyze_class_shape(
+    bits0: u64,
+    bits1: u64,
+    bits2: u64,
+    bits3: u64
+) -> ClassShape
+    reaches none
+{
+    scan_bytes(bits0, bits1, bits2, bits3, 0u64, 0u64, 0u8, 0u8, 0u8, true, false)
+
+    machine bit_set(
+        bits0: u64,
+        bits1: u64,
+        bits2: u64,
+        bits3: u64,
+        byte_val: u64
+    ) -> bool8
+        reaches none
+    {
+        let word: u64 = match byte_val >> 6u64 {
+            0u64 -> bits0,
+            1u64 -> bits1,
+            2u64 -> bits2,
+            _ -> bits3
+        };
+        ((word >>(byte_val & 0x3Fu64)) & 1u64) != 0u64
+    }
+
+    machine scan_bytes(
+        bits0: u64,
+        bits1: u64,
+        bits2: u64,
+        bits3: u64,
+        byte_val: u64,
+        count: u64,
+        first_byte: u8,
+        second_byte: u8,
+        last_byte: u8,
+        is_contiguous: bool8,
+        saw_gap: bool8
+    ) -> ClassShape
+        requires byte_val <= 256u64
+        terminates by 256u64 - byte_val
+        reaches none
+    {
+        transition byte_val == 256u64 {
+            true -> ClassShape {
+                    count: count,
+                    first_byte: first_byte,
+                    last_byte: last_byte,
+                    second_byte: second_byte,
+                    is_contiguous: is_contiguous
+                },
+            false -> step_byte(bits0, bits1, bits2, bits3, byte_val, count, first_byte, second_byte, last_byte, is_contiguous, saw_gap)
+        }
+    }
+
+    machine step_byte(
+        bits0: u64,
+        bits1: u64,
+        bits2: u64,
+        bits3: u64,
+        byte_val: u64,
+        count: u64,
+        first_byte: u8,
+        second_byte: u8,
+        last_byte: u8,
+        is_contiguous: bool8,
+        saw_gap: bool8
+    ) -> ClassShape
+        requires byte_val < 256u64
+        terminates by 256u64 - byte_val
+        reaches none
+    {
+        let present: bool8 = bit_set(bits0, bits1, bits2, bits3, byte_val);
+        let next_count: u64 = match present {
+            true -> count +| 1u64,
+            false -> count
+        };
+        let next_first: u8 = match present && count == 0u64 {
+            true -> byte_val as u8,
+            false -> first_byte
+        };
+        let next_second: u8 = match present && count == 1u64 {
+            true -> byte_val as u8,
+            false -> second_byte
+        };
+        let next_last: u8 = match present {
+            true -> byte_val as u8,
+            false -> last_byte
+        };
+        let next_gap: bool8 = saw_gap || (!present && count > 0u64);
+        let next_contig: bool8 = is_contiguous && !(present && saw_gap);
+        scan_bytes(bits0, bits1, bits2, bits3, byte_val + 1u64, next_count, next_first, next_second, next_last, next_contig, next_gap)
+    }
+}
+
+// Emits the tightest register-only Chi boolean expression testing whether
+// `byte_expr: u8` belongs to the 256-bit class `(bits0, bits1, bits2, bits3)`.
+public machine emit_byte_class_predicate(
+    builder: @mutable ChiModuleBuilder,
+    byte_expr: u32,
+    bits0: u64,
+    bits1: u64,
+    bits2: u64,
+    bits3: u64
+) -> u32
+    reaches none
+{
+    // If all non-ASCII bytes (128..=255) are set (e.g. `[^\s]`, `[^a-z]`, `[^x]`),
+    // negate the compact ASCII complement instead of emitting a 4-word 256-bit select!
+    let high_all_set: bool8 = bits2 == 0xFFFF_FFFF_FFFF_FFFFu64 && bits3 == 0xFFFF_FFFF_FFFF_FFFFu64;
+    let predicate_expr: u32 = match high_all_set && (bits0 != 0xFFFF_FFFF_FFFF_FFFFu64 || bits1 != 0xFFFF_FFFF_FFFF_FFFFu64) {
+        true -> {
+            let inv_pred: u32 = emit_positive_class_predicate(builder, byte_expr, ~bits0, ~bits1, 0u64, 0u64);
+            expr_unary(builder, UNARY_NOT, inv_pred)
+        },
+        false -> emit_positive_class_predicate(builder, byte_expr, bits0, bits1, bits2, bits3)
+    };
+    predicate_expr
+
+    machine emit_positive_class_predicate(
+        builder: @mutable ChiModuleBuilder,
+        byte_expr: u32,
+        bits0: u64,
+        bits1: u64,
+        bits2: u64,
+        bits3: u64
+    ) -> u32
+        reaches none
+    {
+        let shape: ClassShape = analyze_class_shape(bits0, bits1, bits2, bits3);
+        let predicate_expr: u32 = match {
+            shape.count == 0u64 -> expr_const_bool(builder, false),
+            shape.count == 256u64 -> expr_const_bool(builder, true),
+            shape.count == 1u64 -> {
+                let target_byte: u32 = expr_u8(builder, shape.first_byte);
+                expr_binary(builder, BIN_EQ, byte_expr, target_byte)
+            },
+            shape.count == 2u64 && shape.first_byte >= 0x41u8 && shape.first_byte <= 0x5Au8 && shape.second_byte == (shape.first_byte | 0x20u8) -> {
+                // Case-folded ASCII letter: (byte | 0x20) == lowercase
+                let mask_32: u32 = expr_u8(builder, 0x20u8);
+                let folded: u32 = expr_binary(builder, BIN_BIT_OR, byte_expr, mask_32);
+                let lower_lit: u32 = expr_u8(builder, shape.second_byte);
+                expr_binary(builder, BIN_EQ, folded, lower_lit)
+            },
+            shape.is_contiguous -> {
+                // Contiguous range [first_byte..=last_byte]: ((byte as u8_wrap) -% first) <= (last - first)
+                let byte_wrap: u32 = expr_cast(builder, byte_expr, TY_U8_WRAP);
+                let lo_wrap: u32 = expr_u8_wrap(builder, shape.first_byte);
+                let diff: u32 = expr_binary(builder, BIN_SUB, byte_wrap, lo_wrap);
+                let span: u32 = expr_u8_wrap(builder, shape.last_byte -| shape.first_byte);
+                expr_binary(builder, BIN_LE, diff, span)
+            },
+            shape.count == 2u64 -> {
+                let lit0: u32 = expr_u8(builder, shape.first_byte);
+                let eq0: u32 = expr_binary(builder, BIN_EQ, byte_expr, lit0);
+                let lit1: u32 = expr_u8(builder, shape.second_byte);
+                let eq1: u32 = expr_binary(builder, BIN_EQ, byte_expr, lit1);
+                expr_select(builder, eq0, expr_const_bool(builder, true), eq1)
+            },
+            bits1 == 0u64 && bits2 == 0u64 && bits3 == 0u64 -> {
+                // Branchless low-64 ASCII bitmask: ((Select(byte < 64, bits0, 0) >> (byte & 63)) & 1) != 0
+                let limit64: u32 = expr_u8(builder, 0x40u8);
+                let in_lo: u32 = expr_binary(builder, BIN_LT, byte_expr, limit64);
+                let mask_w: u32 = expr_u64_wrap(builder, bits0);
+                let zero_w: u32 = expr_u64_wrap(builder, 0u64);
+                let word: u32 = expr_select(builder, in_lo, mask_w, zero_w);
+                let mask63: u32 = expr_u8(builder, 0x3Fu8);
+                let bit_pos_u8: u32 = expr_binary(builder, BIN_BIT_AND, byte_expr, mask63);
+                let shift_amt: u32 = expr_cast(builder, bit_pos_u8, TY_U64_WRAP);
+                let shifted: u32 = expr_binary(builder, BIN_SHR, word, shift_amt);
+                let one_w: u32 = expr_u64_wrap(builder, 1u64);
+                let masked: u32 = expr_binary(builder, BIN_BIT_AND, shifted, one_w);
+                expr_binary(builder, BIN_NE, masked, zero_w)
+            },
+            bits0 == 0u64 && bits2 == 0u64 && bits3 == 0u64 -> {
+                // Branchless high-64 ASCII bitmask (64..=127): ((Select((byte -% 64) < 64, bits1, 0) >> (byte & 63)) & 1) != 0
+                let byte_wrap: u32 = expr_cast(builder, byte_expr, TY_U8_WRAP);
+                let off64: u32 = expr_u8_wrap(builder, 0x40u8);
+                let rel: u32 = expr_binary(builder, BIN_SUB, byte_wrap, off64);
+                let in_hi: u32 = expr_binary(builder, BIN_LT, rel, off64);
+                let mask_w: u32 = expr_u64_wrap(builder, bits1);
+                let zero_w: u32 = expr_u64_wrap(builder, 0u64);
+                let word: u32 = expr_select(builder, in_hi, mask_w, zero_w);
+                let mask63: u32 = expr_u8(builder, 0x3Fu8);
+                let bit_pos_u8: u32 = expr_binary(builder, BIN_BIT_AND, byte_expr, mask63);
+                let shift_amt: u32 = expr_cast(builder, bit_pos_u8, TY_U64_WRAP);
+                let shifted: u32 = expr_binary(builder, BIN_SHR, word, shift_amt);
+                let one_w: u32 = expr_u64_wrap(builder, 1u64);
+                let masked: u32 = expr_binary(builder, BIN_BIT_AND, shifted, one_w);
+                expr_binary(builder, BIN_NE, masked, zero_w)
+            },
+            bits2 == 0u64 && bits3 == 0u64 -> {
+                // Branchless 128-bit ASCII bitmask: zero CFG splits!
+                let limit128: u32 = expr_u8(builder, 0x80u8);
+                let in_ascii: u32 = expr_binary(builder, BIN_LT, byte_expr, limit128);
+                let limit64: u32 = expr_u8(builder, 0x40u8);
+                let is_low64: u32 = expr_binary(builder, BIN_LT, byte_expr, limit64);
+                let w0: u32 = expr_u64_wrap(builder, bits0);
+                let w1: u32 = expr_u64_wrap(builder, bits1);
+                let zero_w: u32 = expr_u64_wrap(builder, 0u64);
+                let ascii_word: u32 = expr_select(builder, is_low64, w0, w1);
+                let word: u32 = expr_select(builder, in_ascii, ascii_word, zero_w);
+                let mask63: u32 = expr_u8(builder, 0x3Fu8);
+                let bit_pos_u8: u32 = expr_binary(builder, BIN_BIT_AND, byte_expr, mask63);
+                let shift_amt: u32 = expr_cast(builder, bit_pos_u8, TY_U64_WRAP);
+                let shifted: u32 = expr_binary(builder, BIN_SHR, word, shift_amt);
+                let one_w: u32 = expr_u64_wrap(builder, 1u64);
+                let masked: u32 = expr_binary(builder, BIN_BIT_AND, shifted, one_w);
+                expr_binary(builder, BIN_NE, masked, zero_w)
+            },
+            _ -> {
+                // Full 256-bit byte class via 4-way branchless select on top 2 bits.
+                let limit64: u32 = expr_u8(builder, 0x40u8);
+                let limit128: u32 = expr_u8(builder, 0x80u8);
+                let limit192: u32 = expr_u8(builder, 0xC0u8);
+                let lt64: u32 = expr_binary(builder, BIN_LT, byte_expr, limit64);
+                let lt128: u32 = expr_binary(builder, BIN_LT, byte_expr, limit128);
+                let lt192: u32 = expr_binary(builder, BIN_LT, byte_expr, limit192);
+                let w0: u32 = expr_u64_wrap(builder, bits0);
+                let w1: u32 = expr_u64_wrap(builder, bits1);
+                let w2: u32 = expr_u64_wrap(builder, bits2);
+                let w3: u32 = expr_u64_wrap(builder, bits3);
+                let lo_half: u32 = expr_select(builder, lt64, w0, w1);
+                let hi_half: u32 = expr_select(builder, lt192, w2, w3);
+                let word: u32 = expr_select(builder, lt128, lo_half, hi_half);
+                let mask63: u32 = expr_u8(builder, 0x3Fu8);
+                let bit_pos_u8: u32 = expr_binary(builder, BIN_BIT_AND, byte_expr, mask63);
+                let shift_amt: u32 = expr_cast(builder, bit_pos_u8, TY_U64_WRAP);
+                let shifted: u32 = expr_binary(builder, BIN_SHR, word, shift_amt);
+                let one_w: u32 = expr_u64_wrap(builder, 1u64);
+                let masked: u32 = expr_binary(builder, BIN_BIT_AND, shifted, one_w);
+                let zero_w: u32 = expr_u64_wrap(builder, 0u64);
+                expr_binary(builder, BIN_NE, masked, zero_w)
+            }
+        };
+        predicate_expr
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+machine min_cap(
+    value: u64,
+    cap: u64
+) -> u64
+    ensures result <= value && result <= cap
+    reaches none
+{
+    transition value <= cap {
+        true -> value,
+        false -> cap
+    }
+}
+
+machine push_u32_array(
+    buf: @mutable [u8],
+    len: @mutable u64,
+    overflowed: @mutable bool8,
+    values: @[u32],
+    entry_index: u64
+)
+    requires entry_index <= values.length
+    terminates by values.length - entry_index
+    reaches none
+{
+    transition entry_index == values.length {
+        true -> {},
+        false -> step_u32_array(buf, len, overflowed, values, entry_index)
+    }
+
+    machine step_u32_array(
+        buf: @mutable [u8],
+        len: @mutable u64,
+        overflowed: @mutable bool8,
+        values: @[u32],
+        entry_index: u64
+    )
+        requires entry_index < values.length
+        terminates by values.length - entry_index
+        reaches none
+    {
+        push_u32(buf, len, overflowed, values[entry_index]);
+        push_u32_array(buf, len, overflowed, values, entry_index + 1u64)
+    }
+}

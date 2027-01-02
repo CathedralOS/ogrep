@@ -11,6 +11,8 @@ use source/foundation/types.omg;
 use source/subsystems/execution/parallel_directory/types.omg as pdtypes;
 use source/subsystems/execution/parallel_file/chunk_scan.omg as pfscan;
 use source/subsystems/execution/parallel_file/types.omg as pftypes;
+use source/subsystems/matching/jit/runtime.omg as jit_runtime;
+use source/subsystems/matching/jit/types.omg as jtypes;
 use source/subsystems/matching/kernels/motif_filter.omg as motif;
 use source/subsystems/matching/kernels/pair_literal.omg as pair_lit;
 use source/subsystems/matching/kernels/types.omg as ktypes;
@@ -108,6 +110,44 @@ data ChunkOutBuffers {
     format_bytes: [u8; 65536]; // NUMBERED_FLUSH_BYTES (64 KiB)
 }
 
+machine install_jit_image_with_temp_buffer(
+    compiled: |jtypes|::JitCompiledImage,
+    native_image_bytes: @[u8],
+    description_bytes: @[u8],
+    entry_offset_out: @mutable u64
+) -> |jtypes|::JitPlacementOwner
+    reaches |vm|::OsPageMemory
+{
+    let allocation: |pages|::ZeroedAllocation<u8> = |pages|::allocate_bytes(|jtypes|::NATIVE_IMAGE_CAP);
+    transition move allocation {
+        |pages|::ZeroedAllocation::<u8>::Failed -> |jtypes|::JitPlacementOwner::None,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage as flat_page } ->
+            install_with_page(compiled, native_image_bytes, description_bytes, move flat_page, entry_offset_out)
+    }
+
+    machine install_with_page(
+        compiled: |jtypes|::JitCompiledImage,
+        native_image_bytes: @[u8],
+        description_bytes: @[u8],
+        flat_page: |pages|::PageBuffer<u8>,
+        entry_offset_out: @mutable u64
+    ) -> |jtypes|::JitPlacementOwner
+        reaches |vm|::OsPageMemory
+    {
+        mutable flat_buf: |pages|::PageBuffer<u8> = move flat_page;
+        let flat_slice: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable flat_buf);
+        let installed: |jtypes|::JitPlacementOwner = |jit_runtime|::install_jit_image(
+            compiled,
+            native_image_bytes,
+            description_bytes,
+            flat_slice,
+            entry_offset_out
+        );
+        |pages|::release_plain::<u8>(move flat_buf);
+        move installed
+    }
+}
+
 machine run_chunk_worker_with_slices(
     shared: @|pftypes|::ChunkShared,
     worker_id: u64,
@@ -186,6 +226,7 @@ machine run_chunk_worker_with_slices(
                                 @mutable empty_scratch[..],
                                 @empty_plan,
                                 @mutable dummy_candidates[..],
+                                |jtypes|::JitDispatch::Inactive,
                                 @mutable writer,
                                 out_slice,
                                 @mutable state,
@@ -237,24 +278,65 @@ machine run_chunk_worker_with_slices(
                                                 false -> |literal|::empty_motif_filter_plan()
                                             };
                                             mutable motif_candidates: [|motif|::CandidateSpan; 128];
-                                            blocks? process_slices(
-                                                @mutable handle,
-                                                shared,
-                                                read_slice,
-                                                format_slice,
-                                                delim,
-                                                @delimiter_vec,
-                                                dfa_ok,
-                                                scratch_slice,
-                                                @motif_plan,
-                                                @mutable motif_candidates[..],
-                                                @mutable writer,
-                                                out_slice,
-                                                @mutable state,
-                                                first,
-                                                drain,
-                                                initial_line
-                                            );
+                                            match shared.jit_image.ready {
+                                                false -> {
+                                                    blocks? process_slices(
+                                                        @mutable handle,
+                                                        shared,
+                                                        read_slice,
+                                                        format_slice,
+                                                        delim,
+                                                        @delimiter_vec,
+                                                        dfa_ok,
+                                                        scratch_slice,
+                                                        @motif_plan,
+                                                        @mutable motif_candidates[..],
+                                                        |jtypes|::JitDispatch::Inactive,
+                                                        @mutable writer,
+                                                        out_slice,
+                                                        @mutable state,
+                                                        first,
+                                                        drain,
+                                                        initial_line
+                                                    );
+                                                },
+                                                true -> {
+                                                    mutable entry_offset: u64 = 0u64;
+                                                    let jit_owner: |jtypes|::JitPlacementOwner = install_jit_image_with_temp_buffer(
+                                                        shared.jit_image,
+                                                        shared.jit_native_image,
+                                                        shared.jit_description,
+                                                        @mutable entry_offset
+                                                    );
+                                                    let jit_dispatch: |jtypes|::JitDispatch = |jit_runtime|::resolve_jit_dispatch(
+                                                        @jit_owner,
+                                                        entry_offset,
+                                                        shared.jit_image.kind,
+                                                        shared.jit_image.is_count_only,
+                                                        shared.jit_image.requires_ascii
+                                                    );
+                                                    blocks? process_slices(
+                                                        @mutable handle,
+                                                        shared,
+                                                        read_slice,
+                                                        format_slice,
+                                                        delim,
+                                                        @delimiter_vec,
+                                                        dfa_ok,
+                                                        scratch_slice,
+                                                        @motif_plan,
+                                                        @mutable motif_candidates[..],
+                                                        jit_dispatch,
+                                                        @mutable writer,
+                                                        out_slice,
+                                                        @mutable state,
+                                                        first,
+                                                        drain,
+                                                        initial_line
+                                                    );
+                                                    |jit_runtime|::retire_jit_kernel(move jit_owner);
+                                                }
+                                            };
                                         },
                                         false -> {}
                                     };
@@ -301,6 +383,7 @@ machine run_chunk_worker_with_slices(
         scratch: @mutable [|rtypes|::RegexScratch],
         motif_plan: @|motif|::MotifFilterPlan,
         motif_candidates: @mutable [|motif|::CandidateSpan],
+        jit_dispatch: |jtypes|::JitDispatch,
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable |pftypes|::ChunkFileState,
@@ -311,7 +394,7 @@ machine run_chunk_worker_with_slices(
         requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
         blocks?
         terminates?
-        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead
     {
         let stop_early: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
         mutable should_continue: bool8 = false;
@@ -357,6 +440,7 @@ machine run_chunk_worker_with_slices(
                                     scratch,
                                     motif_plan,
                                     motif_candidates,
+                                    jit_dispatch,
                                     writer,
                                     out_buf,
                                     state
@@ -383,6 +467,7 @@ machine run_chunk_worker_with_slices(
                                             scratch,
                                             motif_plan,
                                             motif_candidates,
+                                            jit_dispatch,
                                             writer,
                                             out_buf,
                                             state
@@ -463,6 +548,7 @@ machine run_chunk_worker_with_slices(
                     scratch,
                     motif_plan,
                     motif_candidates,
+                    jit_dispatch,
                     writer,
                     out_buf,
                     state,
@@ -592,13 +678,14 @@ machine run_chunk_worker_with_slices(
         scratch: @mutable [|rtypes|::RegexScratch],
         motif_plan: @|motif|::MotifFilterPlan,
         motif_candidates: @mutable [|motif|::CandidateSpan],
+        jit_dispatch: |jtypes|::JitDispatch,
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable |pftypes|::ChunkFileState
     )
         requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
         terminates?
-        reaches |proc_auth|::StandardOutput
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
     {
         let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
         mutable should_continue: bool8 = false;
@@ -632,6 +719,7 @@ machine run_chunk_worker_with_slices(
                             scratch,
                             motif_plan,
                             motif_candidates,
+                            jit_dispatch,
                             writer,
                             out_buf,
                             state
@@ -656,6 +744,7 @@ machine run_chunk_worker_with_slices(
                     scratch,
                     motif_plan,
                     motif_candidates,
+                    jit_dispatch,
                     writer,
                     out_buf,
                     state
@@ -678,6 +767,7 @@ machine run_chunk_worker_with_slices(
         scratch: @mutable [|rtypes|::RegexScratch],
         motif_plan: @|motif|::MotifFilterPlan,
         motif_candidates: @mutable [|motif|::CandidateSpan],
+        jit_dispatch: |jtypes|::JitDispatch,
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable |pftypes|::ChunkFileState
@@ -685,7 +775,7 @@ machine run_chunk_worker_with_slices(
         requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
         blocks?
         terminates?
-        reaches |proc_auth|::StandardOutput + |fs_auth|::FilesystemContentRead
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory + |fs_auth|::FilesystemContentRead
     {
         let stop: bool8 = shared.stop_early.load(NoOrdering) != 0u64;
         let read_start: u64 = begin +| carry;
@@ -745,6 +835,7 @@ machine run_chunk_worker_with_slices(
                                                     scratch,
                                                     motif_plan,
                                                     motif_candidates,
+                                                    jit_dispatch,
                                                     writer,
                                                     out_buf,
                                                     state
@@ -774,6 +865,7 @@ machine run_chunk_worker_with_slices(
                                                                     scratch,
                                                                     motif_plan,
                                                                     motif_candidates,
+                                                                    jit_dispatch,
                                                                     writer,
                                                                     out_buf,
                                                                     state
@@ -825,6 +917,7 @@ machine run_chunk_worker_with_slices(
                     scratch,
                     motif_plan,
                     motif_candidates,
+                    jit_dispatch,
                     writer,
                     out_buf,
                     state
@@ -1024,13 +1117,14 @@ machine run_chunk_worker_with_slices(
         scratch: @mutable [|rtypes|::RegexScratch],
         motif_plan: @|motif|::MotifFilterPlan,
         motif_candidates: @mutable [|motif|::CandidateSpan],
+        jit_dispatch: |jtypes|::JitDispatch,
         writer: @mutable |output|::OutputWriter,
         out_buf: @mutable [u8],
         state: @mutable |pftypes|::ChunkFileState
     )
         requires (!|x86|::cpu_supports(|x86|::Feature::Sse2) || |x86|::cpu_supports(|x86|::Feature::Avx2))
         terminates?
-        reaches |proc_auth|::StandardOutput
+        reaches |proc_auth|::StandardOutput + |vm|::OsPageMemory
     {
         // :TwoArrivalHandoff: once our predecessor arrives, promote directly to
         // streaming (plain or numbered) and release any reserved pool regions.
@@ -1051,6 +1145,7 @@ machine run_chunk_worker_with_slices(
             scratch,
             motif_plan,
             motif_candidates,
+            jit_dispatch,
             writer,
             out_buf,
             state,
@@ -1080,6 +1175,7 @@ machine run_chunk_worker_with_slices(
                                     scratch,
                                     motif_plan,
                                     motif_candidates,
+                                    jit_dispatch,
                                     writer,
                                     out_buf,
                                     state,
@@ -1275,6 +1371,9 @@ public machine run_parallel_single_file(
     teddy_searcher: @|ttypes|::TeddySearcher,
     literal_bytes: @[u8],
     program: @|rtypes|::RegexProgram,
+    jit_image: |jtypes|::JitCompiledImage,
+    jit_native_image: @[u8],
+    jit_description: @[u8],
     show_filename: bool8,
     show_line_number: bool8,
     use_color: bool8,
@@ -1324,6 +1423,9 @@ public machine run_parallel_single_file(
                                                                 teddy_searcher,
                                                                 literal_bytes,
                                                                 program,
+                                                                jit_image,
+                                                                jit_native_image,
+                                                                jit_description,
                                                                 show_filename,
                                                                 show_line_number,
                                                                 use_color,
@@ -1350,6 +1452,9 @@ public machine run_parallel_single_file(
                                                                 teddy_searcher,
                                                                 literal_bytes,
                                                                 program,
+                                                                jit_image,
+                                                                jit_native_image,
+                                                                jit_description,
                                                                 show_filename,
                                                                 show_line_number,
                                                                 use_color,
@@ -1382,6 +1487,9 @@ public machine run_parallel_single_file(
                                                         teddy_searcher,
                                                         literal_bytes,
                                                         program,
+                                                        jit_image,
+                                                        jit_native_image,
+                                                        jit_description,
                                                         show_filename,
                                                         show_line_number,
                                                         use_color,
@@ -1411,6 +1519,9 @@ public machine run_parallel_single_file(
                                                 teddy_searcher,
                                                 literal_bytes,
                                                 program,
+                                                jit_image,
+                                                jit_native_image,
+                                                jit_description,
                                                 show_filename,
                                                 show_line_number,
                                                 use_color,
@@ -1447,6 +1558,9 @@ public machine run_parallel_single_file(
         teddy_searcher: @|ttypes|::TeddySearcher,
         literal_bytes: @[u8],
         program: @|rtypes|::RegexProgram,
+        jit_image: |jtypes|::JitCompiledImage,
+        jit_native_image: @[u8],
+        jit_description: @[u8],
         show_filename: bool8,
         show_line_number: bool8,
         use_color: bool8,
@@ -1626,6 +1740,9 @@ public machine run_parallel_single_file(
                                 }
                         };
                         |pftypes|::copy_regex_program(@mutable shared.program, program);
+                        shared.jit_image = jit_image;
+                        shared.jit_native_image = jit_native_image;
+                        shared.jit_description = jit_description;
                         _ = |slices|::copy_bytes_range(path, @mutable shared.path_bytes[..], 0u64, 0u64, path.length);
                         shared.path_len = path.length;
 
